@@ -859,6 +859,7 @@ dependencies = [
 name = "bounce-classify"
 version = "0.1.0"
 dependencies = [
+ "k9",
  "ordermap",
  "regex",
  "rfc5321",
@@ -9536,6 +9537,11 @@ dependencies = [
  "anyhow",
  "bounce-classify",
  "clap",
+ "k9",
+ "ordermap",
+ "rfc5321",
+ "serde",
+ "toml",
 ]
 
 [[package]]
