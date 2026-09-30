@@ -46,6 +46,10 @@ TransientFailure = [
 MessageExpired = [
   "^\\d{3} [45]\\.4\\.7 ", # delivery time expired
 ]
+TooManyRecipients = [
+  # Must precede ProtocolErrors, whose x.5.x pattern is a superset of x.5.3
+  "^[45]\\d{2} [45]\\.5\\.3 ", # too many recipients
+]
 ProtocolErrors = [
   "^\\d{3} [45]\\.5\\.\\d+ ", # misc protocol error
   "^\\d{3} [45]\\.6\\.\\d+ ", # content negotiation protocol error
@@ -57,7 +61,4 @@ AuthenticationFailed = [
 ]
 PolicyRelated = [
   "^\\d{3} [45]\\.7\\.38 ", # mail flood detected
-]
-TooManyRecipients = [
-  "^[45]\\d{2} [45]\\.5\\.3 ", # too many recipients
 ]

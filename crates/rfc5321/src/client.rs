@@ -473,14 +473,14 @@ impl SmtpClient {
             .read_line(deadline.saturating_duration_since(Instant::now()), command)
             .await?;
         tracing::trace!("recv<-{}: {line}", self.hostname);
-        let mut parsed = parse_response_line(&line)?;
+        let mut parsed = parse_response_line(&line).map_err(ClientError::MalformedResponseLine)?;
         let mut response_builder = ResponseBuilder::new(&parsed);
 
         while !parsed.is_final {
             let per_line =
                 Duration::from_secs(60).min(deadline.saturating_duration_since(Instant::now()));
             line = self.read_line(per_line, command).await?;
-            parsed = parse_response_line(&line)?;
+            parsed = parse_response_line(&line).map_err(ClientError::MalformedResponseLine)?;
             response_builder
                 .add_line(&parsed)
                 .map_err(ClientError::MalformedResponseLine)?;
@@ -1218,24 +1218,6 @@ impl Drop for SmtpClient {
         }
     }
 }
-fn parse_response_line(line: &'_ str) -> Result<ResponseLine<'_>, ClientError> {
-    if line.len() < 4 {
-        return Err(ClientError::MalformedResponseLine(line.to_string()));
-    }
-
-    match line.as_bytes()[3] {
-        b' ' | b'-' => match line[0..3].parse::<u16>() {
-            Ok(code) => Ok(ResponseLine {
-                code,
-                is_final: line.as_bytes()[3] == b' ',
-                content: &line[4..],
-            }),
-            Err(_) => Err(ClientError::MalformedResponseLine(line.to_string())),
-        },
-        _ => Err(ClientError::MalformedResponseLine(line.to_string())),
-    }
-}
-
 fn apply_dot_stuffing(data: &[u8]) -> Option<Vec<u8>> {
     static LFDOT: LazyLock<Finder> = LazyLock::new(|| memchr::memmem::Finder::new("\n."));
 
@@ -1325,122 +1307,6 @@ mod test {
         panic!("{resp:#?}");
     }
     */
-
-    #[test]
-    fn response_line_parsing() {
-        assert_eq!(
-            parse_response_line("220 woot").unwrap(),
-            ResponseLine {
-                code: 220,
-                is_final: true,
-                content: "woot"
-            }
-        );
-        assert_eq!(
-            parse_response_line("220-woot").unwrap(),
-            ResponseLine {
-                code: 220,
-                is_final: false,
-                content: "woot"
-            }
-        );
-
-        assert!(matches!(
-            parse_response_line("220_woot"),
-            Err(ClientError::MalformedResponseLine(_))
-        ));
-        assert!(matches!(
-            parse_response_line("not really"),
-            Err(ClientError::MalformedResponseLine(_))
-        ));
-    }
-
-    fn parse_multi_line(lines: &[&str]) -> Result<Response, ClientError> {
-        let mut parsed = parse_response_line(lines[0])?;
-        let mut b = ResponseBuilder::new(&parsed);
-        for line in &lines[1..] {
-            parsed = parse_response_line(line)?;
-            b.add_line(&parsed)
-                .map_err(ClientError::MalformedResponseLine)?;
-        }
-        assert!(parsed.is_final);
-        Ok(b.build(None))
-    }
-
-    #[test]
-    fn multi_line_response() {
-        assert_eq!(
-            parse_multi_line(&["220-woot", "220-more", "220 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: None,
-                content: "woot\nmore\ndone".to_string(),
-                command: None
-            }
-        );
-
-        let res = parse_multi_line(&["220-woot", "221-more", "220 done"]).unwrap_err();
-        assert!(
-            matches!(
-                    res,
-                ClientError::MalformedResponseLine(ref err) if err == "221-more"
-            ),
-            "got error {res:?}"
-        );
-
-        let res = parse_multi_line(&["220-woot", "220-more", "221 done"]).unwrap_err();
-        assert!(
-            matches!(
-                    res,
-                ClientError::MalformedResponseLine(ref err) if err == "221 done"
-            ),
-            "got error {res:?}"
-        );
-
-        assert_eq!(
-            parse_multi_line(&["220-4.1.0 woot", "220-more", "220 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: Some(EnhancedStatusCode {
-                    class: 4,
-                    subject: 1,
-                    detail: 0
-                }),
-                content: "woot\nmore\ndone".to_string(),
-                command: None
-            }
-        );
-
-        // Confirm that we strip the enhanced status code from each line
-        assert_eq!(
-            parse_multi_line(&["220-4.1.0 woot", "220-4.1.0 more", "220 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: Some(EnhancedStatusCode {
-                    class: 4,
-                    subject: 1,
-                    detail: 0
-                }),
-                content: "woot\nmore\ndone".to_string(),
-                command: None
-            }
-        );
-
-        // ... but only if the code matches that of the first line
-        assert_eq!(
-            parse_multi_line(&["220-4.1.0 woot", "220-4.1.0 more", "220 5.5.5 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: Some(EnhancedStatusCode {
-                    class: 4,
-                    subject: 1,
-                    detail: 0
-                }),
-                content: "woot\nmore\n5.5.5 done".to_string(),
-                command: None
-            }
-        );
-    }
 
     #[test]
     fn test_extract_hostname() {

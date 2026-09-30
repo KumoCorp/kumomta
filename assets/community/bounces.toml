@@ -24,7 +24,7 @@
 [rules]
 InvalidRecipient = [
   "^552.+mailbox not found", # Yahoo! Mail
-  "^5\\.5\\.0.+mailbox unavailable", # Microsoft
+  "^5\\d{2} 5\\.5\\.0.+mailbox unavailable", # Microsoft
   "^550.+mailbox unavailable",
   "^550 5\\.1\\.1.+User unknown in virtual mailbox table",
   "^550.+No such recipient here",
@@ -62,7 +62,7 @@ BadDomain = [
   "^556.+Recipient address has a null MX"
 ]
 InactiveMailbox = [
-  "This mailbox is disabled (554\\.30)", # Yahoo! Mail
+  "This mailbox is disabled \\(554\\.30\\)", # Yahoo! Mail
   "^550.+Account is not active",
   "^550.+User account not activated",
   "^550.+Account Closed, Please Remove", # comcast.net
@@ -80,9 +80,8 @@ QuotaIssues = [
   "^552.+user's mailbox quota exceeded",
   "^550.+Mailbox is full / Blocks limit exceeded / Inode limit exceeded",
   "^552.+Mailbox full",
-  "^554.+Quota exceeded (mailbox for user is full)",
+  "^554.+Quota exceeded \\(mailbox for user is full\\)",
   "^552.+extended quota violation",
-  "^552.+OverQuotaPerm",
   "^550.+account is overquota",
 ]
 NoAnswerFromHost = [
@@ -134,6 +133,16 @@ PolicyRelated = [
   "^552.+sender rejected AUP", # mms.att.net
   "^452.+restricted by policy error",
 ]
+SpamContent = [
+  "^553.+Blocked Using Spam Pattern, Your Message May Contain The Spam Contents",
+  "^550.+A URL in this email.+is listed on.+Please resolve and retry",
+  "^550.+REJECTED - spamtext",
+  "^550.+Mail content denied", #qq
+  "^550.+message has been rejected due to spam or virus classification", #t-online.de
+  "^554.+Message contains Spam Content", #blueyonder.co.uk
+  "^550.+5\\.7\\.1 message content rejected due to spam", #icloud.com
+  "^554.+blocked due to spam content",
+]
 SpamBlock = [
   "^553 5\\.0\\.3.+DNSBL:RBL 521.+_is_blocked", # AT&T
   "^550 5\\.7\\.1", # Microsoft: Network is on our block list (S3150)
@@ -152,14 +161,4 @@ SpamBlock = [
   "^550.+JunkMail rejected",
   "^554.+We can't accept this message because it is spam", # wp.pl
   "^554.+Blocklisting in effect",
-]
-SpamContent = [
-  "^553.+Blocked Using Spam Pattern, Your Message May Contain The Spam Contents",
-  "^550.+A URL in this email.+is listed on.+Please resolve and retry",
-  "^550.+REJECTED - spamtext",
-  "^550.+Mail content denied", #qq
-  "^550.+message has been rejected due to spam or virus classification", #t-online.de
-  "^554.+Message contains Spam Content", #blueyonder.co.uk
-  "^550.+5\\.7\\.1 message content rejected due to spam", #icloud.com
-  "^554.+blocked due to spam content",
 ]

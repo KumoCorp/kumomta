@@ -54,17 +54,9 @@ impl ClassifierParams {
     fn load(&self) -> anyhow::Result<BounceClassifier> {
         let mut builder = BounceClassifierBuilder::new();
         for file_name in &self.files {
-            if file_name.ends_with(".json") {
-                builder
-                    .merge_json_file(file_name)
-                    .map_err(|err| anyhow!("{err}"))?;
-            } else if file_name.ends_with(".toml") {
-                builder
-                    .merge_toml_file(file_name)
-                    .map_err(|err| anyhow!("{err}"))?;
-            } else {
-                anyhow::bail!("{file_name}: classifier files must have either .toml or .json filename extension");
-            }
+            builder
+                .merge_file(file_name)
+                .map_err(|err| anyhow!("{err}"))?;
         }
 
         builder.build().map_err(|err| anyhow!("{err}"))
