@@ -55,8 +55,12 @@ struct Opt {
     message_count: Option<usize>,
 
     /// Whether to use STARTTLS for submission
-    #[arg(long)]
+    #[arg(long, conflicts_with = "http")]
     starttls: bool,
+
+    /// Whether to use implicit TLS (SMTPS) for submission
+    #[arg(long, conflicts_with_all = ["starttls", "http"])]
+    implicit_tls: bool,
 
     /// Don't pipeline SMTP commands, even if the target
     /// advertises PIPELINING
@@ -149,6 +153,18 @@ fn parse_header(arg: &str) -> Result<MailHeader<'static>, String> {
 
 fn parse_throttle(arg: &str) -> Result<ThrottleSpec, String> {
     ThrottleSpec::try_from(arg)
+}
+
+/// A generator is pointed at test listeners whose certificates are typically
+/// self-signed, so peer verification is deliberately not required here.
+fn tls_options() -> TlsOptions {
+    TlsOptions {
+        insecure: true,
+        prefer_openssl: false,
+        alt_name: None,
+        dane_tlsa: vec![],
+        ..Default::default()
+    }
 }
 
 struct InjectClient {
@@ -460,6 +476,18 @@ impl Opt {
         .with_context(|| format!("failed to connect to {}", self.target))?;
         client.set_enable_pipelining(!self.no_pipelining);
 
+        // With implicit TLS the banner itself is encrypted, so the handshake
+        // has to happen before we try to read it.
+        if self.implicit_tls {
+            let status = client.tls_connect(tls_options()).await?;
+            if let TlsStatus::FailedHandshake(error) = status {
+                anyhow::bail!(
+                    "implicit TLS handshake with {} failed: {error}",
+                    self.target
+                );
+            }
+        }
+
         // Read banner
         let banner_timeout = client.timeouts().banner_timeout;
         let banner = client.read_response(None, banner_timeout).await?;
@@ -470,15 +498,7 @@ impl Opt {
         let caps = client.ehlo(&ehlo_domain).await?;
 
         if self.starttls && caps.contains_key("STARTTLS") {
-            let status = client
-                .starttls(TlsOptions {
-                    insecure: true,
-                    prefer_openssl: false,
-                    alt_name: None,
-                    dane_tlsa: vec![],
-                    ..Default::default()
-                })
-                .await?;
+            let status = client.starttls(tls_options()).await?;
             if let TlsStatus::FailedHandshake(error) = status {
                 anyhow::bail!("TLS handshake with {} failed: {error}", self.target);
             }
