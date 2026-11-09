@@ -1,4 +1,3 @@
-use crate::MessageConformance;
 use bstr::{BStr, BString};
 use std::borrow::Cow;
 use std::str::Utf8Error;
@@ -167,54 +166,35 @@ impl<'a> From<&'a [u8]> for SharedString<'a> {
 }
 
 pub trait IntoSharedString<'a> {
-    fn into_shared_string(self) -> (SharedString<'a>, MessageConformance);
+    fn into_shared_string(self) -> SharedString<'a>;
 }
 
 impl<'a> IntoSharedString<'a> for SharedString<'a> {
-    fn into_shared_string(self) -> (SharedString<'a>, MessageConformance) {
-        (self, MessageConformance::default())
+    fn into_shared_string(self) -> SharedString<'a> {
+        self
     }
 }
 
 impl<'a> IntoSharedString<'a> for String {
-    fn into_shared_string(self) -> (SharedString<'a>, MessageConformance) {
-        (
-            SharedString::Owned(Arc::new(self.into_bytes().into_boxed_slice())),
-            MessageConformance::default(),
-        )
+    fn into_shared_string(self) -> SharedString<'a> {
+        SharedString::Owned(Arc::new(self.into_bytes().into_boxed_slice()))
     }
 }
 
 impl<'a> IntoSharedString<'a> for &'a str {
-    fn into_shared_string(self) -> (SharedString<'a>, MessageConformance) {
-        (
-            SharedString::Borrowed(self.as_bytes()),
-            MessageConformance::default(),
-        )
+    fn into_shared_string(self) -> SharedString<'a> {
+        SharedString::Borrowed(self.as_bytes())
     }
 }
 
 impl<'a> IntoSharedString<'a> for &'a [u8] {
-    fn into_shared_string(self) -> (SharedString<'a>, MessageConformance) {
-        match std::str::from_utf8(self) {
-            Ok(s) => (
-                SharedString::Borrowed(s.as_bytes()),
-                MessageConformance::default(),
-            ),
-            Err(_) => (
-                SharedString::Borrowed(self),
-                MessageConformance::NEEDS_TRANSFER_ENCODING,
-            ),
-        }
+    fn into_shared_string(self) -> SharedString<'a> {
+        SharedString::Borrowed(self)
     }
 }
 
 impl<'a> IntoSharedString<'a> for BString {
-    fn into_shared_string(self) -> (SharedString<'a>, MessageConformance) {
-        let bytes: Vec<u8> = self.into();
-        match std::str::from_utf8(&bytes) {
-            Ok(_) => (bytes.into(), MessageConformance::default()),
-            Err(_) => (bytes.into(), MessageConformance::NEEDS_TRANSFER_ENCODING),
-        }
+    fn into_shared_string(self) -> SharedString<'a> {
+        self.into()
     }
 }

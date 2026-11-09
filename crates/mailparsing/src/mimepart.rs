@@ -189,8 +189,8 @@ impl<'a> MimePart<'a> {
     where
         S: IntoSharedString<'a>,
     {
-        let (bytes, base_conformance) = bytes.into_shared_string();
-        Self::parse_impl(bytes, base_conformance, true, 0)
+        let bytes = bytes.into_shared_string();
+        Self::parse_impl(bytes, true, 0)
     }
 
     /// Obtain a version of self that has a static lifetime
@@ -209,7 +209,6 @@ impl<'a> MimePart<'a> {
 
     fn parse_impl(
         bytes: SharedString<'a>,
-        base_conformance: MessageConformance,
         is_top_level: bool,
         nesting_depth: usize,
     ) -> Result<Self> {
@@ -219,13 +218,8 @@ impl<'a> MimePart<'a> {
             overall_conformance: mut conformance,
         } = Header::parse_headers(bytes.clone())?;
 
-        conformance |= base_conformance;
-
         let body_len = bytes.len();
 
-        if !bytes.as_bytes().is_ascii() {
-            conformance.set(MessageConformance::NEEDS_TRANSFER_ENCODING, true);
-        }
         {
             let mut prev = 0;
             for idx in memchr::memchr_iter(b'\n', bytes.as_bytes()) {
@@ -338,7 +332,6 @@ impl<'a> MimePart<'a> {
 
                     let child = Self::parse_impl(
                         raw_body.slice(part_start..part_end),
-                        MessageConformance::default(),
                         false,
                         nesting_depth + 1,
                     )?;

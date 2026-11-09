@@ -259,7 +259,12 @@ impl<'a> Header<'a> {
     where
         S: IntoSharedString<'a>,
     {
-        let (header_block, mut overall_conformance) = header_block.into_shared_string();
+        let header_block = header_block.into_shared_string();
+        let mut overall_conformance = if header_block.as_bytes().is_ascii() {
+            MessageConformance::default()
+        } else {
+            MessageConformance::NEEDS_TRANSFER_ENCODING
+        };
         let mut headers = vec![];
         let mut idx = 0;
 
@@ -478,6 +483,106 @@ mod test {
         k9::assert_equal!(
             err.to_string(),
             "invalid header: header block has more than 1000 headers"
+        );
+    }
+
+    /// The conformance of a header parse must depend only on the bytes,
+    /// not on the static type the bytes are passed in.
+    #[test]
+    fn conformance_independent_of_input_type() {
+        // ASCII only: no flag in any input form.
+        let ascii = "Subject: hello\r\nFrom: a@example.com\r\n\r\nbody";
+        let from_bytes = Header::parse_headers(ascii.as_bytes()).unwrap();
+        k9::assert_equal!(
+            from_bytes.overall_conformance,
+            MessageConformance::default()
+        );
+        let from_str = Header::parse_headers(ascii).unwrap();
+        k9::assert_equal!(from_str.overall_conformance, from_bytes.overall_conformance);
+        let from_string: HeaderParseResult<'static> =
+            Header::parse_headers(ascii.to_string()).unwrap();
+        k9::assert_equal!(
+            from_string.overall_conformance,
+            from_bytes.overall_conformance
+        );
+        let from_vec: Vec<u8> = ascii.as_bytes().to_vec();
+        let from_vec: HeaderParseResult<'static> =
+            Header::parse_headers(SharedString::from(from_vec)).unwrap();
+        k9::assert_equal!(from_vec.overall_conformance, from_bytes.overall_conformance);
+        let from_shared: SharedString = ascii.as_bytes().to_vec().into();
+        let from_shared: HeaderParseResult<'static> = Header::parse_headers(from_shared).unwrap();
+        k9::assert_equal!(
+            from_shared.overall_conformance,
+            from_bytes.overall_conformance
+        );
+
+        // Valid non-ASCII UTF-8 (emoji): flagged identically in every
+        // form, including the String forms that are valid UTF-8 by
+        // construction.
+        let emoji = "Subject: hello \u{1F600}\r\n\r\nbody";
+        let from_bytes = Header::parse_headers(emoji.as_bytes()).unwrap();
+        k9::assert_equal!(
+            from_bytes.overall_conformance,
+            MessageConformance::NEEDS_TRANSFER_ENCODING
+        );
+        let from_str = Header::parse_headers(emoji).unwrap();
+        k9::assert_equal!(from_str.overall_conformance, from_bytes.overall_conformance);
+        let from_string: HeaderParseResult<'static> =
+            Header::parse_headers(emoji.to_string()).unwrap();
+        k9::assert_equal!(
+            from_string.overall_conformance,
+            from_bytes.overall_conformance
+        );
+        let from_vec: Vec<u8> = emoji.as_bytes().to_vec();
+        let from_vec: HeaderParseResult<'static> =
+            Header::parse_headers(SharedString::from(from_vec)).unwrap();
+        k9::assert_equal!(from_vec.overall_conformance, from_bytes.overall_conformance);
+        let from_shared: SharedString = emoji.as_bytes().to_vec().into();
+        let from_shared: HeaderParseResult<'static> = Header::parse_headers(from_shared).unwrap();
+        k9::assert_equal!(
+            from_shared.overall_conformance,
+            from_bytes.overall_conformance
+        );
+
+        // Invalid UTF-8 (a bare 0x80 byte): flagged identically in every
+        // byte-based form.
+        let invalid: Vec<u8> = b"Subject: \x80\r\n\r\n".to_vec();
+        let from_bytes = Header::parse_headers(invalid.as_slice()).unwrap();
+        let expected = from_bytes.overall_conformance;
+        k9::assert_equal!(expected, MessageConformance::NEEDS_TRANSFER_ENCODING);
+        let from_vec: HeaderParseResult<'static> =
+            Header::parse_headers(SharedString::from(invalid.clone())).unwrap();
+        k9::assert_equal!(from_vec.overall_conformance, expected);
+        let from_shared: SharedString = invalid.into();
+        let from_shared: HeaderParseResult<'static> = Header::parse_headers(from_shared).unwrap();
+        k9::assert_equal!(from_shared.overall_conformance, expected);
+
+        // The NEEDS_TRANSFER_ENCODING scan covers the whole input buffer and
+        // does not stop at the end of the header block. Body bytes are included
+        // in the check.
+        let body_8bit = "Subject: hello\r\n\r\nbody with \u{e9} char";
+        let from_bytes = Header::parse_headers(body_8bit.as_bytes()).unwrap();
+        k9::assert_equal!(
+            from_bytes.overall_conformance,
+            MessageConformance::NEEDS_TRANSFER_ENCODING
+        );
+        let from_str = Header::parse_headers(body_8bit).unwrap();
+        k9::assert_equal!(from_str.overall_conformance, from_bytes.overall_conformance);
+        let from_string: HeaderParseResult<'static> =
+            Header::parse_headers(body_8bit.to_string()).unwrap();
+        k9::assert_equal!(
+            from_string.overall_conformance,
+            from_bytes.overall_conformance
+        );
+        let from_vec: Vec<u8> = body_8bit.as_bytes().to_vec();
+        let from_vec: HeaderParseResult<'static> =
+            Header::parse_headers(SharedString::from(from_vec)).unwrap();
+        k9::assert_equal!(from_vec.overall_conformance, from_bytes.overall_conformance);
+        let from_shared: SharedString = body_8bit.as_bytes().to_vec().into();
+        let from_shared: HeaderParseResult<'static> = Header::parse_headers(from_shared).unwrap();
+        k9::assert_equal!(
+            from_shared.overall_conformance,
+            from_bytes.overall_conformance
         );
     }
 
