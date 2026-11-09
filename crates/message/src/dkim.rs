@@ -207,6 +207,12 @@ pub static SIGN_POOL: OnceLock<Runtime> = OnceLock::new();
 #[cfg_attr(feature = "impl", derive(mlua::FromLua))]
 pub struct Signer(Arc<CFSigner>);
 
+impl From<Arc<CFSigner>> for Signer {
+    fn from(cf_signer: Arc<CFSigner>) -> Self {
+        Self(cf_signer)
+    }
+}
+
 impl Signer {
     pub fn sign(&self, message: &[u8]) -> anyhow::Result<String> {
         self.0.sign(message)
@@ -308,6 +314,12 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 #[derive(Debug)]
 pub struct CFSigner {
     signer: kumo_dkim::Signer,
+}
+
+impl From<kumo_dkim::Signer> for CFSigner {
+    fn from(signer: kumo_dkim::Signer) -> Self {
+        Self { signer }
+    }
 }
 
 impl CFSigner {

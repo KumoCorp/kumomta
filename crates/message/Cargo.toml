@@ -43,8 +43,19 @@ timeq = {path="../timeq"}
 tokio = {workspace=true, features=["sync"]}
 
 [dev-dependencies]
+criterion = {workspace=true}
 k9 = {workspace=true}
+kumo-dkim = {path="../dkim"}
+openssl = {workspace=true}
+rfc5321 = {path="../rfc5321", default-features=false}
+serde_json = {workspace=true}
+spool = {path="../spool"}
 tokio = {workspace=true, features=["test-util"]}
+
+[[bench]]
+name = "header_heavy_workload"
+harness = false
+required-features = ["impl"]
 
 [lints]
 workspace = true
