@@ -9,10 +9,10 @@ use std::sync::Arc;
 /// allowing for efficient copying and slicing without
 /// making extraneous additional copies
 pub enum SharedString<'a> {
-    Owned(Arc<Vec<u8>>),
+    Owned(Arc<Box<[u8]>>),
     Borrowed(&'a [u8]),
     Sliced {
-        other: Arc<Vec<u8>>,
+        other: Arc<Box<[u8]>>,
         range: std::ops::Range<usize>,
     },
 }
@@ -118,7 +118,9 @@ impl SharedString<'_> {
     pub fn to_owned(&'_ self) -> SharedString<'static> {
         match self {
             SharedString::Owned(s) => SharedString::Owned(Arc::clone(s)),
-            SharedString::Borrowed(s) => SharedString::Owned(Arc::new(s.to_vec())),
+            SharedString::Borrowed(s) => {
+                SharedString::Owned(Arc::new(s.to_vec().into_boxed_slice()))
+            }
             SharedString::Sliced { other, range } => SharedString::Sliced {
                 other: other.clone(),
                 range: range.clone(),
@@ -136,13 +138,19 @@ impl From<BString> for SharedString<'_> {
 
 impl From<String> for SharedString<'_> {
     fn from(s: String) -> Self {
-        Self::Owned(Arc::new(s.into_bytes()))
+        Self::Owned(Arc::new(s.into_bytes().into_boxed_slice()))
     }
 }
 
 impl From<Vec<u8>> for SharedString<'_> {
     fn from(s: Vec<u8>) -> Self {
-        Self::Owned(Arc::new(s))
+        Self::Owned(Arc::new(s.into_boxed_slice()))
+    }
+}
+
+impl From<Arc<Box<[u8]>>> for SharedString<'_> {
+    fn from(s: Arc<Box<[u8]>>) -> Self {
+        Self::Owned(s)
     }
 }
 
@@ -171,7 +179,7 @@ impl<'a> IntoSharedString<'a> for SharedString<'a> {
 impl<'a> IntoSharedString<'a> for String {
     fn into_shared_string(self) -> (SharedString<'a>, MessageConformance) {
         (
-            SharedString::Owned(Arc::new(self.into_bytes())),
+            SharedString::Owned(Arc::new(self.into_bytes().into_boxed_slice())),
             MessageConformance::default(),
         )
     }
