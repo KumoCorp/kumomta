@@ -1163,11 +1163,20 @@ impl Message {
         opt_resolver_name: Option<String>,
     ) -> anyhow::Result<AuthenticationResult> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
-        let data = self.data().await?;
-        let parsed = mailparsing::Header::parse_headers(mailparsing::SharedString::from(
-            data.as_ref().as_ref(),
-        ))?;
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { parsed };
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
+        if parsed
+            .overall_conformance()
+            .contains(MessageConformance::NON_CANONICAL_LINE_ENDINGS)
+        {
+            return Ok(AuthenticationResult {
+                method: "arc".into(),
+                method_version: None,
+                result: "permerror".into(),
+                reason: Some("message has non-canonical line endings".into()),
+                props: Default::default(),
+            });
+        }
+        let message = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
 
         let arc = ARC::verify(&message, &**resolver).await;
         Ok(arc.authentication_result())
@@ -1182,10 +1191,8 @@ impl Message {
     ) -> anyhow::Result<()> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let parsed = mailparsing::Header::parse_headers(mailparsing::SharedString::from(
-            data.as_ref().as_ref(),
-        ))?;
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { parsed };
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
+        let message = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
         let arc = ARC::verify(&message, &**resolver).await;
 
         let headers = arc.seal(&message, auth_results, signer.signer())?;
@@ -1208,10 +1215,7 @@ impl Message {
         opt_resolver_name: Option<String>,
     ) -> anyhow::Result<Vec<AuthenticationResult>> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
-        let data = self.data().await?;
-        let parsed = mailparsing::Header::parse_headers(mailparsing::SharedString::from(
-            data.as_ref().as_ref(),
-        ))?;
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
         if parsed
             .overall_conformance()
             .contains(MessageConformance::NON_CANONICAL_LINE_ENDINGS)
@@ -1224,7 +1228,7 @@ impl Message {
                 props: Default::default(),
             }]);
         }
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { parsed };
+        let message = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
 
         let results = kumo_dkim::verify_email_with_resolver(&message, &**resolver).await?;
         Ok(results)
@@ -1472,11 +1476,14 @@ impl Message {
 
     #[cfg(feature = "impl")]
     pub async fn dkim_sign(&self, signer: Signer) -> anyhow::Result<()> {
-        let data = self.data().await?;
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
+        let mail = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
         let header = if let Some(runtime) = SIGN_POOL.get() {
-            runtime.spawn_blocking(move || signer.sign(&data)).await??
+            runtime
+                .spawn_blocking(move || signer.sign_parsed(&mail))
+                .await??
         } else {
-            signer.sign(&data)?
+            signer.sign_parsed(&mail)?
         };
         self.prepend_header(None, header.as_bytes()).await?;
         Ok(())

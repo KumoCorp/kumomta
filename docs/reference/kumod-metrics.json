@@ -282,27 +282,6 @@
     "pruning": "NonPruning"
   },
   {
-    "name": "dkim_signer_message_parse",
-    "help": "How many seconds it takes to parse messages as prep for signing.",
-    "doc": "Long durations may simply indicate that you have very large\nmessages passing through the system.",
-    "metric_type": "Histogram",
-    "label_names": [],
-    "buckets": [
-      0.005,
-      0.01,
-      0.025,
-      0.05,
-      0.1,
-      0.25,
-      0.5,
-      1.0,
-      2.5,
-      5.0,
-      10.0
-    ],
-    "pruning": "NonPruning"
-  },
-  {
     "name": "dkim_signer_sign",
     "help": "How many seconds it takes to dkim sign parsed messages.",
     "doc": "Long durations may indicate that the system is over-provisioned\nand has insufficient CPU.  You should check whether and how you\nmight have configured\n[kumo.dkim.set_signing_threads](../../kumo.dkim/set_signing_threads.md).",
