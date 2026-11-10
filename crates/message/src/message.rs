@@ -1357,19 +1357,22 @@ impl Message {
         mut func: F,
     ) -> anyhow::Result<()> {
         let data = self.data().await?;
-        let mut new_data = Vec::with_capacity(data.len());
-        let parsed = Header::parse_headers(data.as_ref().as_ref())?;
-        let body_offset = parsed.body_offset();
-        let headers = parsed.into_headers();
-        for (idx, hdr) in headers.iter().enumerate() {
-            let retain = (func)(idx, hdr);
-            if !retain {
-                continue;
-            }
-            hdr.write_header(&mut new_data)?;
-        }
-        new_data.extend_from_slice(b"\r\n");
-        new_data.extend_from_slice(&data[body_offset..]);
+        let new_data = self
+            .with_headers(|parsed| {
+                let body_offset = parsed.body_offset();
+                let mut new_data = Vec::with_capacity(data.len());
+                for (idx, hdr) in parsed.headers().iter().enumerate() {
+                    let retain = (func)(idx, hdr);
+                    if !retain {
+                        continue;
+                    }
+                    hdr.write_header(&mut new_data)?;
+                }
+                new_data.extend_from_slice(b"\r\n");
+                new_data.extend_from_slice(&data[body_offset..]);
+                Ok(new_data)
+            })
+            .await?;
         self.assign_data(new_data);
         Ok(())
     }
@@ -3096,6 +3099,30 @@ Body\r
         assert!(
             msg.msg_and_id.inner.lock().parsed_headers.is_none(),
             "assign_data must drop the cached parse"
+        );
+    }
+
+    /// A header read after retain_headers must reflect the retained set,
+    /// dropping any header that retain_headers removed.
+    #[tokio::test]
+    async fn retain_is_observed_by_later_read() {
+        let msg = new_msg_body("X-Keep: yes\r\nX-Drop: no\r\nSubject: hi\r\n\r\nBody");
+        // Read X-Drop before retaining, to confirm it starts out present.
+        k9::assert_equal!(
+            msg.get_first_named_header_value("X-Drop").await.unwrap(),
+            Some("no".into())
+        );
+
+        msg.retain_headers(|_, hdr| !hdr.get_name().eq_ignore_ascii_case(b"X-Drop"))
+            .await
+            .unwrap();
+
+        k9::assert_equal!(
+            msg.get_all_headers().await.unwrap(),
+            vec![
+                (BString::from("X-Keep"), BString::from("yes")),
+                (BString::from("Subject"), BString::from("hi")),
+            ]
         );
     }
 
