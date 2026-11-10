@@ -1,4 +1,4 @@
-use crate::header::{HeaderParseResult, MessageConformance};
+use crate::header::MessageConformance;
 use crate::headermap::HeaderMap;
 use crate::strings::IntoSharedString;
 use crate::{
@@ -212,11 +212,10 @@ impl<'a> MimePart<'a> {
         is_top_level: bool,
         nesting_depth: usize,
     ) -> Result<Self> {
-        let HeaderParseResult {
-            headers,
-            body_offset,
-            overall_conformance: mut conformance,
-        } = Header::parse_headers(bytes.clone())?;
+        let parsed = Header::parse_headers(bytes.clone())?;
+        let mut conformance = parsed.overall_conformance();
+        let body_offset = parsed.body_offset();
+        let headers = parsed.into_headers();
 
         let body_len = bytes.len();
 

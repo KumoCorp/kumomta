@@ -1,6 +1,6 @@
 use chrono::FixedOffset;
 use kumo_chrono_helper::DateTime;
-use mailparsing::{Header, HeaderMap, HeaderParseResult, MailParsingError, MimePart};
+use mailparsing::{Header, HeaderMap, MailParsingError, MimePart};
 use std::io::prelude::*;
 use std::io::ErrorKind;
 use std::ops::Deref;
@@ -142,8 +142,9 @@ impl MailEntry {
             .data()
             .expect("read_data should have returned an Err!");
 
-        let HeaderParseResult { headers, .. } =
-            Header::parse_headers(bytes).map_err(MailEntryError::ParseError)?;
+        let headers = Header::parse_headers(bytes)
+            .map_err(MailEntryError::ParseError)?
+            .into_headers();
 
         Ok(headers)
     }

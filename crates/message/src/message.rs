@@ -20,9 +20,7 @@ use kumo_log_types::rfc5965::ARFReport;
 use kumo_prometheus::declare_metric;
 #[cfg(feature = "impl")]
 use mailparsing::{AuthenticationResult, AuthenticationResults, EncodeHeaderValue};
-use mailparsing::{
-    CheckFixSettings, DecodedBody, Header, HeaderParseResult, MessageConformance, MimePart,
-};
+use mailparsing::{CheckFixSettings, DecodedBody, Header, MessageConformance, MimePart};
 #[cfg(feature = "impl")]
 use mlua::{IntoLua, LuaSerdeExt, UserData, UserDataMethods};
 #[cfg(feature = "impl")]
@@ -1117,10 +1115,10 @@ impl Message {
     ) -> anyhow::Result<AuthenticationResult> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
-
-        let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
+        let parsed = mailparsing::Header::parse_headers(mailparsing::SharedString::from(
+            data.as_ref().as_ref(),
+        ))?;
+        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { parsed };
 
         let arc = ARC::verify(&message, &**resolver).await;
         Ok(arc.authentication_result())
@@ -1135,9 +1133,10 @@ impl Message {
     ) -> anyhow::Result<()> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
-        let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
+        let parsed = mailparsing::Header::parse_headers(mailparsing::SharedString::from(
+            data.as_ref().as_ref(),
+        ))?;
+        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { parsed };
         let arc = ARC::verify(&message, &**resolver).await;
 
         let headers = arc.seal(&message, auth_results, signer.signer())?;
@@ -1161,11 +1160,11 @@ impl Message {
     ) -> anyhow::Result<Vec<AuthenticationResult>> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
-
-        let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
+        let parsed = mailparsing::Header::parse_headers(mailparsing::SharedString::from(
+            data.as_ref().as_ref(),
+        ))?;
         if parsed
-            .overall_conformance
+            .overall_conformance()
             .contains(MessageConformance::NON_CANONICAL_LINE_ENDINGS)
         {
             return Ok(vec![AuthenticationResult {
@@ -1176,7 +1175,7 @@ impl Message {
                 props: Default::default(),
             }]);
         }
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
+        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { parsed };
 
         let results = kumo_dkim::verify_email_with_resolver(&message, &**resolver).await?;
         Ok(results)
@@ -1235,8 +1234,7 @@ impl Message {
         header_name: &str,
     ) -> anyhow::Result<Option<HeaderAddressList>> {
         let data = self.data().await?;
-        let HeaderParseResult { headers, .. } =
-            mailparsing::Header::parse_headers(data.as_ref().as_ref())?;
+        let headers = mailparsing::Header::parse_headers(data.as_ref().as_ref())?.into_headers();
 
         match headers.get_first(header_name) {
             Some(hdr) => {
@@ -1253,7 +1251,7 @@ impl Message {
         name: &str,
     ) -> anyhow::Result<Option<BString>> {
         let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
+        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
 
         match headers.get_first(name) {
             Some(hdr) => Ok(Some(
@@ -1266,7 +1264,7 @@ impl Message {
 
     pub async fn get_all_named_header_values(&self, name: &str) -> anyhow::Result<Vec<BString>> {
         let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
+        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
 
         let mut values = vec![];
         for hdr in headers.iter_named(name) {
@@ -1280,7 +1278,7 @@ impl Message {
 
     pub async fn get_all_headers(&self) -> anyhow::Result<Vec<(BString, BString)>> {
         let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
+        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
 
         let mut values = vec![];
         for hdr in headers.iter() {
@@ -1299,11 +1297,9 @@ impl Message {
     ) -> anyhow::Result<()> {
         let data = self.data().await?;
         let mut new_data = Vec::with_capacity(data.len());
-        let HeaderParseResult {
-            headers,
-            body_offset,
-            ..
-        } = Header::parse_headers(data.as_ref().as_ref())?;
+        let parsed = Header::parse_headers(data.as_ref().as_ref())?;
+        let body_offset = parsed.body_offset();
+        let headers = parsed.into_headers();
         for (idx, hdr) in headers.iter().enumerate() {
             let retain = (func)(idx, hdr);
             if !retain {
@@ -1355,7 +1351,7 @@ impl Message {
             .collect::<anyhow::Result<_>>()?;
 
         let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
+        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
 
         let mut accumulators: Vec<PerSpecAccumulator> = compiled
             .iter()

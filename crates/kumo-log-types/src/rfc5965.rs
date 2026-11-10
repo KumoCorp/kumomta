@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use bstr::{BStr, BString, ByteSlice};
 use chrono::Utc;
 use kumo_chrono_helper::DateTime;
-use mailparsing::{BStringUtf8, Header, HeaderParseResult, MimePart};
+use mailparsing::{BStringUtf8, Header, MimePart};
 use rfc5321::parser::EnvelopeAddress;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -79,11 +79,9 @@ impl ARFReport {
                 continue;
             };
 
-            if let Ok(HeaderParseResult { headers, .. }) =
-                Header::parse_headers(returned.as_slice())
-            {
+            if let Ok(parsed) = Header::parse_headers(returned.as_slice()) {
                 // Look for x-headers that might be our supplemental trace headers
-                for hdr in headers.iter() {
+                for hdr in parsed.headers().iter() {
                     if !(hdr.get_name().starts_with_str("X-")
                         || hdr.get_name().starts_with_str("x-"))
                     {
@@ -191,11 +189,11 @@ impl ARFReport {
 }
 
 pub(crate) fn extract_headers(part: &[u8]) -> anyhow::Result<BTreeMap<String, Vec<BString>>> {
-    let HeaderParseResult { headers, .. } = Header::parse_headers(part)?;
+    let parsed = Header::parse_headers(part)?;
 
     let mut extensions = BTreeMap::new();
 
-    for hdr in headers.iter() {
+    for hdr in parsed.headers().iter() {
         let name = String::from_utf8_lossy(&hdr.get_name()).to_ascii_lowercase();
         extensions
             .entry(name)
