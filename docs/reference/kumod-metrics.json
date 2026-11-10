@@ -894,6 +894,24 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "message_header_parse_cache_hit",
+    "help": "Number of header reads served from the per-message cached header parse.",
+    "doc": null,
+    "metric_type": "Counter",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "message_header_parse_cache_miss",
+    "help": "Number of header reads that had to parse the header block because the\nper-message cache was empty.",
+    "doc": null,
+    "metric_type": "Counter",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "message_meta_load_latency",
     "help": "How long it takes to load message metadata from spool",
     "doc": "High values indicate IO pressure which may be\nalleviated by tuning other constraints and/or\n[RocksDB Parameters](../../kumo/define_spool/rocks_params.md)",

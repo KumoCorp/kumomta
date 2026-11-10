@@ -20,7 +20,10 @@ use kumo_log_types::rfc5965::ARFReport;
 use kumo_prometheus::declare_metric;
 #[cfg(feature = "impl")]
 use mailparsing::{AuthenticationResult, AuthenticationResults, EncodeHeaderValue};
-use mailparsing::{CheckFixSettings, DecodedBody, Header, MessageConformance, MimePart};
+use mailparsing::{
+    CheckFixSettings, DecodedBody, Header, HeaderParseResult, MailParsingError, MessageConformance,
+    MimePart, SharedString,
+};
 #[cfg(feature = "impl")]
 use mlua::{IntoLua, LuaSerdeExt, UserData, UserDataMethods};
 #[cfg(feature = "impl")]
@@ -86,6 +89,17 @@ static DATA_COUNT: IntGauge("message_data_resident_count");
 }
 
 static NO_DATA: LazyLock<Arc<Box<[u8]>>> = LazyLock::new(|| Arc::new(vec![].into_boxed_slice()));
+
+declare_metric! {
+/// Number of header reads served from the per-message cached header parse.
+static HEADER_PARSE_CACHE_HIT: IntCounter("message_header_parse_cache_hit");
+}
+
+declare_metric! {
+/// Number of header reads that had to parse the header block because the
+/// per-message cache was empty.
+static HEADER_PARSE_CACHE_MISS: IntCounter("message_header_parse_cache_miss");
+}
 
 declare_metric! {
 /// How many seconds it takes to save a message to spool.
@@ -241,6 +255,7 @@ impl ResidentData {
 struct MessageInner {
     metadata: Option<ResidentMeta>,
     data: Option<ResidentData>,
+    parsed_headers: Option<Box<Result<HeaderParseResult<'static>, MailParsingError>>>,
     flags: MessageFlags,
     num_attempts: u16,
     due: Option<DateTime<Utc>>,
@@ -260,6 +275,7 @@ impl MessageInner {
 
     /// Installs `data` as the resident body, or clears it when `data` is empty.
     fn set_data(&mut self, data: Arc<Box<[u8]>>) {
+        self.parsed_headers = None;
         if data.is_empty() {
             self.data = None;
         } else if let Some(resident) = &mut self.data {
@@ -472,6 +488,7 @@ impl Message {
                         schedule: None,
                     }))),
                     data: ResidentData::maybe(data),
+                    parsed_headers: None,
                     flags: MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
@@ -506,6 +523,7 @@ impl Message {
                 inner: Mutex::new(MessageInner {
                     metadata: Some(ResidentMeta::new(Box::new(metadata))),
                     data: None,
+                    parsed_headers: None,
                     flags,
                     num_attempts: 0,
                     due: None,
@@ -529,6 +547,7 @@ impl Message {
                 inner: Mutex::new(MessageInner {
                     metadata: Some(ResidentMeta::new(Box::new(metadata))),
                     data: ResidentData::maybe(data),
+                    parsed_headers: None,
                     flags: flags | MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
@@ -835,6 +854,7 @@ impl Message {
             anyhow::bail!("Cannot shrink message: DATA_DIRTY");
         }
         if inner.data.take().is_some() {
+            inner.parsed_headers = None;
             did_shrink = true;
         }
         Ok(did_shrink)
@@ -853,6 +873,7 @@ impl Message {
             did_shrink = true;
         }
         if inner.data.take().is_some() {
+            inner.parsed_headers = None;
             did_shrink = true;
         }
         Ok(did_shrink)
@@ -958,6 +979,34 @@ impl Message {
             return Ok(self.get_data_maybe_not_loaded());
         }
         self.load_data().await
+    }
+
+    /// Runs `f` against the resident body's parsed header block.
+    ///
+    /// `f` runs under the inner lock and must not re-enter the message or
+    /// otherwise block. A failed parse is cached too: a later call gets the
+    /// same error without re-parsing.
+    async fn with_headers<R>(
+        &self,
+        f: impl FnOnce(&HeaderParseResult<'static>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        self.load_data_if_needed().await?;
+        let mut inner = self.msg_and_id.inner.lock();
+        if inner.parsed_headers.is_none() {
+            let parsed = Header::parse_headers(SharedString::from(inner.data_arc()));
+            inner.parsed_headers = Some(Box::new(parsed));
+            HEADER_PARSE_CACHE_MISS.inc();
+        } else {
+            HEADER_PARSE_CACHE_HIT.inc();
+        }
+        match inner
+            .parsed_headers
+            .as_deref()
+            .expect("parsed_headers filled above")
+        {
+            Ok(parsed) => f(parsed),
+            Err(err) => Err(err.clone().into()),
+        }
     }
 
     pub async fn load_meta(&self) -> anyhow::Result<()> {
@@ -1233,62 +1282,74 @@ impl Message {
         &self,
         header_name: &str,
     ) -> anyhow::Result<Option<HeaderAddressList>> {
-        let data = self.data().await?;
-        let headers = mailparsing::Header::parse_headers(data.as_ref().as_ref())?.into_headers();
-
-        match headers.get_first(header_name) {
-            Some(hdr) => {
-                let list = hdr.as_address_list()?;
-                let result: HeaderAddressList = list.into();
-                Ok(Some(result))
+        self.with_headers(|parsed| {
+            match parsed
+                .headers()
+                .iter()
+                .find(|hdr| header_name_matches(hdr, header_name))
+            {
+                Some(hdr) => {
+                    let list = hdr.as_address_list()?;
+                    let result: HeaderAddressList = list.into();
+                    Ok(Some(result))
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
-        }
+        })
+        .await
     }
 
     pub async fn get_first_named_header_value(
         &self,
         name: &str,
     ) -> anyhow::Result<Option<BString>> {
-        let data = self.data().await?;
-        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
-
-        match headers.get_first(name) {
-            Some(hdr) => Ok(Some(
-                hdr.as_unstructured()
-                    .unwrap_or_else(|_| hdr.get_raw_value().into()),
-            )),
-            None => Ok(None),
-        }
+        self.with_headers(|parsed| {
+            match parsed
+                .headers()
+                .iter()
+                .find(|hdr| header_name_matches(hdr, name))
+            {
+                Some(hdr) => Ok(Some(
+                    hdr.as_unstructured()
+                        .unwrap_or_else(|_| hdr.get_raw_value().into()),
+                )),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     pub async fn get_all_named_header_values(&self, name: &str) -> anyhow::Result<Vec<BString>> {
-        let data = self.data().await?;
-        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
-
-        let mut values = vec![];
-        for hdr in headers.iter_named(name) {
-            values.push(
-                hdr.as_unstructured()
-                    .unwrap_or_else(|_| hdr.get_raw_value().into()),
-            );
-        }
-        Ok(values)
+        self.with_headers(|parsed| {
+            let mut values = vec![];
+            for hdr in parsed
+                .headers()
+                .iter()
+                .filter(|hdr| header_name_matches(hdr, name))
+            {
+                values.push(
+                    hdr.as_unstructured()
+                        .unwrap_or_else(|_| hdr.get_raw_value().into()),
+                );
+            }
+            Ok(values)
+        })
+        .await
     }
 
     pub async fn get_all_headers(&self) -> anyhow::Result<Vec<(BString, BString)>> {
-        let data = self.data().await?;
-        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
-
-        let mut values = vec![];
-        for hdr in headers.iter() {
-            values.push((
-                hdr.get_name().into(),
-                hdr.as_unstructured()
-                    .unwrap_or_else(|_| hdr.get_raw_value().into()),
-            ));
-        }
-        Ok(values)
+        self.with_headers(|parsed| {
+            let mut values = vec![];
+            for hdr in parsed.headers().iter() {
+                values.push((
+                    hdr.get_name().into(),
+                    hdr.as_unstructured()
+                        .unwrap_or_else(|_| hdr.get_raw_value().into()),
+                ));
+            }
+            Ok(values)
+        })
+        .await
     }
 
     pub async fn retain_headers<F: FnMut(usize, &Header) -> bool>(
@@ -1350,29 +1411,31 @@ impl Message {
             .map(CompiledImportHeaderSpec::compile)
             .collect::<anyhow::Result<_>>()?;
 
-        let data = self.data().await?;
-        let headers = Header::parse_headers(data.as_ref().as_ref())?.into_headers();
+        let (accumulators, indices_to_remove) = self
+            .with_headers(|parsed| {
+                let mut accumulators: Vec<PerSpecAccumulator> = compiled
+                    .iter()
+                    .map(|s| PerSpecAccumulator::new(s.match_mode))
+                    .collect();
+                let mut indices_to_remove: HashSet<usize> = HashSet::new();
 
-        let mut accumulators: Vec<PerSpecAccumulator> = compiled
-            .iter()
-            .map(|s| PerSpecAccumulator::new(s.match_mode))
-            .collect();
-        let mut indices_to_remove: HashSet<usize> = HashSet::new();
-
-        for (idx, hdr) in headers.iter().enumerate() {
-            let hdr_name = hdr.get_name();
-            for (spec_idx, spec) in compiled.iter().enumerate() {
-                if spec.matches(hdr_name) {
-                    let key = spec.target_key(&hdr.get_name_lossy());
-                    let value = hdr.as_unstructured()?.to_str_lossy().to_string();
-                    accumulators[spec_idx].record(key, value);
-                    if spec.remove {
-                        indices_to_remove.insert(idx);
+                for (idx, hdr) in parsed.headers().iter().enumerate() {
+                    let hdr_name = hdr.get_name();
+                    for (spec_idx, spec) in compiled.iter().enumerate() {
+                        if spec.matches(hdr_name) {
+                            let key = spec.target_key(&hdr.get_name_lossy());
+                            let value = hdr.as_unstructured()?.to_str_lossy().to_string();
+                            accumulators[spec_idx].record(key, value);
+                            if spec.remove {
+                                indices_to_remove.insert(idx);
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
-            }
-        }
+                Ok((accumulators, indices_to_remove))
+            })
+            .await?;
 
         for acc in accumulators {
             acc.write_to(self).await?;
@@ -1546,6 +1609,10 @@ fn imported_header_name(name: &str) -> String {
 
 fn is_x_header(name: &[u8]) -> bool {
     name.starts_with_str("X-") || name.starts_with_str("x-")
+}
+
+fn header_name_matches(hdr: &Header, name: &str) -> bool {
+    hdr.get_name().eq_ignore_ascii_case(name.as_bytes())
 }
 
 #[derive(Default, Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -2977,11 +3044,66 @@ Body\r
         k9::assert_equal!(msg.get_due(), None);
     }
 
+    /// The parse that `with_headers` serves from its cache must be
+    /// bit-identical, across every outcome a reception can hit, to a fresh
+    /// `Header::parse_headers` over the same bytes.
+    #[tokio::test]
+    async fn cached_parse_matches_fresh() {
+        async fn check(raw: &'static [u8]) {
+            let msg = new_msg_body(raw);
+            let data = msg.data().await.unwrap();
+            let fresh = Header::parse_headers(data.as_ref().as_ref());
+            match fresh {
+                Ok(fresh) => {
+                    msg.with_headers(|p| {
+                        k9::assert_equal!(p.body_offset(), fresh.body_offset());
+                        k9::assert_equal!(p.overall_conformance(), fresh.overall_conformance());
+                        k9::assert_equal!(
+                            format!("{:?}", p.headers()),
+                            format!("{:?}", fresh.headers())
+                        );
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+                Err(fresh_err) => {
+                    let got = msg.with_headers(|_| Ok(())).await.unwrap_err();
+                    k9::assert_equal!(got.to_string(), fresh_err.to_string());
+                }
+            }
+        }
+
+        // ASCII only
+        check(b"Subject: Hello\r\nFrom: a@example.com\r\n\r\nBody").await;
+        check(b"Subject: \xe9 hi\r\nFrom: a@example.com\r\n\r\nBody").await; // 8-bit in headers
+        check(b"Subject: Hello\r\nFrom: a@example.com\r\n\r\nBody \xe9").await; // 8-bit in body
+                                                                                // LF-only endings
+        check(b"Subject: Hello\nFrom: a@example.com\n\nBody").await;
+        check(b"Subject: Hello\r\nFrom: a@example.com\r\n").await; // no blank line
+        check(b"\r\nSubject: Hello\r\n\r\nBody").await; // blank first line
+    }
+
+    /// Replacing the body clears the cached parse. A later read then re-parses
+    /// against the new bytes instead of returning headers from the old ones.
+    #[tokio::test]
+    async fn cache_invalidated_on_assign() {
+        let msg = new_msg_body(X_HDR_CONTENT);
+        msg.with_headers(|_| Ok(())).await.unwrap();
+        assert!(msg.msg_and_id.inner.lock().parsed_headers.is_some());
+
+        msg.assign_data(X_HDR_CONTENT.as_bytes().to_vec());
+        assert!(
+            msg.msg_and_id.inner.lock().parsed_headers.is_none(),
+            "assign_data must drop the cached parse"
+        );
+    }
+
     #[cfg(all(test, target_pointer_width = "64"))]
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Message>(), 8);
-        assert_eq!(std::mem::size_of::<MessageInner>(), 32);
-        assert_eq!(std::mem::size_of::<MessageWithId>(), 72);
+        assert_eq!(std::mem::size_of::<MessageInner>(), 40);
+        assert_eq!(std::mem::size_of::<MessageWithId>(), 80);
     }
 }
