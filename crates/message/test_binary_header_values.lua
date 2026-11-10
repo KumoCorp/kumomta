@@ -89,3 +89,7 @@ utils.assert_eq(r.method, 'spf')
 utils.assert_eq(r.result, 'pass')
 utils.assert_eq(r.reason, 'good\xc3\xa9sig')
 utils.assert_eq(r.props['smtp.mailfrom'], 't\xc3\xa9st')
+
+local msg7 = new_msg 'X-Raw: \xff\xfe\x80\r\nSubject: ok\r\n\r\nBody'
+local raw = msg7:parse_mime().headers:get_first_named('X-Raw').raw_value
+utils.assert_eq(raw, '\xff\xfe\x80')
