@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 anyhow = {workspace=true}
 chrono = {workspace=true, default-features=false, features=["serde", "clock"]}
+tokio = {workspace=true, features=["time"]}
 
 [lints]
 workspace = true

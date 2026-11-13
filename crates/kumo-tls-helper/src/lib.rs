@@ -9,6 +9,7 @@ pub use traits::*;
 
 use hickory_proto::rr::rdata::tlsa::{CertUsage, Matching, Selector};
 use hickory_proto::rr::rdata::TLSA;
+use kumo_chrono_helper::Instant;
 use openssl::pkey::PKey;
 use openssl::ssl::{DaneMatchType, DaneSelector, DaneUsage, SslOptions};
 use openssl::x509::X509;
@@ -17,7 +18,7 @@ use rustls_pemfile::certs;
 use std::io::BufReader;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 use tokio_rustls::rustls::client::danger::ServerCertVerifier;
 use tokio_rustls::rustls::crypto::{aws_lc_rs as provider, CryptoProvider};
 use tokio_rustls::rustls::{ClientConfig, SupportedCipherSuite};
@@ -97,17 +98,14 @@ impl RustlsCacheKey {
     }
 
     async fn set(self, value: Arc<ClientConfig>) {
-        RUSTLS_CACHE
-            .insert(
-                self,
-                value,
-                // We allow the state to be cached for up to 15 minutes at
-                // a time so that we have an opportunity to reload the
-                // system certificates within a reasonable time frame
-                // as/when they are updated by the system.
-                Instant::now() + Duration::from_secs(15 * 60),
-            )
-            .await;
+        // Cap the cache lifetime at 15 minutes to bound how long a reloaded
+        // system certificate can take to reach the cached client config.
+        let Some(expiration) = Instant::now().checked_add(Duration::from_secs(15 * 60)) else {
+            // 15 minutes past a monotonic now cannot overflow on any real
+            // system; if it somehow did, decline to cache rather than panic.
+            return;
+        };
+        RUSTLS_CACHE.insert(self, value, expiration.into()).await;
     }
 }
 

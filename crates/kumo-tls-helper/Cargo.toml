@@ -7,6 +7,7 @@ description = "Shared TLS configuration helpers for KumoMTA"
 [dependencies]
 anyhow = {workspace=true}
 hickory-proto = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 linkme = {workspace=true}
 lruttl = {path="../lruttl"}
 openssl = {workspace=true}

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 pub use chrono::{self, DateTime, TimeZone, Utc};
 
 // chrono has a slightly awkward API that returns Option<T> in
@@ -33,4 +35,88 @@ pub fn minutes(minutes: i64) -> anyhow::Result<chrono::Duration> {
 pub fn days(days: i64) -> anyhow::Result<chrono::Duration> {
     chrono::Duration::try_days(days)
         .ok_or_else(|| anyhow::anyhow!("{days} is out of range for chrono::Duration::try_days"))
+}
+
+/// A monotonic clock instant whose arithmetic cannot panic.
+///
+/// Both `std::time::Instant` and `tokio::time::Instant` implement `+`/`-` that
+/// panic when the result is out of range. This wrapper omits those operators
+/// and exposes only `checked_*` arithmetic that returns `None` on overflow,
+/// obliging the caller to handle the out-of-range case instead of risking a
+/// panic. It wraps `tokio::time::Instant` to follow tokio's test clock, and
+/// converts to and from both the std and tokio instants at interop boundaries.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instant(tokio::time::Instant);
+
+impl Instant {
+    /// Returns an instant corresponding to now.
+    pub fn now() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+
+    /// Returns the instant `duration` after this one, or `None` if that would
+    /// overflow the underlying representation.
+    pub fn checked_add(self, duration: Duration) -> Option<Self> {
+        self.0.checked_add(duration).map(Self)
+    }
+
+    /// Returns the instant `duration` before this one, or `None` if that would
+    /// underflow the underlying representation.
+    pub fn checked_sub(self, duration: Duration) -> Option<Self> {
+        self.0.checked_sub(duration).map(Self)
+    }
+
+    /// Returns the duration elapsed from `earlier` to this instant, or `None`
+    /// if `earlier` is later than this instant.
+    pub fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
+        self.0.checked_duration_since(earlier.0)
+    }
+
+    /// Returns the duration elapsed from `earlier` to this instant, or a zero
+    /// duration if `earlier` is later than this instant.
+    pub fn saturating_duration_since(self, earlier: Self) -> Duration {
+        self.0.saturating_duration_since(earlier.0)
+    }
+
+    /// Returns the duration elapsed since this instant, or `None` if this
+    /// instant is later than now.
+    pub fn checked_elapsed(self) -> Option<Duration> {
+        Self::now().checked_duration_since(self)
+    }
+}
+
+impl std::fmt::Debug for Instant {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(fmt)
+    }
+}
+
+// Conversion to and from the raw std/tokio types is all this module does.
+#[allow(clippy::disallowed_types)]
+mod instant_interop {
+    use super::Instant;
+
+    impl From<std::time::Instant> for Instant {
+        fn from(instant: std::time::Instant) -> Self {
+            Self(tokio::time::Instant::from_std(instant))
+        }
+    }
+
+    impl From<tokio::time::Instant> for Instant {
+        fn from(instant: tokio::time::Instant) -> Self {
+            Self(instant)
+        }
+    }
+
+    impl From<Instant> for std::time::Instant {
+        fn from(instant: Instant) -> Self {
+            instant.0.into_std()
+        }
+    }
+
+    impl From<Instant> for tokio::time::Instant {
+        fn from(instant: Instant) -> Self {
+            instant.0
+        }
+    }
 }
