@@ -97,6 +97,7 @@ pub struct Identity {
 pub enum IdentityContext {
     SmtpAuthPlainAuthentication,
     SmtpAuthPlainAuthorization,
+    SmtpAuthLogin,
     HttpBasicAuth,
     BearerToken,
     ProxyAuthRfc1929,

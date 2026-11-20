@@ -1,6 +1,6 @@
 #![allow(clippy::result_large_err)]
 use crate::client_types::*;
-use crate::parser::{Command, Domain, EsmtpParameter, ForwardPath, ReversePath};
+use crate::parser::{Command, Domain, EsmtpParameter, ForwardPath, ReversePath, REDACTED};
 use crate::{AsyncReadAndWrite, BoxedAsyncReadAndWrite};
 use bstr::ByteSlice;
 use hickory_proto::rr::rdata::TLSA;
@@ -735,6 +735,12 @@ impl SmtpClient {
         self.ehlo_common(response)
     }
 
+    /// Returns the capabilities from the server's most recent `EHLO` or
+    /// `LHLO` response, keyed by upper-cased capability name.
+    pub fn capabilities(&self) -> &HashMap<String, EsmtpCapability> {
+        &self.capabilities
+    }
+
     fn ehlo_common(
         &mut self,
         response: Response,
@@ -784,6 +790,79 @@ impl SmtpClient {
         }
 
         Ok(())
+    }
+
+    /// Authenticate using the LOGIN mechanism, sending the username and
+    /// then the password to the server. Returns an error if the server
+    /// rejects either value.
+    pub async fn auth_login(
+        &mut self,
+        username: &str,
+        password: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let password = password.unwrap_or("");
+
+        let response = self
+            .send_command(&Command::Auth {
+                sasl_mech: "LOGIN".to_string(),
+                initial_response: None,
+            })
+            .await?;
+        if response.code != 334 {
+            return Err(ClientError::Rejected(response));
+        }
+
+        // Sent in reply to the challenge rather than as an initial-response,
+        // because some servers that offer LOGIN reject an initial-response.
+        let response = self
+            .send_sasl_response(&data_encoding::BASE64.encode(username.as_bytes()))
+            .await?;
+        if response.code != 334 {
+            return Err(ClientError::Rejected(response));
+        }
+
+        let response = self
+            .send_sasl_response(&data_encoding::BASE64.encode(password.as_bytes()))
+            .await?;
+        if response.code != 235 {
+            return Err(ClientError::Rejected(response));
+        }
+
+        Ok(())
+    }
+
+    /// Send `response` as one line of a SASL exchange and wait for the
+    /// server's reply.  `response` is sent as-is: it is normally base64
+    /// encoded by the caller, or `*` to cancel the exchange.  Traces show
+    /// a redacted placeholder in place of `response`, because it usually
+    /// holds a credential.
+    pub async fn send_sasl_response(&mut self, response: &str) -> Result<Response, ClientError> {
+        let line = format!("{response}\r\n");
+
+        tracing::trace!("send->{}: {REDACTED}", self.hostname);
+        if self.socket.is_some() {
+            if let Some(tracer) = &self.tracer {
+                WriteTracer::trace(tracer, &format!("{REDACTED}\r\n"));
+            }
+        }
+
+        let timeout_duration = self.timeouts.auth_timeout;
+        let write_timeout = timeout_duration.min(Duration::from_secs(60));
+        self.write_all_with_timeout(
+            write_timeout,
+            line.as_bytes(),
+            || ClientError::TimeOutRequest {
+                duration: write_timeout,
+                commands: vec![],
+            },
+            |error| ClientError::WriteError {
+                error,
+                commands: vec![],
+            },
+        )
+        .await?;
+
+        self.read_response(None, timeout_duration).await
     }
 
     /// Send the STARTTLS command and, if the server accepts it, perform the TLS

@@ -2118,6 +2118,7 @@ fn encode_xclient_params(params: &[XClientParameter]) -> Vec<u8> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use data_encoding::BASE64;
 
     #[test]
     fn test_string() {
@@ -2394,11 +2395,12 @@ Ok(
 
     #[test]
     fn test_auth_with_initial_response() {
+        let response = BASE64.encode(b"user:pass");
         k9::assert_equal!(
-            unwrapper(Command::parse("AUTH PLAIN dXNlcjpwYXNz")),
+            unwrapper(Command::parse(format!("AUTH PLAIN {response}"))),
             MaybePartialCommand::Full(Command::Auth {
                 sasl_mech: "PLAIN".into(),
-                initial_response: Some("dXNlcjpwYXNz".into()),
+                initial_response: Some(response),
             })
         );
     }
@@ -2407,7 +2409,8 @@ Ok(
     fn test_auth_trailing_garbage_is_partial_auth() {
         // A malformed AUTH line still parses as Partial with the Auth verb
         // and a non-empty `remainder`.
-        match Command::parse("AUTH PLAIN dXNlcjpwYXNz garbage") {
+        let response = BASE64.encode(b"user:pass");
+        match Command::parse(format!("AUTH PLAIN {response} garbage")) {
             Ok(MaybePartialCommand::Partial {
                 verb, remainder, ..
             }) => {
@@ -2426,6 +2429,30 @@ Ok(
             MaybePartialCommand::Full(Command::Auth {
                 sasl_mech: "PLAIN".into(),
                 initial_response: Some("=".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn test_auth_login_mechanism_only() {
+        k9::assert_equal!(
+            unwrapper(Command::parse("AUTH LOGIN")),
+            MaybePartialCommand::Full(Command::Auth {
+                sasl_mech: "LOGIN".into(),
+                initial_response: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_auth_login_with_initial_response() {
+        // Some clients pass the username as the initial-response
+        let username = BASE64.encode(b"daniel");
+        k9::assert_equal!(
+            unwrapper(Command::parse(format!("AUTH LOGIN {username}"))),
+            MaybePartialCommand::Full(Command::Auth {
+                sasl_mech: "LOGIN".into(),
+                initial_response: Some(username),
             })
         );
     }
@@ -3337,17 +3364,23 @@ Ok(
 
     #[test]
     fn test_encode_auth_with_response() {
-        assert_encode("AUTH PLAIN dXNlcjpwYXNz", "AUTH PLAIN dXNlcjpwYXNz\r\n");
+        let response = BASE64.encode(b"user:pass");
+        let encoded = format!("AUTH PLAIN {response}\r\n");
+        assert_encode(&format!("AUTH PLAIN {response}"), &encoded);
     }
 
     #[test]
     fn test_auth_redacts_for_logging_not_wire() {
+        let response = BASE64.encode(b"user:pass");
         let cmd = Command::Auth {
             sasl_mech: "PLAIN".to_string(),
-            initial_response: Some("dXNlcjpwYXNz".to_string()),
+            initial_response: Some(response.clone()),
         };
         // encode is the wire form and must contain the real credential.
-        k9::assert_equal!(cmd.encode(), BString::from("AUTH PLAIN dXNlcjpwYXNz\r\n"));
+        k9::assert_equal!(
+            cmd.encode(),
+            BString::from(format!("AUTH PLAIN {response}\r\n"))
+        );
         // Logging and Debug must not.
         k9::assert_equal!(
             cmd.encode_for_logging(),
