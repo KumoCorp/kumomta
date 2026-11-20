@@ -17,7 +17,7 @@ use mailparsing::MessageBuilder;
 use nix::unistd::{Uid, User};
 use parking_lot::Mutex;
 use rfc5321::parser::{ForwardPath, ReversePath};
-use rfc5321::{BatchSendSuccess, Response, SmtpClient, SmtpClientTimeouts};
+use rfc5321::{BatchSendSuccess, Response, SmtpClient, SmtpClientTimeouts, TlsOptions};
 use sqlite::{Connection, State};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -922,6 +922,23 @@ impl KumoDaemon {
         let banner = client.read_response(None, connect_timeout).await?;
         anyhow::ensure!(banner.code == 220, "unexpected banner: {banner:#?}");
         client.ehlo(host).await?;
+        Ok(client)
+    }
+
+    /// Returns an SMTP client that has negotiated STARTTLS and issued `EHLO`
+    /// again over the encrypted session, reflecting what the server
+    /// advertises under TLS in `capabilities()`. The daemon's self-signed
+    /// certificate is accepted.
+    pub async fn smtp_client_starttls(&self, host: &str) -> anyhow::Result<SmtpClient> {
+        let mut client = self.smtp_client(host).await?;
+        client
+            .starttls(TlsOptions {
+                insecure: true,
+                ..Default::default()
+            })
+            .await
+            .context("starttls")?;
+        client.ehlo(host).await.context("ehlo after starttls")?;
         Ok(client)
     }
 

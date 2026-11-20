@@ -102,6 +102,12 @@
    [proxy_connections_denied_total](../reference/metrics/proxy-server/proxy_connections_denied_total.md)
    metric.
 
+ * New
+   [smtp_auth_mechanisms](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms.md)
+   option to configure which SMTP `AUTH` mechanisms are enabled.  We now also
+   support the legacy `LOGIN` mechanism, which you can enable using this
+   option. Thanks to @ewandennis! #694
+
  * You may now monitor the status of your log consumers via kumod metrics. For
    [configure_local_logs](../reference/kumo/configure_local_logs/index.md) and
    [kumo.jsonl.new_writer](../reference/kumo.jsonl/new_writer.md), the status of

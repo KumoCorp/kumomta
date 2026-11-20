@@ -44,6 +44,7 @@ use rfc5321::{subject_name, AsyncReadAndWrite, BoxedAsyncReadAndWrite, Response,
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use smallvec::{smallvec, SmallVec};
 use spool::SpoolId;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -115,7 +116,8 @@ static SMTP_SERVER_AUTH_PLAIN: Single(
     authz: &str,
     authc: &str,
     password: &str,
-    connection_metadata: ConnectionMetaData
+    connection_metadata: ConnectionMetaData,
+    mechanism: &str
 ) -> SerdeWrappedValue<AuthKindResult>;
 }
 
@@ -157,6 +159,77 @@ enum CommandDisposition {
     Continue,
     /// Shut down the session; don't process any further commands
     Terminate,
+}
+
+/// The result of one step of a SASL exchange
+enum AuthStep<T> {
+    Value(T),
+    Done(CommandDisposition),
+}
+
+/// The `smtp_auth_mechanisms` listener option. Its inline capacity covers
+/// every `AuthMech` variant, because duplicates are rejected at load.
+type AuthMechList = SmallVec<[AuthMech; 2]>;
+
+/// Deserializes the `smtp_auth_mechanisms` listener option, returning an error
+/// if it lists the same mechanism twice.
+fn deserialize_smtp_auth_mechanisms<'de, D>(
+    deserializer: D,
+) -> Result<Option<AuthMechList>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mechanisms: Option<AuthMechList> = config::deserialize_optional_list(deserializer)?;
+    if let Some(mechanisms) = &mechanisms {
+        for (idx, mech) in mechanisms.iter().enumerate() {
+            if mechanisms[..idx].contains(mech) {
+                return Err(serde::de::Error::custom(format!(
+                    "smtp_auth_mechanisms lists {} more than once",
+                    mech.as_str()
+                )));
+            }
+        }
+    }
+    Ok(mechanisms)
+}
+
+/// The SASL mechanisms that the ESMTP server implements
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMech {
+    #[serde(rename = "PLAIN")]
+    Plain,
+    #[serde(rename = "LOGIN")]
+    Login,
+}
+
+impl AuthMech {
+    /// Mechanism names are case insensitive (RFC 4422)
+    fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("PLAIN") {
+            Some(Self::Plain)
+        } else if name.eq_ignore_ascii_case("LOGIN") {
+            Some(Self::Login)
+        } else {
+            None
+        }
+    }
+
+    /// The canonical name, however the client spelled it
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Plain => "PLAIN",
+            Self::Login => "LOGIN",
+        }
+    }
+
+    /// Returns the context recorded for the identity that this mechanism
+    /// authenticates
+    fn authentication_context(&self) -> IdentityContext {
+        match self {
+            Self::Plain => IdentityContext::SmtpAuthPlainAuthentication,
+            Self::Login => IdentityContext::SmtpAuthLogin,
+        }
+    }
 }
 
 /// Indicates how we should handle an incoming report
@@ -418,6 +491,7 @@ pub struct ConcreteEsmtpListenerParams {
     pub deferred_spool: bool,
     pub deferred_queue: bool,
     pub allow_xclient: bool,
+    pub smtp_auth_mechanisms: AuthMechList,
     pub require_proxy_protocol: bool,
 
     pub trace_headers: TraceHeaders,
@@ -532,6 +606,9 @@ impl ConcreteEsmtpListenerParams {
         if let Some(allow_xclient) = base.allow_xclient {
             self.allow_xclient = allow_xclient;
         }
+        if let Some(smtp_auth_mechanisms) = &base.smtp_auth_mechanisms {
+            self.smtp_auth_mechanisms = smtp_auth_mechanisms.clone();
+        }
         if let Some(require_proxy_protocol) = base.require_proxy_protocol {
             self.require_proxy_protocol = require_proxy_protocol;
         }
@@ -603,6 +680,7 @@ impl Default for ConcreteEsmtpListenerParams {
             invalid_line_endings: ConformanceDisposition::default(),
             line_length_hard_limit: MAX_LINE_LEN,
             allow_xclient: false,
+            smtp_auth_mechanisms: smallvec![AuthMech::Plain],
             require_proxy_protocol: false,
         }
     }
@@ -685,6 +763,9 @@ pub struct GenericEsmtpListenerParams {
 
     #[serde(default)]
     allow_xclient: Option<bool>,
+
+    #[serde(default, deserialize_with = "deserialize_smtp_auth_mechanisms")]
+    smtp_auth_mechanisms: Option<AuthMechList>,
 
     #[serde(default)]
     require_proxy_protocol: Option<bool>,
@@ -1910,15 +1991,23 @@ impl SmtpServerSession {
                 Ok(MaybePartialCommand::Full(Command::Ehlo(domain))) => {
                     let domain = domain.to_string();
 
-                    let mut extensions =
-                        vec!["PIPELINING", "ENHANCEDSTATUSCODES", "8BITMIME", "SMTPUTF8"];
+                    let mut extensions: Vec<String> =
+                        ["PIPELINING", "ENHANCEDSTATUSCODES", "8BITMIME", "SMTPUTF8"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect();
                     if self.tls_active.is_none() {
-                        extensions.push("STARTTLS");
-                    } else {
-                        extensions.push("AUTH PLAIN");
+                        extensions.push("STARTTLS".to_string());
+                    } else if !self.params.smtp_auth_mechanisms.is_empty() {
+                        let mut auth = String::from("AUTH");
+                        for mech in &self.params.smtp_auth_mechanisms {
+                            auth.push(' ');
+                            auth.push_str(mech.as_str());
+                        }
+                        extensions.push(auth);
                     }
                     if self.params.allow_xclient {
-                        extensions.push("XCLIENT ADDR PORT DESTADDR DESTPORT");
+                        extensions.push("XCLIENT ADDR PORT DESTADDR DESTPORT".to_string());
                     }
 
                     let extensions = match self
@@ -2646,6 +2735,230 @@ impl SmtpServerSession {
         Ok(())
     }
 
+    /// Read a single continuation line of a SASL exchange
+    async fn read_auth_line(&mut self, line: &str) -> anyhow::Result<AuthStep<String>> {
+        let raw = match self.read_line(Some(MAX_AUTH_LINE_LEN)).await? {
+            ReadLine::Disconnected => return Ok(AuthStep::Done(CommandDisposition::Terminate)),
+            ReadLine::Line(raw) => raw,
+            ReadLine::InvalidUtf8 => {
+                self.write_response(
+                    501,
+                    "5.5.2 Invalid UTF-8 in authentication exchange",
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Continue));
+            }
+            ReadLine::TimedOut => {
+                self.write_response(
+                    421,
+                    format!("4.3.2 {} idle too long", self.params.hostname),
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Terminate));
+            }
+            ReadLine::ShuttingDown => {
+                self.write_response(
+                    421,
+                    format!("4.3.2 {} shutting down", self.params.hostname),
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Terminate));
+            }
+            ReadLine::TooLong => {
+                self.write_response(
+                    500,
+                    "5.5.6 authentication exchange line too long",
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Continue));
+            }
+        };
+
+        if raw == "*" {
+            self.write_response(
+                501,
+                "5.5.0 AUTH cancelled by client",
+                Some(line.to_string()),
+                RejectDisconnect::If421,
+            )
+            .await?;
+            return Ok(AuthStep::Done(CommandDisposition::Continue));
+        }
+
+        Ok(AuthStep::Value(raw))
+    }
+
+    /// Collect the credential from an `AUTH PLAIN` exchange, a single base64
+    /// response holding `[authzid] NUL authcid NUL passwd` (RFC 4616)
+    async fn collect_plain_credentials(
+        &mut self,
+        initial_response: Option<String>,
+        line: &str,
+        redacted_response: &str,
+    ) -> anyhow::Result<AuthStep<(String, String, String)>> {
+        let raw_response = match initial_response {
+            Some(raw) => raw,
+            None => {
+                self.write_response(334, " ", None, RejectDisconnect::If421)
+                    .await?;
+                match self.read_auth_line(line).await? {
+                    AuthStep::Value(raw) => raw,
+                    AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+                }
+            }
+        };
+
+        let Ok(payload) = BASE64.decode(raw_response.as_bytes()) else {
+            self.write_response(
+                501,
+                "5.5.2 Invalid base64 response",
+                Some(redacted_response.to_string()),
+                RejectDisconnect::If421,
+            )
+            .await?;
+            return Ok(AuthStep::Done(CommandDisposition::Continue));
+        };
+
+        let mut fields = payload.split(|&b| b == 0);
+        let (authz, authc, pass) =
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(authz), Some(authc), Some(pass), None) => (
+                    std::str::from_utf8(authz),
+                    std::str::from_utf8(authc),
+                    std::str::from_utf8(pass),
+                ),
+                _ => {
+                    self.write_response(
+                        501,
+                        "5.5.2 Invalid decoded PLAIN response",
+                        Some(redacted_response.to_string()),
+                        RejectDisconnect::If421,
+                    )
+                    .await?;
+                    return Ok(AuthStep::Done(CommandDisposition::Continue));
+                }
+            };
+
+        let (authz, authc, pass) = match (authz, authc, pass) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            _ => {
+                self.write_response(
+                    501,
+                    "5.5.2 Invalid UTF8 in decoded PLAIN response",
+                    Some(redacted_response.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Continue));
+            }
+        };
+
+        // If no authorization id was set, assume the same as
+        // the authenticated id
+        let authz = if authz.is_empty() { authc } else { authz };
+
+        Ok(AuthStep::Value((
+            authz.to_string(),
+            authc.to_string(),
+            pass.to_string(),
+        )))
+    }
+
+    /// Collect the credential from an `AUTH LOGIN` exchange: unspecified, but
+    /// de-facto a `Username:` then `Password:` pair of base64 challenges
+    async fn collect_login_credentials(
+        &mut self,
+        initial_response: Option<String>,
+        line: &str,
+        redacted_response: &str,
+    ) -> anyhow::Result<AuthStep<(String, String)>> {
+        let raw_user = match initial_response {
+            Some(raw) => raw,
+            None => {
+                self.write_response(
+                    334,
+                    BASE64.encode(b"Username:"),
+                    None,
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                match self.read_auth_line(line).await? {
+                    AuthStep::Value(raw) => raw,
+                    AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+                }
+            }
+        };
+        let user = match self
+            .decode_login_field(&raw_user, redacted_response)
+            .await?
+        {
+            AuthStep::Value(user) => user,
+            AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+        };
+
+        self.write_response(
+            334,
+            BASE64.encode(b"Password:"),
+            None,
+            RejectDisconnect::If421,
+        )
+        .await?;
+        let raw_pass = match self.read_auth_line(line).await? {
+            AuthStep::Value(raw) => raw,
+            AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+        };
+        let pass = match self
+            .decode_login_field(&raw_pass, redacted_response)
+            .await?
+        {
+            AuthStep::Value(pass) => pass,
+            AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+        };
+
+        Ok(AuthStep::Value((user, pass)))
+    }
+
+    /// Decodes one base64 field of an `AUTH LOGIN` exchange, replying 501 if it
+    /// is not valid base64 or does not decode to UTF-8.
+    async fn decode_login_field(
+        &mut self,
+        raw: &str,
+        redacted_response: &str,
+    ) -> anyhow::Result<AuthStep<String>> {
+        let Ok(payload) = BASE64.decode(raw.as_bytes()) else {
+            self.write_response(
+                501,
+                "5.5.2 Invalid base64 response",
+                Some(redacted_response.to_string()),
+                RejectDisconnect::If421,
+            )
+            .await?;
+            return Ok(AuthStep::Done(CommandDisposition::Continue));
+        };
+
+        match String::from_utf8(payload) {
+            Ok(decoded) => Ok(AuthStep::Value(decoded)),
+            Err(_) => {
+                self.write_response(
+                    501,
+                    "5.5.2 Invalid UTF8 in decoded LOGIN response",
+                    Some(redacted_response.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                Ok(AuthStep::Done(CommandDisposition::Continue))
+            }
+        }
+    }
+
     async fn process_auth(
         &mut self,
         sasl_mech: String,
@@ -2680,7 +2993,9 @@ impl SmtpServerSession {
             .await?;
             return Ok(CommandDisposition::Continue);
         }
-        if sasl_mech != "PLAIN" {
+        let mech = AuthMech::from_name(&sasl_mech)
+            .filter(|mech| self.params.smtp_auth_mechanisms.contains(mech));
+        let Some(mech) = mech else {
             self.write_response(
                 504,
                 format!("5.5.4 AUTH {sasl_mech} not supported"),
@@ -2689,7 +3004,7 @@ impl SmtpServerSession {
             )
             .await?;
             return Ok(CommandDisposition::Continue);
-        }
+        };
         if self.tls_active.is_none() {
             self.write_response(
                 524,
@@ -2701,127 +3016,33 @@ impl SmtpServerSession {
             return Ok(CommandDisposition::Continue);
         }
 
-        let raw_response = if let Some(r) = initial_response {
-            r
-        } else {
-            self.write_response(334, " ", None, RejectDisconnect::If421)
-                .await?;
-            // The client's credential arrives on this continuation line;
-            // redacted_response, computed above, already masks it.
-            match self.read_line(Some(16384)).await? {
-                ReadLine::Disconnected => return Ok(CommandDisposition::Terminate),
-                ReadLine::Line(raw) => raw,
-                ReadLine::InvalidUtf8 => {
-                    self.write_response(
-                        501,
-                        "5.5.2 Invalid UTF-8 in authentication exchange",
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Continue);
-                }
-                ReadLine::TimedOut => {
-                    self.write_response(
-                        421,
-                        format!("4.3.2 {} idle too long", self.params.hostname),
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Terminate);
-                }
-                ReadLine::ShuttingDown => {
-                    self.write_response(
-                        421,
-                        format!("4.3.2 {} shutting down", self.params.hostname),
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Terminate);
-                }
-                ReadLine::TooLong => {
-                    self.write_response(
-                        500,
-                        "5.5.6 authentication exchange line too long",
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Continue);
-                }
-            }
-        };
-
-        if raw_response == "*" {
-            self.write_response(
-                501,
-                "5.5.0 AUTH cancelled by client",
-                Some(line),
-                RejectDisconnect::If421,
-            )
-            .await?;
-            return Ok(CommandDisposition::Continue);
-        }
-
-        // Keep decoding raw_response for the credential fields below, but log
-        // only the redacted `response` from here on.
+        // From here on, log the redacted stand-in, not what the client sends
         let response = redacted_response;
-        let Ok(payload) = BASE64.decode(raw_response.as_bytes()) else {
-            self.write_response(
-                501,
-                "5.5.2 Invalid base64 response",
-                Some(response),
-                RejectDisconnect::If421,
-            )
-            .await?;
-            return Ok(CommandDisposition::Continue);
-        };
 
-        // RFC 4616 says that the message is:
-        // [authzid] NUL authcid NUL passwd
-        let fields: Vec<_> = payload.split(|&b| b == 0).collect();
-        let (authz, authc, pass) = match fields.len() {
-            3 => (
-                std::str::from_utf8(&fields[0]),
-                std::str::from_utf8(&fields[1]),
-                std::str::from_utf8(&fields[2]),
-            ),
-            _ => {
-                self.write_response(
-                    501,
-                    "5.5.2 Invalid decoded PLAIN response",
-                    Some(response),
-                    RejectDisconnect::If421,
-                )
-                .await?;
-                return Ok(CommandDisposition::Continue);
-            }
+        let (authz, authc, pass) = match mech {
+            AuthMech::Plain => match self
+                .collect_plain_credentials(initial_response, &line, &response)
+                .await?
+            {
+                AuthStep::Value(credentials) => credentials,
+                AuthStep::Done(disposition) => return Ok(disposition),
+            },
+            AuthMech::Login => match self
+                .collect_login_credentials(initial_response, &line, &response)
+                .await?
+            {
+                // LOGIN only supplies a username and password. We reuse the
+                // username as the authorization identity too.
+                AuthStep::Value((authc, pass)) => (authc.clone(), authc, pass),
+                AuthStep::Done(disposition) => return Ok(disposition),
+            },
         };
-
-        let (authz, authc, pass) = match (authz, authc, pass) {
-            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-            _ => {
-                self.write_response(
-                    501,
-                    "5.5.2 Invalid UTF8 in decoded PLAIN response",
-                    Some(response),
-                    RejectDisconnect::If421,
-                )
-                .await?;
-                return Ok(CommandDisposition::Continue);
-            }
-        };
-
-        // If no authorization id was set, assume the same as
-        // the authenticated id
-        let authz = if authz.is_empty() { authc } else { authz };
+        let (authz, authc, pass) = (authz.as_str(), authc.as_str(), pass.as_str());
 
         let wrapped = match self
             .call_callback_sig(
                 &SMTP_SERVER_AUTH_PLAIN,
-                (authz, authc, pass, self.meta.clone()),
+                (authz, authc, pass, self.meta.clone(), mech.as_str()),
             )
             .await?
         {
@@ -2835,7 +3056,7 @@ impl SmtpServerSession {
 
         let attempted_identity = Identity {
             identity: authc.to_string(),
-            context: IdentityContext::SmtpAuthPlainAuthentication,
+            context: mech.authentication_context(),
         };
 
         let (success, auth_info) = match wrapped {
@@ -2850,23 +3071,25 @@ impl SmtpServerSession {
                 self.meta.set_meta("authn_id", authc);
 
                 let mut auth_info = self.meta.auth_info.lock();
-                auth_info.add_identity(Identity {
-                    identity: authz.to_string(),
-                    context: IdentityContext::SmtpAuthPlainAuthorization,
-                });
+                match mech {
+                    AuthMech::Plain => {
+                        auth_info.add_identity(Identity {
+                            identity: authz.to_string(),
+                            context: IdentityContext::SmtpAuthPlainAuthorization,
+                        });
+                    }
+                    // LOGIN's authz and authc are the same value. There isn't a
+                    // separate identity to add here.
+                    AuthMech::Login => {}
+                }
                 auth_info.add_identity(Identity {
                     identity: authc.to_string(),
-                    context: IdentityContext::SmtpAuthPlainAuthentication,
+                    context: mech.authentication_context(),
                 });
 
                 (true, auth_info.clone())
             }
             AuthKindResult::AuthInfo(info) => {
-                // Reconcile what they returned.
-                // In particular, they may not have explicitly
-                // populated identities with SmtpAuthPlainAuthentication or
-                // SmtpAuthPlainAuthorization contexts so we may
-                // need to infer something reasonable
                 let mut seen_authc = false;
                 let mut seen_authz = false;
 
@@ -2879,7 +3102,8 @@ impl SmtpServerSession {
 
                 for ident in &info.identities {
                     match ident.context {
-                        IdentityContext::SmtpAuthPlainAuthentication => {
+                        IdentityContext::SmtpAuthPlainAuthentication
+                        | IdentityContext::SmtpAuthLogin => {
                             seen_authc = true;
                             self.authentication_id.replace(ident.identity.to_string());
                         }
@@ -2891,6 +3115,8 @@ impl SmtpServerSession {
                     }
                 }
 
+                // When nothing is tagged as authentication, treat the callback's
+                // first identity as the one that authenticated.
                 if !seen_authc {
                     self.authentication_id = info
                         .identities
@@ -2898,6 +3124,8 @@ impl SmtpServerSession {
                         .map(|ident| ident.identity.to_string());
                 }
 
+                // When no identity is tagged as authorization, the authorization
+                // identity takes the value of the authentication identity.
                 if !seen_authz {
                     self.authorization_id = self.authentication_id.clone();
                 }
@@ -3579,6 +3807,11 @@ struct WriteError;
 /// This does not include the CRLF.
 const MAX_LINE_LEN: usize = 998;
 
+/// The maximum length of a SASL response line during `AUTH`. These lines are
+/// not SMTP commands and may exceed `MAX_LINE_LEN`. RFC 4954 section 4
+/// considers 12288 octets enough for deployed mechanisms.
+const MAX_AUTH_LINE_LEN: usize = 16384;
+
 #[derive(PartialEq)]
 enum ReadLine {
     Line(String),
@@ -3886,5 +4119,33 @@ mod test {
         assert!(!check_line_lengths(b"hello there\nhello there\n", 4, true));
         // Bare CR is a line terminator when splitting.
         assert!(check_line_lengths(b"hello there\rhello there\r", 12, true));
+    }
+
+    #[test]
+    fn smtp_auth_mechanisms_config() {
+        let params: GenericEsmtpListenerParams =
+            serde_json::from_str(r#"{"smtp_auth_mechanisms": ["LOGIN", "PLAIN"]}"#).unwrap();
+        k9::assert_equal!(
+            params.smtp_auth_mechanisms,
+            Some(smallvec![AuthMech::Login, AuthMech::Plain])
+        );
+
+        let params: GenericEsmtpListenerParams =
+            serde_json::from_str(r#"{"smtp_auth_mechanisms": {}}"#).unwrap();
+        k9::assert_equal!(params.smtp_auth_mechanisms, Some(smallvec![]));
+
+        serde_json::from_str::<GenericEsmtpListenerParams>(
+            r#"{"smtp_auth_mechanisms": ["CRAM-MD5"]}"#,
+        )
+        .unwrap_err();
+
+        let err = serde_json::from_str::<GenericEsmtpListenerParams>(
+            r#"{"smtp_auth_mechanisms": ["PLAIN", "LOGIN", "PLAIN"]}"#,
+        )
+        .unwrap_err();
+        k9::assert_equal!(
+            err.to_string(),
+            "smtp_auth_mechanisms lists PLAIN more than once at line 1 column 53"
+        );
     }
 }

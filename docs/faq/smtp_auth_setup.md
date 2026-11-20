@@ -1,5 +1,5 @@
 ---
-description: "Set up SMTP AUTH for injection with smtp_server_auth_plain — AUTH PLAIN only, TLS required, and why trusted hosts skip authentication."
+description: "Set up SMTP AUTH for injection with smtp_server_auth_plain — use AUTH PLAIN, TLS required, and why trusted hosts skip authentication."
 ---
 
 # How Do I Set Up SMTP AUTH for Injection?
@@ -25,9 +25,9 @@ end)
 
 Three things to watch for:
 
-## AUTH PLAIN only
+## Use AUTH PLAIN
 
-KumoMTA implements AUTH PLAIN. `AUTH LOGIN` is deprecated and is not supported, and there is no Lua hook to add it. If a legacy client can only do `AUTH LOGIN`, front KumoMTA with another MTA (such as Postfix) that accepts `AUTH LOGIN` and relays onward.
+KumoMTA uses AUTH PLAIN by default. `AUTH LOGIN` is a deprecated legacy mechanism and should be avoided. It is disabled unless it is listed in [smtp_auth_mechanisms](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms.md).
 
 ## TLS is required for AUTH
 
