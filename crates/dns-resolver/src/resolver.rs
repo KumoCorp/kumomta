@@ -15,7 +15,6 @@ use libunbound::{AsyncContext, Context};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -99,11 +98,16 @@ impl Answer {
         let mut result = vec![];
         for r in &self.records {
             if let RData::TXT(txt) = r {
-                let mut joined = String::new();
-                for t in txt.txt_data.iter() {
-                    joined.push_str(&String::from_utf8_lossy(t));
-                }
-                result.push(joined);
+                // `txt_data` holds the record's character-strings as raw,
+                // undecoded bytes, and a multi-byte UTF-8 character may be
+                // split across two of them. Decoding each piece separately
+                // would corrupt such a character. Concatenating the bytes first
+                // and decoding once keeps it intact.
+                let joined = txt.txt_data.concat();
+                result
+                    .push(String::from_utf8(joined).unwrap_or_else(|err| {
+                        String::from_utf8_lossy(err.as_bytes()).into_owned()
+                    }));
             }
         }
         result
@@ -314,22 +318,25 @@ impl TestResolver {
         self
     }
 
-    pub fn with_txt(self, domain: &str, value: impl Into<String>) -> Self {
+    pub fn with_txt(self, domain: &str, value: impl Into<String>) -> Result<Self, String> {
         self.with_txt_multiple(domain, vec![value.into()])
     }
 
     /// Add multiple separate TXT records for the specified domain
-    pub fn with_txt_multiple(mut self, domain: &str, value: Vec<String>) -> Self {
+    pub fn with_txt_multiple(mut self, domain: &str, value: Vec<String>) -> Result<Self, String> {
         let fqdn = format!("{}.", domain);
-        let authority = Name::from_str_relaxed(&fqdn).unwrap();
+        let authority = Name::from_str_relaxed(&fqdn)
+            .map_err(|err| format!("invalid TXT domain {domain}: {err}"))?;
         let key = RrKey {
-            name: LowerName::from_str(&fqdn).unwrap(),
+            name: LowerName::new(&authority),
             record_type: RecordType::TXT,
         };
 
         let mut records = RecordSet::new(authority.clone(), RecordType::TXT, 0);
         for item in value {
-            records.add_rdata(RData::TXT(TXT::new(vec![item])));
+            let txt = TXT::try_new(item.as_bytes().chunks(MAX_TXT_CHARACTER_STRING_LEN))
+                .map_err(|err| format!("invalid TXT value for {domain}: {err}"))?;
+            records.add_rdata(RData::TXT(txt));
         }
         self.zones
             .entry(authority)
@@ -337,7 +344,7 @@ impl TestResolver {
             .records
             .insert(key, records);
 
-        self
+        Ok(self)
     }
 
     fn get(&self, full: &Name, record_type: RecordType) -> Result<Answer, DnsError> {
@@ -453,6 +460,9 @@ impl TestResolver {
         })
     }
 }
+
+/// The wire format prefixes each TXT character-string with a one-octet length.
+const MAX_TXT_CHARACTER_STRING_LEN: usize = 255;
 
 #[async_trait]
 impl Resolver for TestResolver {
@@ -920,7 +930,8 @@ impl Resolver for AggregateResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::ptr_host;
+    use super::{ptr_host, Resolver, TestResolver, MAX_TXT_CHARACTER_STRING_LEN};
+    use hickory_resolver::proto::rr::{Name, RecordType};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
 
@@ -933,6 +944,37 @@ mod tests {
         assert_eq!(
             ptr_host(Ipv6Addr::from_str("2001:db8::1").unwrap().into()),
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_txt_round_trips() {
+        // `with_txt` splits raw bytes into fixed-size character-strings
+        // without regard to character boundaries. This value places the
+        // two-octet character exactly at the 255-octet split point to
+        // exercise a character split across two character-strings.
+        let value = format!(
+            "{}\u{e9}{}",
+            "a".repeat(MAX_TXT_CHARACTER_STRING_LEN - 1),
+            "b".repeat(MAX_TXT_CHARACTER_STRING_LEN)
+        );
+        let resolver = TestResolver::default()
+            .with_txt("example.com", value.clone())
+            .unwrap();
+        let name = Name::from_str_relaxed("example.com").unwrap();
+        let answer = resolver.resolve(name, RecordType::TXT).await.unwrap();
+        k9::assert_equal!(answer.as_txt(), vec![value]);
+    }
+
+    #[test]
+    fn oversized_txt_is_an_error() {
+        let err = TestResolver::default()
+            .with_txt("example.com", "a".repeat(u16::MAX as usize))
+            .err()
+            .unwrap();
+        k9::assert_equal!(
+            err,
+            "invalid TXT value for example.com: TXT record data must not exceed 65535 octets"
         );
     }
 }

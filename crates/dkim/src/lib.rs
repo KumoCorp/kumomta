@@ -698,8 +698,9 @@ Joe.
             .get_raw_value_string()
             .unwrap();
 
-        let resolver =
-            TestResolver::default().with_txt(NEW_ENGLAND_DKIM.0, NEW_ENGLAND_DKIM.1.to_owned());
+        let resolver = TestResolver::default()
+            .with_txt(NEW_ENGLAND_DKIM.0, NEW_ENGLAND_DKIM.1.to_owned())
+            .unwrap();
 
         verify_email_header(
             &resolver,

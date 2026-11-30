@@ -2794,8 +2794,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hickory-net"
-version = "0.26.3"
-source = "git+https://github.com/hickory-dns/hickory-dns.git?rev=b178d6d51a7db4b0bfd9bee24ea50151ab1415a6#b178d6d51a7db4b0bfd9bee24ea50151ab1415a6"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2823,8 +2824,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.3"
-source = "git+https://github.com/hickory-dns/hickory-dns.git?rev=b178d6d51a7db4b0bfd9bee24ea50151ab1415a6#b178d6d51a7db4b0bfd9bee24ea50151ab1415a6"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "aws-lc-rs",
  "bitflags 2.13.2",
@@ -2847,8 +2849,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.3"
-source = "git+https://github.com/hickory-dns/hickory-dns.git?rev=b178d6d51a7db4b0bfd9bee24ea50151ab1415a6#b178d6d51a7db4b0bfd9bee24ea50151ab1415a6"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if",
  "futures-util",

@@ -67,9 +67,10 @@ async fn arc() -> anyhow::Result<()> {
     assert_equal!(messages.len(), 1);
     let payload = messages[0].read_data()?;
 
-    let resolver = TestResolver::default().with_txt(
-        "default._domainkey.example.com",
-        "v=DKIM1; h=sha256; k=rsa; p=\
+    let resolver = TestResolver::default()
+        .with_txt(
+            "default._domainkey.example.com",
+            "v=DKIM1; h=sha256; k=rsa; p=\
         MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAhqi4/9qc0sAty6lCkOad\
         vpFmCOLKPcMVRr4N6brrHoJvvnWxse6Umy5QbOWsT8rB5M8vwMJUtPh+Aioe5W+p\
         VHobfQVbHSd5Rd0Z6vwbU3kYg5Eds6Yt5F/hcQ9ck2QFQSc0M5ULgDbciHuvCgwj\
@@ -77,7 +78,8 @@ async fn arc() -> anyhow::Result<()> {
         2SSGj6gOrMGTiS1bPA77np7wOKUPo7lqHO+40x6NTVvyK591t508lKqDZ2ZICz9K\
         qJ7eu+pUmppZfGKr8TP+/kPbY6WoAe02xQTb0SqDsfo0eVsXAE9PIw10Bp/QXR9R\
         yQIDAQAB",
-    );
+        )
+        .unwrap();
 
     let email = ParsedEmail::parse(payload).unwrap();
     let arc = ARC::verify(&email, &resolver).await;
