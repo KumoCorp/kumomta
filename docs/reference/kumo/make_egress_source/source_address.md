@@ -3,7 +3,9 @@
 Optional string.
 
 If set, specifies the local IP address that should be used as the source of any
-connection that will be made from this source.
+connection that will be made from this source. On Linux, Kumo asks the kernel
+to choose the ephemeral port at connect time, so connections from this IP to
+different remote endpoints can use the same local port.
 
 If not specified, the kernel will select the IP address automatically.
 

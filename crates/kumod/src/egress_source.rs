@@ -161,6 +161,21 @@ pub fn err_match<'a, T: std::error::Error + 'static>(
     }
 }
 
+fn bind_source_address(socket: &TcpSocket, source: IpAddr) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::setsockopt;
+        use nix::sys::socket::sockopt::IpBindAddressNoPort;
+
+        // Let connect choose the port so different destinations can share it.
+        // If the kernel doesn't allow this optimization, still bind the requested IP.
+        if let Err(err) = setsockopt(socket, IpBindAddressNoPort, &true) {
+            tracing::debug!("IP_BIND_ADDRESS_NO_PORT unavailable: {err}");
+        }
+    }
+    socket.bind(SocketAddr::new(source, 0))
+}
+
 impl EgressSource {
     pub async fn resolve(name: &str, config: &mut LuaConfig) -> anyhow::Result<Self> {
         SOURCES
@@ -424,7 +439,7 @@ impl EgressSource {
         socket.set_nodelay(true)?;
 
         if let Some(source) = self.source_address {
-            if let Err(err) = socket.bind(SocketAddr::new(source, 0)) {
+            if let Err(err) = bind_source_address(&socket, source) {
                 declare_metric! {
                     /// How many times that directly binding a source address has failed.
                     ///
@@ -1112,6 +1127,30 @@ async fn resolve_queue(
 mod test {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_bind_defers_port_until_connect() -> anyhow::Result<()> {
+        use nix::sys::socket::setsockopt;
+        use nix::sys::socket::sockopt::IpBindAddressNoPort;
+        use tokio::net::TcpListener;
+
+        let can_defer = setsockopt(&TcpSocket::new_v4()?, IpBindAddressNoPort, &true).is_ok();
+        let source = IpAddr::from([127, 0, 0, 2]);
+        let socket = TcpSocket::new_v4()?;
+        bind_source_address(&socket, source)?;
+        let bound = socket.local_addr()?;
+        assert_eq!(bound.ip(), source);
+        assert_eq!(bound.port() == 0, can_defer);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stream = socket.connect(listener.local_addr()?).await?;
+        let (_, peer) = listener.accept().await?;
+        assert_eq!(peer, stream.local_addr()?);
+        assert_eq!(peer.ip(), source);
+        assert_ne!(peer.port(), 0);
+        Ok(())
+    }
 
     fn test_pool() -> EgressPool {
         EgressPool {
