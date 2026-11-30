@@ -2323,6 +2323,13 @@ impl Dispatcher {
             msg.data().await?;
         }
 
+        // We skip sending while the spool is unhealthy: removing a message
+        // after a successful send is also a write, and if that fails the
+        // message stays spooled and goes out again on its next retry.
+        if crate::spool::delivery_suspension_reason().is_some() {
+            return Ok(());
+        }
+
         let activity = Activity::get(format!(
             "ready_queue Dispatcher deliver_message {}",
             self.name
@@ -2689,6 +2696,17 @@ impl Dispatcher {
                 self.egress_source.name,
             );
             self.reinsert_ready_queue(InsertReason::SourceIsUnhealthyAndSuspended.into())
+                .await;
+            return Ok(false);
+        }
+
+        // obtain_message only refuses new work. It does not drain a batch that
+        // accumulated into self.msgs before the spool went unhealthy. Drain it
+        // here instead, back to the scheduled queue, without counting a
+        // delivery attempt.
+        if crate::spool::delivery_suspension_reason().is_some() {
+            tracing::trace!("{} draining ready queue: spool unhealthy", self.name);
+            self.reinsert_ready_queue(InsertReason::SpoolUnhealthy.into())
                 .await;
             return Ok(false);
         }

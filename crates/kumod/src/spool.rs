@@ -191,7 +191,7 @@ pub async fn log_and_requeue_for_unhealthy_spool(
     .await;
     Box::pin(QueueManager::requeue_message(
         msg,
-        IncrementAttempts::Yes,
+        IncrementAttempts::No,
         None,
         response,
         InsertContext::from(InsertReason::SpoolUnhealthy),

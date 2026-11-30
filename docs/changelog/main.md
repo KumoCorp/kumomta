@@ -201,6 +201,17 @@
 
 ## Fixes
 
+ * When
+   [kumo.suspend_delivery_when_spool_unhealthy](../reference/kumo/suspend_delivery_when_spool_unhealthy.md)
+   suspended delivery because the local spool was unhealthy, messages in the
+   ready queue were erroneously considered to be immediately eligible for retry
+   and rapidly incremented the retry counter. This could cause an overflow
+   leading to a panic, or prematurely attempt to expire the message from spool.
+   The expiration attempt would fail but leave the system believing that it had
+   succeeded. `kumo.suspend_delivery_when_spool_unhealthy(false)` was the
+   mitigation. This is now fixed: suspending a message for an unhealthy spool
+   no longer counts as a delivery attempt or advances its retry backoff.
+
  * The [AAA accounting log](../reference/kumo.aaa/configure_acct_log.md)
    didn't finalize its active segment on shutdown, resulting in incomplete
    writes unless you had set `max_segment_duration` to a relatively short value.
