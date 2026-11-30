@@ -3,11 +3,15 @@
 Optional string.
 
 If set, specifies the local IP address that should be used as the source of any
-connection that will be made from this source. On Linux, Kumo asks the kernel
-to choose the ephemeral port at connect time, so connections from this IP to
-different remote endpoints can use the same local port.
-
+connection that will be made from this source.
 If not specified, the kernel will select the IP address automatically.
+
+| When `source_address` is set on Linux | Since |
+|---|---|
+| `kumod` asks Linux to choose the port at `connect()`. Connections to different remote endpoints can share a local port. For proxied connections, the remote endpoint is the proxy. | {{since('dev', inline=True)}} |
+| Linux chooses the port at `bind()`, before the remote endpoint is known. | Earlier releases |
+
+If Linux rejects deferred allocation, `kumod` uses ordinary `bind()`. If a deferred `connect()` returns `EADDRNOTAVAIL`, `kumod` retries once with ordinary `bind()` on a fresh socket, keeping the same source IP and connect deadline.
 
 
 ```lua
