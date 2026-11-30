@@ -1021,7 +1021,7 @@ impl SmtpDispatcher {
                 {
                     TlsStatus::FailedHandshake(handshake_error) => {
                         self.remember_broken_tls(&dispatcher.name, path_config)
-                            .await;
+                            .await?;
 
                         // Don't try too hard to send the quit here; the connection may
                         // be busted by the failed handshake and never succeed
@@ -1062,7 +1062,7 @@ impl SmtpDispatcher {
                     Ok(_) => true,
                     Err(err) => {
                         self.remember_broken_tls(&dispatcher.name, path_config)
-                            .await;
+                            .await?;
                         if enable_tls.is_opportunistic()
                             && path_config.opportunistic_tls_reconnect_on_failed_handshake
                         {
@@ -1099,7 +1099,11 @@ impl SmtpDispatcher {
             .map_err(|e| anyhow::Error::msg(e.to_string()))
     }
 
-    async fn remember_broken_tls(&mut self, site_name: &str, path_config: &EgressPathConfig) {
+    async fn remember_broken_tls(
+        &mut self,
+        site_name: &str,
+        path_config: &EgressPathConfig,
+    ) -> anyhow::Result<()> {
         let duration = match path_config.remember_broken_tls {
             Some(duration) => Some(duration),
             None if path_config.opportunistic_tls_reconnect_on_failed_handshake => {
@@ -1109,14 +1113,18 @@ impl SmtpDispatcher {
         };
         if let Some(duration) = duration {
             self.site_has_broken_tls = true;
+            let expiration = kumo_chrono_helper::Instant::now()
+                .checked_add(duration)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "remember_broken_tls duration {duration:?} overflows the monotonic clock"
+                    )
+                })?;
             BROKEN_TLS_BY_SITE
-                .insert(
-                    site_name.to_string(),
-                    (),
-                    tokio::time::Instant::now() + duration,
-                )
+                .insert(site_name.to_string(), (), expiration)
                 .await;
         }
+        Ok(())
     }
 
     fn has_broken_tls(&self, site_name: &str) -> bool {

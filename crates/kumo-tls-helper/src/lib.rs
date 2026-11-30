@@ -105,7 +105,7 @@ impl RustlsCacheKey {
             // system; if it somehow did, decline to cache rather than panic.
             return;
         };
-        RUSTLS_CACHE.insert(self, value, expiration.into()).await;
+        RUSTLS_CACHE.insert(self, value, expiration).await;
     }
 }
 

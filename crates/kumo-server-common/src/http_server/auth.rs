@@ -10,9 +10,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use config::{declare_event, load_config, SerdeWrappedValue};
+use kumo_chrono_helper::Instant;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 lruttl::declare_cache! {
 /// Caches the results of the http server auth validation by auth credential
@@ -115,9 +116,12 @@ impl AuthKind {
                     .await
                     .map_err(|err| format!("{err:#}"));
 
-                let res = AUTH_CACHE
-                    .insert(self.clone(), res, Instant::now() + Duration::from_secs(60))
-                    .await;
+                let expiration = Instant::now()
+                    .checked_add(Duration::from_secs(60))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("auth cache ttl overflows the monotonic clock")
+                    })?;
+                let res = AUTH_CACHE.insert(self.clone(), res, expiration).await;
 
                 res.map_err(|err| anyhow::anyhow!("{err}"))
             }
