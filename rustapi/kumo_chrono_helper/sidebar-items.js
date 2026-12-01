@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FAR_FUTURE","HOUR","MINUTE","SECOND"],"fn":["days","minutes","seconds"],"mod":["ts_seconds"],"struct":["DateTime","Instant","Utc"],"trait":["TimeZone"]};

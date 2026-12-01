@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["bounce_classify",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/cmp/trait.Ord.html\" title=\"trait core::cmp::Ord\">Ord</a> for <a class=\"enum\" href=\"bounce_classify/enum.BounceClass.html\" title=\"enum bounce_classify::BounceClass\">BounceClass</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/cmp/trait.Ord.html\" title=\"trait core::cmp::Ord\">Ord</a> for <a class=\"enum\" href=\"bounce_classify/enum.PreDefinedBounceClass.html\" title=\"enum bounce_classify::PreDefinedBounceClass\">PreDefinedBounceClass</a>",0]]],["kumo_chrono_helper",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/cmp/trait.Ord.html\" title=\"trait core::cmp::Ord\">Ord</a> for <a class=\"struct\" href=\"kumo_chrono_helper/struct.Instant.html\" title=\"struct kumo_chrono_helper::Instant\">Instant</a>",0],["impl&lt;Tz: <a class=\"trait\" href=\"kumo_chrono_helper/trait.TimeZone.html\" title=\"trait kumo_chrono_helper::TimeZone\">TimeZone</a>&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/cmp/trait.Ord.html\" title=\"trait core::cmp::Ord\">Ord</a> for <a class=\"struct\" href=\"kumo_chrono_helper/struct.DateTime.html\" title=\"struct kumo_chrono_helper::DateTime\">DateTime</a>&lt;Tz&gt;",0]]],["kumo_log_types",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/cmp/trait.Ord.html\" title=\"trait core::cmp::Ord\">Ord</a> for <a class=\"enum\" href=\"kumo_log_types/enum.RecordType.html\" title=\"enum kumo_log_types::RecordType\">RecordType</a>",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[581,704,281]}
