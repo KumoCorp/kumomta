@@ -26,7 +26,7 @@ use config::{declare_event, load_config, LuaConfig};
 use humantime::format_duration;
 use kumo_api_types::egress_path::{ConfigRefreshStrategy, MemoryReductionPolicy};
 use kumo_api_types::xfer::XferProtocol;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use kumo_server_lifecycle::{is_shutting_down, Activity, ShutdownSubcription};
@@ -40,7 +40,7 @@ use rfc5321::{EnhancedStatusCode, Response};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use throttle::ThrottleResult;
 use timeq::TimerEntryWithDelay;
 use tokio::sync::Notify;
@@ -120,7 +120,8 @@ impl Queue {
 
         let activity = Activity::get(format!("Queue {name}"))?;
         let strategy = queue_config.strategy;
-        let next_config_refresh = FairMutex::new(Instant::now() + queue_config.refresh_interval);
+        let next_config_refresh =
+            FairMutex::new(Instant::now().saturating_add(queue_config.refresh_interval));
 
         let queue_config = ConfigHandle::new(queue_config);
         let site_name = match ReadyQueueManager::compute_queue_name(
@@ -251,7 +252,7 @@ impl Queue {
         tracing::debug!(
             "refreshed {num_due} configs, reaped {num_reaped} \
              out of {num_queues} scheduled queues in {:?}",
-            now.elapsed()
+            now.saturating_elapsed()
         );
     }
 
@@ -263,7 +264,7 @@ impl Queue {
         let idle_at: Instant = *self.last_change.lock();
         let reap_after = self.queue_config.borrow().reap_interval;
 
-        if now >= idle_at + reap_after {
+        if now >= idle_at.saturating_add(reap_after) {
             if QueueManager::remove_handle_if(self.name.as_str(), self, || self.queue.is_empty()) {
                 tracing::debug!("idling out queue {}", self.name);
             }
@@ -350,7 +351,7 @@ impl Queue {
             }
         }
         *self.next_config_refresh.lock() =
-            Instant::now() + self.queue_config.borrow().refresh_interval;
+            Instant::now().saturating_add(self.queue_config.borrow().refresh_interval);
     }
 
     /// Insert into the timeq, and updates the counters.

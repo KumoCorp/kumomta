@@ -7,6 +7,7 @@ use crate::queue::wait_for_message_batch;
 use crate::ready_queue::ReadyQueueManager;
 use crate::Utc;
 use anyhow::Context;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::{Activity, ShutdownSubcription, ShuttingDownError};
 use kumo_server_runtime::Runtime;
@@ -16,7 +17,7 @@ use parking_lot::FairMutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use timeq::PopResult;
 use tracing::instrument;
 
@@ -112,7 +113,7 @@ pub async fn maintain_named_queue(q: &QueueHandle) -> anyhow::Result<()> {
                 q.name,
                 q.queue.strategy(),
                 q.queue.len(),
-                sleeping.elapsed(),
+                sleeping.saturating_elapsed(),
             );
 
             if let Some(b) = AdminBounceEntry::get_for_queue_name(&q.name) {
@@ -149,13 +150,15 @@ pub async fn maintain_named_queue(q: &QueueHandle) -> anyhow::Result<()> {
                 );
 
                 let queue_config = q.queue_config.borrow();
-                now + queue_config.timerwheel_tick_interval.unwrap_or(
-                    (queue_config.retry_interval / 20)
-                        .max(ONE_SECOND)
-                        .min(ONE_MINUTE),
+                now.saturating_add(
+                    queue_config.timerwheel_tick_interval.unwrap_or(
+                        (queue_config.retry_interval / 20)
+                            .max(ONE_SECOND)
+                            .min(ONE_MINUTE),
+                    ),
                 )
             } else {
-                now + next_due_in.unwrap_or(ONE_DAY)
+                now.saturating_add(next_due_in.unwrap_or(ONE_DAY))
             };
 
             if !messages.is_empty() {

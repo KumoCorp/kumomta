@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use config::{any_err, from_lua_value, get_or_create_module, CallbackSignature};
 use humansize::{format_size, DECIMAL};
 use humantime::format_duration;
+use kumo_chrono_helper::Instant;
 use kumo_server_common::disk_space::{MinFree, MonitoredPath};
 use kumo_server_lifecycle::{Activity, LifeCycle, ShutdownSubcription, ShuttingDownError};
 use kumo_server_memory::subscribe_to_memory_status_changes_async;
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -267,7 +268,7 @@ impl SpoolManager {
                 tokio::task::spawn_blocking(|| drop(handle))
                     .await
                     .with_context(|| format!("{name}: spawning drop failed"))?;
-                Ok((name, start.elapsed()))
+                Ok((name, start.saturating_elapsed()))
             });
         }
 
@@ -727,7 +728,7 @@ impl SpoolManager {
         while num_tasks > 0 {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
-                    let elapsed = start.elapsed();
+                    let elapsed = start.saturating_elapsed();
                     let total =
                         spooled_in.load(Ordering::SeqCst);
                     let rate = (total as f64 / elapsed.as_secs_f64()).ceil() as u64;
@@ -748,7 +749,7 @@ impl SpoolManager {
         };
         drop(activity);
 
-        let elapsed = start.elapsed();
+        let elapsed = start.saturating_elapsed();
         let total = spooled_in.load(Ordering::SeqCst);
         let failed = failed_spool_in.load(Ordering::SeqCst);
         let rate = (total as f64 / elapsed.as_secs_f64()).ceil() as u64;

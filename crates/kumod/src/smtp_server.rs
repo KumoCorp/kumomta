@@ -3442,7 +3442,7 @@ impl SmtpServerSession {
                 &queue_name,
                 msg.clone(),
                 self.params.deferred_spool,
-                Some(deadline.into()),
+                Some(deadline),
             )
             .await
             {

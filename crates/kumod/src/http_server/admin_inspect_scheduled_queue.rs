@@ -73,7 +73,7 @@ pub async fn inspect_v1(
         num_scheduled: queue.queue_len(),
         queue_config: serde_json::to_value(&**queue.get_config().borrow())?,
         delayed_metric: metrics.scheduled.delay_gauge.get(),
-        last_changed: now - queue.get_last_change().elapsed(),
+        last_changed: now - queue.get_last_change().saturating_elapsed(),
         now,
     }))
 }
