@@ -8,7 +8,7 @@ use crate::{
 use bstr::{BStr, BString, ByteSlice};
 use charset_normalizer_rs::entity::NormalizerSettings;
 use charset_normalizer_rs::Encoding;
-use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::borrow::Cow;
@@ -1215,7 +1215,7 @@ impl<'a> MimePart<'a> {
         }
 
         if to_fix.contains(MessageConformance::MISSING_DATE_HEADER) {
-            msg.headers_mut().set_date(Utc::now())?;
+            msg.headers_mut().set_date(DateTime::now())?;
         }
 
         if to_fix.contains(MessageConformance::MISSING_MIME_VERSION) {

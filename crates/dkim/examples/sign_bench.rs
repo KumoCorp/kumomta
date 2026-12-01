@@ -67,7 +67,7 @@ fn main() {
             .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey))
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time)
+            .with_time(time.into())
             .build()
             .unwrap();
 

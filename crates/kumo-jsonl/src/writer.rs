@@ -1,8 +1,8 @@
 use crate::registry::WriterRegistration;
 use camino::Utf8PathBuf;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use chrono_tz::Tz;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::time::Duration;
@@ -240,7 +240,7 @@ impl LogWriter {
     }
 
     fn open_segment(&mut self) -> anyhow::Result<()> {
-        let now: DateTime<Utc> = Utc::now();
+        let now: DateTime<Utc> = DateTime::now();
         let mut base_name = match &self.tz {
             Some(tz) => now.with_timezone(tz).format("%Y%m%d-%H%M%S%.f").to_string(),
             None => now.format("%Y%m%d-%H%M%S%.f").to_string(),

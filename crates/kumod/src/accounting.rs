@@ -3,8 +3,8 @@
 //! by this instance
 
 use anyhow::Context;
-use chrono::prelude::*;
 use core::sync::atomic::AtomicUsize;
+use kumo_chrono_helper::DateTime;
 use kumo_server_lifecycle::ShutdownSubcription;
 use kumo_server_runtime::get_main_runtime;
 use parking_lot::FairMutex as Mutex;
@@ -103,8 +103,7 @@ impl Accounting {
                 tracing::trace!("flushing");
                 let db = open_accounting_db().context("open_accounting_db")?;
 
-                let now = Utc::now().date_naive();
-                let now = now.format("%Y-%m-01 00:00:00").to_string();
+                let now = DateTime::now().format("%Y-%m-01 00:00:00").to_string();
 
                 let mut insert = db
                     .prepare(

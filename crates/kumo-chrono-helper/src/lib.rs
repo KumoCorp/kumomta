@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-pub use chrono::{self, DateTime, TimeZone, Utc};
+mod datetime;
+
+pub use chrono::{self, TimeZone, Utc};
+pub use datetime::{ts_seconds, DateTime};
 
 // chrono has a slightly awkward API that returns Option<T> in
 // a few cases; for small constant values it makes the call site

@@ -28,7 +28,7 @@ fn sign(domain: &str, raw_email: &str) -> String {
         .with_private_key(load_rsa_key())
         .with_selector("2022")
         .with_signing_domain(domain)
-        .with_time(time)
+        .with_time(time.into())
         .build()
         .unwrap();
     let header = signer.sign(&email).unwrap();
@@ -39,7 +39,7 @@ fn sign(domain: &str, raw_email: &str) -> String {
         .with_private_key(load_rsa_key())
         .with_selector("2022")
         .with_signing_domain(format!("not.{domain}"))
-        .with_time(time)
+        .with_time(time.into())
         .build()
         .unwrap();
     let header2 = signer.sign(&email).unwrap();
@@ -50,7 +50,7 @@ fn sign(domain: &str, raw_email: &str) -> String {
         .with_private_key(load_rsa_key())
         .with_selector("bogus-selector")
         .with_signing_domain(domain)
-        .with_time(time)
+        .with_time(time.into())
         .build()
         .unwrap();
     let header3 = signer.sign(&email).unwrap();

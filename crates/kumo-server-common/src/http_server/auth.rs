@@ -8,9 +8,8 @@ use axum::extract::{FromRequestParts, Request, State};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
 use config::{declare_event, load_config, SerdeWrappedValue};
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::Duration;
@@ -191,7 +190,7 @@ pub async fn auth_middleware(
                                 attempted_identity,
                                 success: true,
                                 auth_info: auth_info.clone(),
-                                timestamp: Utc::now(),
+                                timestamp: DateTime::now(),
                             })
                             .await
                             .ok();
@@ -206,7 +205,7 @@ pub async fn auth_middleware(
                                 attempted_identity,
                                 success: false,
                                 auth_info,
-                                timestamp: Utc::now(),
+                                timestamp: DateTime::now(),
                             })
                             .await
                             .ok();
@@ -232,7 +231,7 @@ pub async fn auth_middleware(
                                 attempted_identity,
                                 success: true,
                                 auth_info: auth_info.clone(),
-                                timestamp: Utc::now(),
+                                timestamp: DateTime::now(),
                             })
                             .await
                             .ok();

@@ -79,7 +79,12 @@ async fn retry_schedule_run(mut daemon: DaemonWithMaildir, domain: &str) -> anyh
     let event_times: Vec<_> = records
         .iter()
         .filter_map(|record| match record.kind {
-            TransientFailure => Some((record.timestamp - record.created).num_seconds()),
+            TransientFailure => Some(
+                record
+                    .timestamp
+                    .signed_duration_since(record.created)
+                    .num_seconds(),
+            ),
             _ => None,
         })
         .collect();

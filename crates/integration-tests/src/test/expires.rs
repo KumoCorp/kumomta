@@ -1,6 +1,6 @@
 use crate::kumod::{DaemonWithMaildir, KumoArgs, MailGenParams};
 use anyhow::Context;
-use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::RecordType::Expiration;
 use message::scheduling::Scheduling;
 use std::time::Duration;
@@ -13,13 +13,17 @@ async fn scheduling_header_expiry() -> anyhow::Result<()> {
 
     let mut client = daemon.smtp_client().await.context("make smtp_client")?;
 
-    let now = Utc::now();
+    let now = DateTime::now();
     // This schedule should result in 1 attempt (which the sink will transfail),
     // then an expiration for the next attempt
     let schedule = Scheduling {
         restriction: None,
         first_attempt: None,
-        expires: Some((now + chrono::Duration::seconds(10)).into()),
+        expires: Some(
+            now.checked_add_signed(chrono::Duration::seconds(10))
+                .unwrap()
+                .into(),
+        ),
     };
     let schedule = serde_json::to_string(&schedule).unwrap();
     let body = format!(
@@ -78,11 +82,15 @@ async fn already_expired_on_receipt() -> anyhow::Result<()> {
 
     let mut client = daemon.smtp_client().await.context("make smtp_client")?;
 
-    let now = Utc::now();
+    let now = DateTime::now();
     let schedule = Scheduling {
         restriction: None,
         first_attempt: None,
-        expires: Some((now - chrono::Duration::seconds(10)).into()),
+        expires: Some(
+            now.checked_sub_signed(chrono::Duration::seconds(10))
+                .unwrap()
+                .into(),
+        ),
     };
     let schedule = serde_json::to_string(&schedule).unwrap();
     let body = format!(
@@ -141,13 +149,17 @@ async fn expired_while_spooled_is_not_delivered_after_restart() -> anyhow::Resul
 
     let mut client = daemon.smtp_client().await.context("make smtp_client")?;
 
-    let now = Utc::now();
+    let now = DateTime::now();
     // first_attempt must stay far enough out that the message is still
     // waiting in the scheduled queue, not yet due, when we stop the daemon
     // a few lines down.
-    let first_attempt = now + chrono::Duration::seconds(15);
+    let first_attempt = now
+        .checked_add_signed(chrono::Duration::seconds(15))
+        .unwrap();
     // Still in the future at receipt.
-    let expires = now + chrono::Duration::seconds(17);
+    let expires = now
+        .checked_add_signed(chrono::Duration::seconds(17))
+        .unwrap();
     let schedule = Scheduling {
         restriction: None,
         first_attempt: Some(first_attempt.into()),
@@ -189,8 +201,13 @@ Hello
         .context("stop source")?;
 
     // Wait until the per-message expiry has elapsed before restarting.
-    let wake = expires + chrono::Duration::seconds(3);
-    let remaining = (wake - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+    let wake = expires
+        .checked_add_signed(chrono::Duration::seconds(3))
+        .unwrap();
+    let remaining = wake
+        .signed_duration_since(DateTime::now())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
     tokio::time::sleep(remaining).await;
 
     daemon.source = stopped

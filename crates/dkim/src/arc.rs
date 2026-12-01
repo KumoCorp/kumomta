@@ -476,8 +476,9 @@ mod test {
     use super::*;
     use crate::roundtrip_test::{load_rsa_key, TEST_ZONE};
     use crate::SignerBuilder;
-    use chrono::{DateTime, TimeZone, Utc};
+    use chrono::{TimeZone, Utc};
     use dns_resolver::TestResolver;
+    use kumo_chrono_helper::DateTime;
 
     const EXAMPLE_MESSAGE: &str = include_str!("../test/arc-example.eml");
     const EXAMPLE_MESSAGE_2: &str = include_str!("../test/arc-example-2.eml");
@@ -522,7 +523,7 @@ mod test {
     }
 
     fn fixed_time() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap()
+        Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap().into()
     }
 
     #[tokio::test]

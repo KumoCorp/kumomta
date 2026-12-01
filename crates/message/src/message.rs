@@ -7,12 +7,12 @@ pub use crate::queue_name::QueueNameComponents;
 use crate::scheduling::Scheduling;
 use anyhow::Context;
 use bstr::{BString, ByteSlice, ByteVec};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 #[cfg(feature = "impl")]
 use config::{any_err, from_lua_value, serialize_options, SerdeWrappedValue};
 use futures::{FutureExt, TryFutureExt};
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListAtomicLink};
-use kumo_chrono_helper::*;
+use kumo_chrono_helper::{DateTime, *};
 #[cfg(feature = "impl")]
 use kumo_dkim::arc::ARC;
 use kumo_log_types::rfc3464::Report;
@@ -577,7 +577,7 @@ impl Message {
                     .flags
                     .set(MessageFlags::SCHEDULED, scheduling.is_some());
                 if let Some(sched) = scheduling {
-                    let due = inner.due.unwrap_or_else(Utc::now);
+                    let due = inner.due.unwrap_or_else(DateTime::now);
                     inner.due = Some(sched.adjust_for_schedule(due));
                 }
                 Ok(scheduling)
@@ -606,7 +606,7 @@ impl Message {
         &self,
         duration: chrono::Duration,
     ) -> anyhow::Result<Option<DateTime<Utc>>> {
-        let due = Utc::now()
+        let due = DateTime::now()
             .checked_add_signed(duration)
             .ok_or_else(|| anyhow::anyhow!("due time out of range: now + {duration}"))?;
         self.set_due(Some(due)).await
@@ -622,7 +622,7 @@ impl Message {
         let duration = duration
             .checked_add(&seconds(value)?)
             .ok_or_else(|| anyhow::anyhow!("due time out of range: duration + jitter"))?;
-        let due = Utc::now()
+        let due = DateTime::now()
             .checked_add_signed(duration)
             .ok_or_else(|| anyhow::anyhow!("due time out of range: now + {duration}"))?;
         self.set_due(Some(due)).await
@@ -641,7 +641,7 @@ impl Message {
                 return Ok(inner.due);
             }
 
-            let due = due.unwrap_or_else(Utc::now);
+            let due = due.unwrap_or_else(DateTime::now);
 
             if let Some(meta) = &inner.metadata {
                 inner.due = match &meta.schedule {
@@ -2170,8 +2170,8 @@ impl TimerEntryWithDelay for Message {
         let inner = self.msg_and_id.inner.lock();
         match inner.due {
             Some(time) => {
-                let now = Utc::now();
-                let delta = time - now;
+                let now = DateTime::now();
+                let delta = time.signed_duration_since(now);
                 delta.to_std().unwrap_or(Duration::from_millis(0))
             }
             None => Duration::from_millis(0),
@@ -2941,18 +2941,21 @@ Body\r
         let msg = new_msg_body(MULTI_HEADER_CONTENT);
         assert!(msg.get_due().is_none(), "due is implicitly now");
 
-        let now = Utc::now();
+        let now = DateTime::now();
         let one_day = chrono::Duration::try_days(1).expect("1 day to be valid");
 
         msg.set_scheduling(Some(Scheduling {
             restriction: None,
-            first_attempt: Some((now + one_day).into()),
+            first_attempt: Some(now.checked_add_signed(one_day).unwrap().into()),
             expires: None,
         }))
         .await?;
 
         let due = msg.get_due().expect("due to now be set");
-        assert!(due - now >= one_day, "due time is at least 1 day away");
+        assert!(
+            due.signed_duration_since(now) >= one_day,
+            "due time is at least 1 day away"
+        );
 
         Ok(())
     }

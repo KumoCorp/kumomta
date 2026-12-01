@@ -29,7 +29,7 @@ use dashmap::DashMap;
 use kumo_api_types::egress_path::{
     ConfigRefreshStrategy, EgressPathConfig, MemoryReductionPolicy, WakeupStrategy,
 };
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use kumo_server_common::hashable_weak::HashableWeak;
@@ -928,8 +928,7 @@ impl ReadyQueue {
         &self,
         include_scheduled_queues: bool,
     ) -> kumo_api_types::InspectReadyQV1Response {
-        use chrono::Utc;
-        let now = Utc::now();
+        let now = DateTime::now();
         let watchdog_threshold = self.calculate_dispatcher_progress_watchdog_timeout();
 
         let (connection_rate_throttled, connection_limited) = {
@@ -992,8 +991,7 @@ impl ReadyQueue {
                     };
                     kumo_api_types::DispatcherSummary {
                         session_id: slot.state.session_id,
-                        started_at: now
-                            - chrono::Duration::from_std(age).unwrap_or(chrono::Duration::zero()),
+                        started_at: now.saturating_sub(age),
                         age,
                         phase,
                         detail,

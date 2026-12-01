@@ -1,8 +1,9 @@
 use crate::smtp_server::LogReportDisposition;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use kumo_api_types::{TraceSmtpV1Event, TraceSmtpV1Payload, TraceSmtpV1Request};
+use kumo_chrono_helper::DateTime;
 use spool::SpoolId;
 use std::net::IpAddr;
 use std::sync::LazyLock;
@@ -188,7 +189,7 @@ async fn process_websocket_inner(
                         }
                         let event = TraceSmtpV1Event {
                             conn_meta: serde_json::Value::Null,
-                            when: Utc::now(),
+                            when: DateTime::now(),
                             payload: TraceSmtpV1Payload::Diagnostic {
                                 level: tracing::Level::ERROR.to_string(),
                                 message,

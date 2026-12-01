@@ -1,6 +1,7 @@
 use crate::kumod::{DaemonWithMaildirOptions, FaultInjector, KumoArgs, KumoDaemon, MailGenParams};
 use anyhow::Context;
 use k9::assert_equal;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::{JsonLogRecord, RecordType};
 use rfc5321::client::{ClientError, SmtpClient};
 use rfc5321::client_types::SmtpClientTimeouts;
@@ -1003,7 +1004,10 @@ async fn spool_unhealthy_delays_without_expiring_scheduled_messages() -> anyhow:
 
     // 300s: short enough to catch a requeue that wrongly advances the
     // retry due time by a full backoff interval instead of a brief delay.
-    let expires = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+    let expires = DateTime::now()
+        .checked_add_signed(chrono::Duration::seconds(300))
+        .unwrap()
+        .to_rfc3339();
     let content = format!("X-Schedule: {{\"expires\":\"{expires}\"}}\r\n\r\nspool delay test\r\n");
 
     for _ in 0..COUNT {

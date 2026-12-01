@@ -1,11 +1,11 @@
 use crate::logging::disposition::{log_disposition, LogDisposition, RecordType};
 use crate::queue::{IncrementAttempts, InsertContext, InsertReason, Queue, QueueManager};
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::{any_err, from_lua_value, get_or_create_module, CallbackSignature};
 use humansize::{format_size, DECIMAL};
 use humantime::format_duration;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_server_common::disk_space::{MinFree, MonitoredPath};
 use kumo_server_lifecycle::{Activity, LifeCycle, ShutdownSubcription, ShuttingDownError};
 use kumo_server_memory::subscribe_to_memory_status_changes_async;
@@ -412,7 +412,7 @@ impl SpoolManager {
         id: SpoolId,
         msg: Message,
         queue: &Arc<Queue>,
-        now: chrono::DateTime<Utc>,
+        now: kumo_chrono_helper::DateTime<Utc>,
     ) -> anyhow::Result<Option<Message>> {
         let queue_config = queue.get_config();
         let max_age = queue_config.borrow().get_max_age();
@@ -536,7 +536,7 @@ impl SpoolManager {
                 entry = rx.recv_async() => { entry },
             }?;
 
-            let now = Utc::now();
+            let now = DateTime::now();
             match entry {
                 SpoolEntry::Item { id, data } => match Message::new_from_spool(id, data) {
                     Ok(msg) => {

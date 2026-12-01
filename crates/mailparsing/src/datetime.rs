@@ -1,4 +1,5 @@
-use chrono::{DateTime, Datelike, FixedOffset, Offset, TimeZone, Timelike};
+use chrono::{Datelike, FixedOffset, Offset, TimeZone, Timelike};
+use kumo_chrono_helper::DateTime;
 
 const SHORT_WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const SHORT_MONTHS: [&str; 12] = [
@@ -11,14 +12,16 @@ const SHORT_MONTHS: [&str; 12] = [
 /// clamped to `0000`. This keeps a corrupt timestamp printable, where chrono's
 /// `DateTime::to_rfc2822` would panic instead.
 pub fn format_rfc2822_date<Tz: TimeZone>(date: DateTime<Tz>) -> String {
-    // Applying the offset can push a near-limit instant out of NaiveDateTime's
-    // range. Fall back to the UTC wall clock at a +0000 offset to keep the
-    // printed fields and the printed offset describing the same instant, rather
-    // than panic on such a value.
     let zero = FixedOffset::east_opt(0).expect("zero is a valid offset");
     let raw_offset = date.offset().fix();
+    // Near the minimum or maximum representable date, adding the offset can
+    // push the value out of range; when that happens, fall back to the UTC
+    // value instead of panicking.
+    #[allow(clippy::disallowed_methods)]
     let (local, offset) = match date.naive_utc().checked_add_offset(raw_offset) {
         Some(local) => (local, raw_offset),
+        // The fields printed below are the UTC value, and +0000 is the offset
+        // label that makes that true.
         None => (date.naive_utc(), zero),
     };
 
@@ -66,18 +69,20 @@ pub fn format_rfc2822_date<Tz: TimeZone>(date: DateTime<Tz>) -> String {
 /// malformed input reporting the real problem rather than a zone complaint.
 // This function is the sanctioned caller of chrono's strict parser. The
 // disallowed_methods lint blocks calling it anywhere else.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn parse_rfc2822_date(
     input: &str,
 ) -> Result<DateTime<FixedOffset>, chrono::format::ParseError> {
-    DateTime::parse_from_rfc2822(input).or_else(|err| {
-        if let Some(rewritten) = rewrite_unknown_alphabetic_zone(input) {
-            if let Ok(date) = DateTime::parse_from_rfc2822(&rewritten) {
-                return Ok(date);
+    chrono::DateTime::parse_from_rfc2822(input)
+        .or_else(|err| {
+            if let Some(rewritten) = rewrite_unknown_alphabetic_zone(input) {
+                if let Ok(date) = chrono::DateTime::parse_from_rfc2822(&rewritten) {
+                    return Ok(date);
+                }
             }
-        }
-        Err(err)
-    })
+            Err(err)
+        })
+        .map(DateTime::from)
 }
 
 /// If `input` ends with an alphabetic zone token, return a copy with that token
@@ -190,7 +195,7 @@ mod test {
             // The comparison against chrono's own output is the point of the test.
             #[allow(clippy::disallowed_methods)]
             let expected = date.to_rfc2822();
-            k9::assert_equal!(format_rfc2822_date(date), expected);
+            k9::assert_equal!(format_rfc2822_date(date.into()), expected);
         }
     }
 
@@ -200,7 +205,7 @@ mod test {
         // ours renders every digit rather than fail.
         let far_future = chrono::Utc.with_ymd_and_hms(60123, 1, 1, 0, 0, 0).unwrap();
         k9::assert_equal!(
-            format_rfc2822_date(far_future),
+            format_rfc2822_date(far_future.into()),
             "Fri, 1 Jan 60123 00:00:00 +0000"
         );
     }
@@ -209,7 +214,7 @@ mod test {
     fn format_negative_year_clamps_to_zero() {
         let ancient = chrono::Utc.with_ymd_and_hms(-44, 3, 15, 12, 0, 0).unwrap();
         k9::assert_equal!(
-            format_rfc2822_date(ancient),
+            format_rfc2822_date(ancient.into()),
             "Thu, 15 Mar 0000 12:00:00 +0000"
         );
     }

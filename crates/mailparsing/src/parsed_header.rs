@@ -5,7 +5,8 @@ use crate::{
     MimeParameters, Result, SharedString,
 };
 use bstr::BString;
-use chrono::{DateTime, FixedOffset};
+use chrono::FixedOffset;
+use kumo_chrono_helper::DateTime;
 
 /// The parsed, typed value of a header, as distinct from the raw wire form
 /// held by `Header`. A header's name determines the grammar its bytes are

@@ -11,7 +11,7 @@ use axum::extract::{Json, State};
 use axum_client_ip::ClientIp;
 use config::{any_err, get_or_create_sub_module, load_config, LuaConfig, SerdeWrappedValue};
 use kumo_api_types::InjectV1Response;
-use kumo_chrono_helper::Utc;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::{declare_metric, AtomicCounter};
 use kumo_server_common::authn_authz::AuthInfo;
@@ -897,7 +897,7 @@ async fn make_message<'a>(
     let id = SpoolId::new();
 
     let generated = if request.trace_headers.received_header {
-        let datestamp = mailparsing::format_rfc2822_date(Utc::now());
+        let datestamp = mailparsing::format_rfc2822_date(DateTime::now());
         let from_domain = sender.domain();
         let recip = &recip.email;
         // I can see someone wanting more control over the hostname that

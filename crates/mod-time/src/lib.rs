@@ -1,7 +1,8 @@
 use chrono::format::StrftimeItems;
-use chrono::{DateTime, Datelike, LocalResult, TimeZone, Timelike, Utc};
+use chrono::{LocalResult, Utc};
 use config::{any_err, get_or_create_module, get_or_create_sub_module};
 use humantime::format_duration;
+use kumo_chrono_helper::DateTime;
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::HistogramTimer;
 use mlua::{
@@ -122,7 +123,7 @@ impl From<TimeDelta> for chrono::TimeDelta {
 
 impl Time {
     fn now(_lua: &Lua, _: ()) -> mlua::Result<Self> {
-        Ok(Self { t: Utc::now() })
+        Ok(Self { t: DateTime::now() })
     }
 
     fn from_unix_timestamp(_lua: &Lua, seconds: mlua::Value) -> mlua::Result<Self> {
@@ -166,7 +167,7 @@ impl Time {
         _lua: &Lua,
         (year, month, day, h, m, s): (i32, u32, u32, u32, u32, u32),
     ) -> mlua::Result<Self> {
-        match Utc.with_ymd_and_hms(year, month, day, h, m, s) {
+        match DateTime::with_ymd_and_hms(&Utc, year, month, day, h, m, s) {
             LocalResult::Single(t) => Ok(Self { t }),
             // I'm not sure that these LocalResult variants are possible
             // with UTC, but I'm filling them in with a reasonable error case.
@@ -241,7 +242,7 @@ impl UserData for Time {
         });
         fields.add_field_method_get("rfc3339", |_, this| Ok(this.t.to_rfc3339()));
         fields.add_field_method_get("elapsed", |_, this| {
-            let now = Utc::now();
+            let now = DateTime::now();
             Ok(TimeDelta(now.signed_duration_since(this.t)))
         });
     }

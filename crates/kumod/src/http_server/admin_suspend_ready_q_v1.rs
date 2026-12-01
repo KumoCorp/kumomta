@@ -6,7 +6,7 @@ use kumo_api_types::{
     SuspendReadyQueueV1ListEntry, SuspendReadyQueueV1Request, SuspendV1CancelRequest,
     SuspendV1Response,
 };
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_server_common::http_server::AppError;
 use mlua::{Lua, LuaSerdeExt, Value};
 use parking_lot::FairMutex as Mutex;
@@ -139,7 +139,7 @@ impl AdminSuspendReadyQEntry {
                         name: entry.name,
                         reason: entry.reason,
                         duration,
-                        expires: chrono::Utc::now() + duration,
+                        expires: DateTime::now().saturating_add(duration),
                     }
                 })
             })

@@ -1,12 +1,11 @@
 use anyhow::Context;
-use chrono::Utc;
 use clap::builder::ValueParser;
 use clap::Parser;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use hdrhistogram::sync::Recorder;
 use hdrhistogram::Histogram;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use mailparsing::Header as MailHeader;
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use num_format::{Locale, ToFormattedString};
@@ -384,7 +383,7 @@ impl Opt {
             return content.to_string();
         }
 
-        let now = Utc::now();
+        let now = DateTime::now();
         let datestamp = mailparsing::format_rfc2822_date(now);
         let id = Uuid::new_v4().simple().to_string();
 

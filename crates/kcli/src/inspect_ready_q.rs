@@ -313,10 +313,11 @@ mod tests {
     };
     use uuid::Uuid;
 
-    fn fixed_time() -> chrono::DateTime<chrono::Utc> {
+    fn fixed_time() -> kumo_chrono_helper::DateTime<chrono::Utc> {
         chrono::Utc
             .with_ymd_and_hms(2026, 6, 19, 13, 42, 17)
             .unwrap()
+            .into()
     }
 
     fn build_response() -> InspectReadyQV1Response {

@@ -6,6 +6,7 @@ use crate::{
 };
 use data_encoding::BASE64;
 use ed25519_dalek::Signer as _;
+use kumo_chrono_helper::{DateTime, Utc};
 use mailparsing::Header;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ pub struct SignerBuilder {
     private_key: Option<Arc<DkimPrivateKey>>,
     selector: Option<String>,
     signing_domain: Option<String>,
-    time: Option<chrono::DateTime<chrono::offset::Utc>>,
+    time: Option<DateTime<Utc>>,
     header_canonicalization: canonicalization::Type,
     body_canonicalization: canonicalization::Type,
     expiry: Option<chrono::Duration>,
@@ -95,7 +96,7 @@ impl SignerBuilder {
     }
 
     /// Specify current time. Mostly used for testing
-    pub fn with_time(mut self, value: chrono::DateTime<chrono::offset::Utc>) -> Self {
+    pub fn with_time(mut self, value: DateTime<Utc>) -> Self {
         self.time = Some(value);
         self
     }
@@ -158,7 +159,7 @@ pub struct Signer {
     body_canonicalization: canonicalization::Type,
     expiry: Option<chrono::Duration>,
     hash_algo: hash::HashAlgo,
-    time: Option<chrono::DateTime<chrono::offset::Utc>>,
+    time: Option<DateTime<Utc>>,
     over_sign: bool,
 }
 
@@ -256,7 +257,7 @@ impl Signer {
         header_name: &str,
         additional_tags: &[(&str, String)],
     ) -> Result<TaggedHeaderBuilder, DKIMError> {
-        let now = chrono::offset::Utc::now();
+        let now = DateTime::now();
 
         let mut builder = TaggedHeaderBuilder::new();
 
@@ -362,7 +363,7 @@ Hello Alice
             .with_private_key(private_key)
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time)
+            .with_time(time.into())
             .with_over_signing(true)
             .build()
             .unwrap();
@@ -402,7 +403,7 @@ Hello Alice
             .with_private_key(private_key)
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time)
+            .with_time(time.into())
             .build()
             .unwrap();
         let header = signer.sign(&email).unwrap();
@@ -449,7 +450,7 @@ Hello Alice
             .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey))
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time)
+            .with_time(time.into())
             .build()
             .unwrap();
         let header = signer.sign(&email).unwrap();
@@ -513,7 +514,7 @@ Joe."#
             .with_header_canonicalization(canonicalization::Type::Relaxed)
             .with_selector("brisbane")
             .with_signing_domain("football.example.com")
-            .with_time(time)
+            .with_time(time.into())
             .build()
             .unwrap();
         let header = signer.sign(&email).unwrap();

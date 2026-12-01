@@ -1,6 +1,6 @@
 use crate::kumod::{DaemonWithTsa, MailGenParams};
-use chrono::Utc;
 use kumo_api_types::SuspendV1ListEntry;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::RecordType::{Delivery, TransientFailure};
 use std::time::Duration;
 
@@ -53,7 +53,10 @@ async fn tsa_tenant_suspension_issue290() -> anyhow::Result<()> {
     // causing it to go through the scheduled queue before being inserted
     // into the ready queue. This was the problematic case in the original
     // issue.
-    let attempt = (Utc::now() + chrono::Duration::seconds(3)).to_rfc3339();
+    let attempt = DateTime::now()
+        .checked_add_signed(chrono::Duration::seconds(3))
+        .unwrap()
+        .to_rfc3339();
     let response = MailGenParams {
         full_content: Some(&format!(
             "X-Tenant: mytenant\r\nX-Schedule: {{\"first_attempt\": \"{attempt}\"}}\r\n\r\nFoo"

@@ -9,6 +9,7 @@ bstr.workspace = true
 chrono = { workspace = true }
 dns-resolver = { path = "../dns-resolver" }
 instant-xml = { workspace = true }
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-spf = { path = "../kumo-spf" }
 mailparsing = { path = "../mailparsing" }
 psl-utils = { workspace = true }

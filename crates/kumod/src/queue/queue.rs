@@ -779,7 +779,7 @@ impl Queue {
         msg: &Message,
         due: Option<DateTime<Utc>>,
     ) -> anyhow::Result<bool> {
-        let now = Utc::now();
+        let now = DateTime::now();
         // A due time already in the past means the message is due now,
         // since it cannot be delivered before the present moment.
         let due = due.unwrap_or(now).max(now);
@@ -879,7 +879,7 @@ impl Queue {
         match due {
             None => Ok(InsertResult::Ready(msg)),
             Some(due) => {
-                let now = Utc::now();
+                let now = DateTime::now();
                 if due <= now {
                     Ok(InsertResult::Ready(msg))
                 } else {
@@ -993,9 +993,12 @@ impl Queue {
                 context.note(InsertReason::ScheduledForLater);
             }
 
-            let now = Utc::now();
+            let now = DateTime::now();
             let due = msg.get_due().unwrap_or(now);
-            let due_in = (due - now).to_std().unwrap_or(Duration::ZERO);
+            let due_in = due
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or(Duration::ZERO);
 
             log_disposition(LogDisposition {
                 kind: RecordType::Delayed,
@@ -1167,7 +1170,7 @@ impl Queue {
         .await?;
 
         if let Some(due) = msg.get_due() {
-            let now = Utc::now();
+            let now = DateTime::now();
             if due > now {
                 tracing::trace!(
                     "{}: throttle_insert_ready_queue event throttled message rate, due={due:?}",

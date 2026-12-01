@@ -1,8 +1,7 @@
 use crate::logging::{LogCommand, LogRecordParams};
 use anyhow::Context;
-use chrono::Utc;
 use flume::Receiver;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 pub use kumo_log_types::*;
 use kumo_prometheus::declare_metric;
 use kumo_server_common::disk_space::MinFree;
@@ -324,7 +323,7 @@ impl LogThreadState {
         }
 
         if !self.file_map.contains_key(&file_key) {
-            let now = Utc::now();
+            let now = DateTime::now();
 
             let mut base_name = now.format("%Y%m%d-%H%M%S%.f").to_string();
             if let Some(suffix) = &file_key.suffix {
@@ -459,8 +458,8 @@ mod test {
                 enhanced_code: None,
             },
             peer_address: None,
-            timestamp: Utc::now(),
-            created: Utc::now(),
+            timestamp: DateTime::now(),
+            created: DateTime::now(),
             num_attempts: 0,
             bounce_classification: Default::default(),
             egress_pool: None,

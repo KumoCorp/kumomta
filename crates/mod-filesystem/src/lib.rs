@@ -1,8 +1,8 @@
 use anyhow::anyhow;
 #[cfg(unix)]
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::{get_or_create_module, get_or_create_sub_module};
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, UserDataFields};
 #[cfg(unix)]

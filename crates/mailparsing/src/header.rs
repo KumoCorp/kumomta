@@ -7,7 +7,8 @@ use crate::{
     SharedString,
 };
 use bstr::{BStr, BString};
-use chrono::{DateTime, FixedOffset};
+use chrono::FixedOffset;
+use kumo_chrono_helper::DateTime;
 use std::borrow::Cow;
 use std::str::FromStr;
 

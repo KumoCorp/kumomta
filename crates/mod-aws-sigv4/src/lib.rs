@@ -1,9 +1,10 @@
 use anyhow::Context;
 use aws_lc_rs::hmac::Key;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::{any_err, from_lua_value, get_or_create_sub_module};
 use data_encoding::HEXLOWER;
 use data_loader::KeySource;
+use kumo_chrono_helper::DateTime;
 use mlua::{Lua, LuaSerdeExt, Value};
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
@@ -222,7 +223,7 @@ pub async fn sign_request(req: SigV4Request) -> anyhow::Result<SigV4Response> {
         .to_string();
 
     // Use provided timestamp or current time
-    let timestamp = req.timestamp.unwrap_or_else(Utc::now);
+    let timestamp = req.timestamp.unwrap_or_else(DateTime::now);
     let amz_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = timestamp.format("%Y%m%d").to_string();
 

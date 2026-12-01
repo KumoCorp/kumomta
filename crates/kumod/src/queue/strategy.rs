@@ -1,8 +1,9 @@
 use crate::queue::maintainer::{start_singleton_wheel_v1, start_singleton_wheel_v2};
 use crate::queue::queue::QueueHandle;
 use crate::queue::Queue;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use crossbeam_skiplist::SkipSet;
+use kumo_chrono_helper::DateTime;
 use message::message::WeakMessage;
 use message::timeq::TriTimeQ;
 use message::Message;
@@ -104,7 +105,7 @@ impl QueueStructure {
                 PopResult::Sleep(_) | PopResult::Empty => (vec![], None),
             },
             Self::SkipList(q) => {
-                let now = Utc::now();
+                let now = DateTime::now();
                 let mut messages = vec![];
                 let mut sleep_duration = None;
 
@@ -205,7 +206,7 @@ impl QueueStructure {
                 Err(TimerError::NotFound) => unreachable!(),
             },
             Self::SkipList(q) => {
-                let now_ts = Utc::now().timestamp();
+                let now_ts = DateTime::now().timestamp();
                 let entry = DelayedEntry(msg);
                 let entry_due = entry.get_bucketed_due();
                 if entry_due <= now_ts {

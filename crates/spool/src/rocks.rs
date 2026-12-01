@@ -5,9 +5,9 @@ use crate::{
 };
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use flume::Sender;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use rocksdb::perf::get_memory_usage_stats;
 use rocksdb::properties::{
@@ -800,7 +800,7 @@ mod test {
         {
             // Verify that we can enumerate them
             let (tx, rx) = flume::bounded(32);
-            spool.enumerate(tx, Utc::now())?;
+            spool.enumerate(tx, DateTime::now())?;
             let mut count = 0;
 
             while let Ok(item) = rx.recv_async().await {
@@ -839,7 +839,7 @@ mod test {
         for _ in 0..2 {
             // Verify that we can enumerate them
             let (tx, rx) = flume::bounded(32);
-            spool.enumerate(tx, Utc::now())?;
+            spool.enumerate(tx, DateTime::now())?;
             let mut unexpected = vec![];
 
             while let Ok(item) = rx.recv_async().await {
