@@ -6,12 +6,12 @@ use config::get_or_create_sub_module;
 use kumo_api_types::{
     SuspendV1CancelRequest, SuspendV1ListEntry, SuspendV1Request, SuspendV1Response,
 };
+use kumo_chrono_helper::Instant;
 use kumo_server_common::http_server::AppError;
 use message::message::QueueNameComponents;
 use mlua::{Lua, LuaSerdeExt, Value};
 use parking_lot::FairMutex as Mutex;
 use std::sync::LazyLock;
-use std::time::Instant;
 use uuid::Uuid;
 
 static ENTRIES: LazyLock<Mutex<QueueNameMultiIndexMap<AdminSuspendEntry>>> =
@@ -126,7 +126,7 @@ pub async fn suspend(
             queue_names: request.queue_names.into_iter().collect(),
         },
         reason: request.reason,
-        expires: Instant::now() + duration,
+        expires: Instant::now().saturating_add(duration),
     };
 
     AdminSuspendEntry::add(entry.clone());
@@ -199,7 +199,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                     queue_names: request.queue_names.into_iter().collect(),
                 },
                 reason: request.reason,
-                expires: Instant::now() + duration,
+                expires: Instant::now().saturating_add(duration),
             };
 
             AdminSuspendEntry::add(entry);

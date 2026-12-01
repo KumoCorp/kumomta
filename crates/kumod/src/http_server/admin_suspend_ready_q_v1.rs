@@ -6,13 +6,13 @@ use kumo_api_types::{
     SuspendReadyQueueV1ListEntry, SuspendReadyQueueV1Request, SuspendV1CancelRequest,
     SuspendV1Response,
 };
+use kumo_chrono_helper::Instant;
 use kumo_server_common::http_server::AppError;
 use mlua::{Lua, LuaSerdeExt, Value};
 use parking_lot::FairMutex as Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
-use std::time::Instant;
 use uuid::Uuid;
 
 static ENTRIES: LazyLock<Mutex<Suspensions>> = LazyLock::new(|| Mutex::new(Suspensions::default()));
@@ -191,7 +191,7 @@ pub async fn suspend(
         id: Uuid::new_v4(),
         name: request.name,
         reason: request.reason,
-        expires: Instant::now() + duration,
+        expires: Instant::now().saturating_add(duration),
     };
 
     AdminSuspendReadyQEntry::add(entry.clone());
@@ -258,7 +258,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                 id,
                 name: request.name,
                 reason: request.reason,
-                expires: Instant::now() + duration,
+                expires: Instant::now().saturating_add(duration),
             };
 
             AdminSuspendReadyQEntry::add(entry);
