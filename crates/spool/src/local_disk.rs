@@ -3,12 +3,12 @@ use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use flume::Sender;
+use kumo_chrono_helper::Instant;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 use tempfile::NamedTempFile;
 use tokio::runtime::Handle;
 

@@ -1,10 +1,11 @@
 use crate::kumod::{DaemonWithMaildirOptions, MailGenParams};
 use anyhow::Context;
 use kumo_api_types::InspectQueueV1Request;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::RecordType::Delivery;
 use rfc5321::SmtpClient;
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[tokio::test]
 async fn mx_list_refresh() -> anyhow::Result<()> {
@@ -88,7 +89,9 @@ async fn mx_list_refresh() -> anyhow::Result<()> {
     // config reflects the new mx_list (the `255.255.255.255:2`
     // marker), or the queue has been reaped (in which case the
     // next send rebuilds it from the new config), we can proceed.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(30))
+        .expect("test deadline is representable");
     loop {
         match daemon
             .source

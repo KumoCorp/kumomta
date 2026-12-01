@@ -1466,8 +1466,12 @@ impl ReadyQueue {
         // one and not do anything useful with the larger one
         limits.sort_by_key(|(_, LimitSpecWithDuration { spec, .. })| spec.limit);
 
-        // Don't wait longer than the implied expiration of a lease
-        let acquire_deadline = Instant::now() + lease_duration;
+        // Any lease currently held against this limit must expire within
+        // lease_duration, so give up waiting for one after that long. On
+        // overflow, give up immediately instead.
+        let acquire_deadline = kumo_chrono_helper::Instant::now()
+            .checked_add(lease_duration)
+            .unwrap_or_else(kumo_chrono_helper::Instant::now);
 
         'new_dispatcher: for _ in current_connection_count..ideal {
             let mut leases = vec![];

@@ -3507,6 +3507,7 @@ dependencies = [
  "k9",
  "kumo-api-client",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-dkim",
  "kumo-http-client",
  "kumo-jsonl",
@@ -4034,6 +4035,7 @@ dependencies = [
  "filenamegen",
  "futures",
  "k9",
+ "kumo-chrono-helper",
  "memchr",
  "mlua",
  "notify",
@@ -8061,6 +8063,7 @@ dependencies = [
  "getrandom 0.3.4",
  "jwalk",
  "k9",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "libc",
  "linkme",
@@ -8644,6 +8647,7 @@ name = "throttle"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "kumo-chrono-helper",
  "mod-redis",
  "parking_lot",
  "redis-cell-impl",

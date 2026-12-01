@@ -16,6 +16,7 @@ duration-serde = { path = "../duration-serde" }
 filenamegen = { workspace = true }
 futures = { workspace = true }
 
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 memchr = { workspace = true }
 mlua = { workspace = true, features = ["vendored", "lua54", "async", "send", "serialize"], optional = true }
 notify = { workspace = true }

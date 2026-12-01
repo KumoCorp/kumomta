@@ -2,6 +2,7 @@ use crate::logging::{LogCommand, LogRecordParams};
 use anyhow::Context;
 use chrono::Utc;
 use flume::Receiver;
+use kumo_chrono_helper::Instant;
 pub use kumo_log_types::*;
 use kumo_prometheus::declare_metric;
 use kumo_server_common::disk_space::MinFree;
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zstd::stream::write::Encoder;
 
 declare_metric! {
@@ -262,7 +263,7 @@ impl LogThreadState {
         let now = Instant::now();
         let due = self
             .last_oversize_warning
-            .map(|last| now.duration_since(last) >= OVERSIZE_WARN_INTERVAL)
+            .map(|last| now.saturating_duration_since(last) >= OVERSIZE_WARN_INTERVAL)
             .unwrap_or(true);
         if due {
             tracing::error!(
@@ -377,7 +378,7 @@ impl LogThreadState {
                 expires: self
                     .params
                     .max_segment_duration
-                    .map(|duration| Instant::now() + duration),
+                    .and_then(|duration| Instant::now().checked_add(duration)),
             };
 
             if let Some(per_rec) = self.per_record(record.kind) {

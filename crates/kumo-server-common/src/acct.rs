@@ -3,12 +3,13 @@ use crate::disk_space::{MinFree, MonitoredPath};
 use crate::log::{mark_existing_logs_as_done_in_dir, OpenedFile};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use kumo_chrono_helper::Instant;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::task::JoinHandle;
 use zstd::Encoder;
@@ -255,7 +256,7 @@ impl AuditLogParams {
             written: 0,
             expires: self
                 .max_segment_duration
-                .map(|duration| Instant::now() + duration),
+                .and_then(|duration| Instant::now().checked_add(duration)),
         };
 
         current_file.replace(file);

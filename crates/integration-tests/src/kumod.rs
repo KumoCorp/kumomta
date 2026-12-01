@@ -9,6 +9,7 @@ pub use kumo_api_client::Metric;
 use kumo_api_types::{
     TraceSmtpClientV1Event, TraceSmtpClientV1Request, TraceSmtpV1Event, TraceSmtpV1Request,
 };
+use kumo_chrono_helper::Instant;
 use kumo_log_types::*;
 use kumo_server_common::acct::AcctLogRecord;
 use maildir::{MailEntry, Maildir};
@@ -23,7 +24,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -897,7 +898,9 @@ impl KumoDaemon {
         condition: impl Fn(&[f64]) -> bool,
     ) -> anyhow::Result<()> {
         let client = self.api_client();
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| anyhow::anyhow!("timeout {timeout:?} overflows the monotonic clock"))?;
         loop {
             let values: Vec<f64> = client
                 .get_metrics(|m| if filter(m) { Some(m.value()) } else { None })

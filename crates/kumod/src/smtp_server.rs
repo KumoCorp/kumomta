@@ -50,7 +50,7 @@ use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2939,8 +2939,14 @@ impl SmtpServerSession {
     }
 
     async fn process_data(&mut self, mut data: Vec<u8>, activity: &Activity) -> anyhow::Result<()> {
-        let start = Instant::now();
-        let deadline = start + self.params.data_processing_timeout;
+        let deadline = kumo_chrono_helper::Instant::now()
+            .checked_add(self.params.data_processing_timeout)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "data_processing_timeout {:?} overflows the monotonic clock",
+                    self.params.data_processing_timeout
+                )
+            })?;
 
         self.reception_count.inc();
         self.global_reception_count.inc();
@@ -3442,7 +3448,7 @@ impl SmtpServerSession {
                 &queue_name,
                 msg.clone(),
                 self.params.deferred_spool,
-                Some(deadline),
+                Some(deadline.into()),
             )
             .await
             {

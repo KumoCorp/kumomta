@@ -1,5 +1,6 @@
 use camino::Utf8PathBuf;
 use futures::StreamExt;
+use kumo_chrono_helper::Instant;
 use kumo_jsonl::{
     ConsumerConfig, LogBatch, LogTailer, LogTailerConfig, LogWriter, LogWriterConfig,
     MultiConsumerTailerConfig,
@@ -526,9 +527,9 @@ async fn test_partial_batch_flushed_by_latency() {
         .unwrap();
     tokio::pin!(tailer);
 
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let batch = next_batch_with_timeout(&mut tailer).await;
-    let elapsed = start.elapsed();
+    let elapsed = start.saturating_elapsed();
 
     // Should have yielded all 3 records as a partial batch
     k9::assert_equal!(batch.len(), 3);
@@ -562,9 +563,9 @@ async fn test_partial_batch_from_done_file_yields_immediately() {
         .unwrap();
     tokio::pin!(tailer);
 
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let batch = next_batch_with_timeout(&mut tailer).await;
-    let elapsed = start.elapsed();
+    let elapsed = start.saturating_elapsed();
 
     // Should have yielded the 2 records without waiting
     k9::assert_equal!(batch.len(), 2);
@@ -686,7 +687,7 @@ async fn test_multi_consumer_differing_latency() {
     // First yield: only the fast consumer's batch should be ready
     // (its 200ms latency expires), while the slow consumer (10s)
     // is still accumulating.
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let timeout = tokio::time::sleep(Duration::from_secs(5));
     tokio::pin!(timeout);
 
@@ -694,7 +695,7 @@ async fn test_multi_consumer_differing_latency() {
         b = tailer.next() => b.expect("expected batches").expect("should be Ok"),
         _ = &mut timeout => panic!("timed out waiting for first yield"),
     };
-    let elapsed = start.elapsed();
+    let elapsed = start.saturating_elapsed();
 
     // Should have waited roughly the fast latency, not the slow one
     assert!(
@@ -925,9 +926,11 @@ async fn test_truncated_segment_skips_partial_trailing_data() {
     // and we MUST NOT see an Err.
     let mut saw_seg2 = false;
     let mut seg1_count = 0;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline - tokio::time::Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("test deadline is representable");
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let next = tokio::time::timeout(remaining, tailer.next()).await;
         match next {
             Ok(Some(Ok(batch))) => {
@@ -978,9 +981,11 @@ async fn test_foreign_non_zstd_file_is_skipped() {
     tokio::pin!(tailer);
 
     let mut all = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while all.len() < 2 && tokio::time::Instant::now() < deadline {
-        let remaining = deadline - tokio::time::Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("test deadline is representable");
+    while all.len() < 2 && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, tailer.next()).await {
             Ok(Some(Ok(b))) => all.extend(b.records().iter().cloned()),
             Ok(Some(Err(e))) => panic!("tailer must not error on foreign file: {e}"),
@@ -1015,9 +1020,11 @@ async fn test_foreign_non_jsonl_zstd_file_is_skipped() {
     tokio::pin!(tailer);
 
     let mut all = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while all.len() < 2 && tokio::time::Instant::now() < deadline {
-        let remaining = deadline - tokio::time::Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("test deadline is representable");
+    while all.len() < 2 && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, tailer.next()).await {
             Ok(Some(Ok(b))) => all.extend(b.records().iter().cloned()),
             Ok(Some(Err(e))) => panic!("tailer must not error on foreign zstd file: {e}"),
