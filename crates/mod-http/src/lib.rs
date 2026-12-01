@@ -1,5 +1,6 @@
 use config::{any_err, from_lua_value, get_or_create_sub_module, SerdeWrappedValue};
 use futures_util::StreamExt;
+use kumo_chrono_helper::Instant;
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, LuaSerdeExt, MetaMethod, UserDataMethods, Value};
 use reqwest::header::HeaderMap;
@@ -9,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
-use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 // Client ----
@@ -471,9 +471,13 @@ impl LuaUserData for WebSocketStream {
                     return Err(mlua::Error::external("invalid timeout duration"));
                 }
             };
-            let deadline = Instant::now() + duration;
+            let deadline = Instant::now().checked_add(duration).ok_or_else(|| {
+                mlua::Error::external(format!(
+                    "recv_batch timeout {duration:?} overflows the monotonic clock"
+                ))
+            })?;
             let mut messages = vec![];
-            while let Ok(maybe_msg) = tokio::time::timeout_at(deadline, async {
+            while let Ok(maybe_msg) = tokio::time::timeout_at(deadline.into(), async {
                 let mut stream = this.stream.lock().await;
                 stream.next().await
             })

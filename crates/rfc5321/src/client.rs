@@ -5,6 +5,7 @@ use crate::{AsyncReadAndWrite, BoxedAsyncReadAndWrite};
 use bstr::ByteSlice;
 use hickory_proto::rr::rdata::TLSA;
 use hickory_proto::rr::Name;
+use kumo_chrono_helper::Instant;
 use memchr::memmem::Finder;
 use nom_utils::DomainString;
 use openssl::x509::{X509Ref, X509};
@@ -17,7 +18,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tracing::Level;
 
@@ -70,6 +71,8 @@ pub enum ClientError {
     },
     #[error("Timed Out sending message payload data")]
     TimeOutData,
+    #[error("Timeout {duration:?} is too large to represent as a deadline")]
+    TimeoutTooLarge { duration: Duration },
     #[error("SSL Error: {0}")]
     SslErrorStack(#[from] openssl::error::ErrorStack),
     #[error("No usable DANE TLSA records for {hostname}: {tlsa:?}")]
@@ -135,6 +138,7 @@ impl ClientError {
             | Self::FlushError { .. }
             | Self::WriteError { .. }
             | Self::TimeOutData
+            | Self::TimeoutTooLarge { .. }
             | Self::SslErrorStack(_)
             | Self::NoUsableDaneTlsa { .. } => false,
             Self::Rejected(response) => response.was_due_to_message(),
@@ -433,10 +437,15 @@ impl SmtpClient {
         command: Option<&Command>,
         timeout_duration: Duration,
     ) -> Result<Response, ClientError> {
-        let deadline = Instant::now() + timeout_duration;
+        let deadline =
+            Instant::now()
+                .checked_add(timeout_duration)
+                .ok_or(ClientError::TimeoutTooLarge {
+                    duration: timeout_duration,
+                })?;
 
         if let Some(sock) = self.socket.as_mut() {
-            match timeout_at(deadline, sock.flush()).await {
+            match timeout_at(deadline.into(), sock.flush()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     self.socket.take();

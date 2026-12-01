@@ -10,12 +10,12 @@ use kumo_api_types::shaping::{
     Action, EgressPathConfigValue, EgressPathConfigValueUnchecked, MatchScope, MatchedRule, Rule,
 };
 use kumo_api_types::tsa::{ReadyQSuspension, SchedQBounce, SchedQSuspension};
+use kumo_chrono_helper::Instant;
 use kumo_log_types::JsonLogRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 pub static TSA_STATE: OnceLock<TsaState> = OnceLock::new();
 
@@ -753,7 +753,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             schedq_bounces in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -793,7 +793,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             scheq_suspensions in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -833,7 +833,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             readyq_suspensions in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -873,7 +873,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             config_overrides entries in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -922,7 +922,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             event_history entries in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 }
@@ -1068,7 +1068,7 @@ pub async fn save_state(background: bool) -> anyhow::Result<()> {
         .get()
         .expect("state not initialized")
         .serializable();
-    let extract = start.elapsed();
+    let extract = start.saturating_elapsed();
 
     let data = rmp_serde::to_vec_named(&state).context("failed to serialize state")?;
     let path = state_path();
@@ -1077,7 +1077,7 @@ pub async fn save_state(background: bool) -> anyhow::Result<()> {
     tokio::fs::write(&path, &data)
         .await
         .with_context(|| format!("failed to write to {path}"))?;
-    let write = start.elapsed();
+    let write = start.saturating_elapsed();
 
     let num_config_overrides = state.config_overrides.len();
     let num_schedq_bounces = state.schedq_bounces.len();
@@ -1111,7 +1111,7 @@ pub async fn state_pruner() -> anyhow::Result<()> {
             state.prune(false).await;
         }
 
-        if last_save.elapsed() > std::time::Duration::from_secs(300) {
+        if last_save.saturating_elapsed() > std::time::Duration::from_secs(300) {
             if let Err(err) = save_state(true).await {
                 tracing::error!("{err:#} saving state file");
             }

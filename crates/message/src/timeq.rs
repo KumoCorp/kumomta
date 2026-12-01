@@ -1,8 +1,8 @@
 use crate::message::{Message, MessageList};
-use kumo_chrono_helper::{DateTime, Utc};
+use kumo_chrono_helper::{DateTime, Instant, Utc};
 use spool::SpoolId;
 use std::collections::HashMap;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 const WHEEL_BITS: usize = 8;
 const WHEEL_SIZE: usize = 256;
@@ -74,7 +74,7 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
         assert!(SLOTS > 0 && SLOTS <= 4, "SLOTS must be 1..=4");
         Self {
             tick_resolution,
-            next_run: now + tick_resolution,
+            next_run: now.checked_add(tick_resolution).unwrap_or(now),
             last_dispatched: now,
             created: now,
             buckets: std::array::from_fn(|_| Default::default()),
@@ -182,7 +182,11 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
             return Err(message);
         }
 
-        let due_instant = now + due_in;
+        let Some(due_instant) = now.checked_add(due_in) else {
+            // The due time overflows the monotonic clock. Treat it the
+            // same as an unschedulable due time: hand it back as due now.
+            return Err(message);
+        };
 
         let id = *message.id();
         let entry_slot = self.next_entry_slot_id;
@@ -317,7 +321,9 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
         }
 
         self.last_dispatched = now;
-        self.next_run = now + self.tick_resolution;
+        if let Some(next_run) = now.checked_add(self.tick_resolution) {
+            self.next_run = next_run;
+        }
 
         ready_messages
     }
@@ -362,7 +368,7 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
     ) -> Result<(), Message> {
         self.insert_impl(
             Instant::now(),
-            start_utc + start.elapsed(),
+            start_utc + start.saturating_elapsed(),
             message,
             RoundDirection::Up,
         )
@@ -454,7 +460,7 @@ mod tests {
         }
 
         pub fn elapsed(&self) -> Duration {
-            self.start.elapsed()
+            self.start.saturating_elapsed()
         }
 
         pub async fn advance(&self, duration: Duration) {
@@ -462,7 +468,7 @@ mod tests {
         }
 
         pub fn now_utc(&self) -> DateTime<Utc> {
-            self.start_utc + self.start.elapsed()
+            self.start_utc + self.start.saturating_elapsed()
         }
 
         pub async fn new_msg_due_in(&self, duration: Duration) -> Message {
@@ -493,7 +499,7 @@ mod tests {
                 self.advance(Duration::from_secs(1)).await;
                 let mut ready = self.pop(timeq);
                 while let Some(_msg) = ready.pop_front() {
-                    popped.push(self.start.elapsed());
+                    popped.push(self.start.saturating_elapsed());
                 }
             }
         }

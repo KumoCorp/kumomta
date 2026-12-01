@@ -1368,6 +1368,7 @@ dependencies = [
  "data-encoding",
  "filenamegen",
  "k9",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
  "mlua",
@@ -3836,6 +3837,7 @@ dependencies = [
  "k9",
  "kumo-api-client",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "kumo-prometheus",
  "lexicmp",
@@ -3961,6 +3963,7 @@ name = "kumo-counter-series"
 version = "0.1.0"
 dependencies = [
  "k9",
+ "kumo-chrono-helper",
  "tokio",
 ]
 
@@ -3977,6 +3980,7 @@ dependencies = [
  "foreign-types",
  "indexmap 2.14.2",
  "k9",
+ "kumo-chrono-helper",
  "mailparsing",
  "memchr",
  "nom 8.0.0",
@@ -5270,6 +5274,7 @@ dependencies = [
  "futures-util",
  "humantime",
  "k9",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "mail-builder",
  "mailparse",
@@ -5368,6 +5373,7 @@ dependencies = [
  "crc32fast",
  "deadpool",
  "duration-serde",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
  "mlua",
@@ -7221,6 +7227,7 @@ dependencies = [
  "hickory-proto",
  "idna",
  "k9",
+ "kumo-chrono-helper",
  "kumo-tls-helper",
  "libc",
  "linkme",
@@ -8081,6 +8088,7 @@ dependencies = [
  "hdrhistogram",
  "human_bytes",
  "incr_stats",
+ "kumo-chrono-helper",
  "spool",
  "tokio",
 ]
@@ -8730,6 +8738,7 @@ name = "timeq"
 version = "0.1.0"
 dependencies = [
  "hierarchical_hash_wheel_timer",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
 ]
@@ -9278,6 +9287,7 @@ dependencies = [
  "hdrhistogram",
  "humanize-rs",
  "humansize",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "lipsum",
  "mailparsing",
@@ -9326,6 +9336,7 @@ dependencies = [
  "humansize",
  "k9",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-log-types",
  "kumo-server-common",
  "kumo-server-memory",

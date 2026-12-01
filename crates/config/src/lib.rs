@@ -3,6 +3,7 @@ pub use crate::field_names::struct_field_names;
 use crate::pool::{pool_get, pool_put};
 pub use crate::pool::{set_gc_on_put, set_max_age, set_max_spare, set_max_use};
 use anyhow::Context;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::HistogramTimer;
 use mlua::{
@@ -17,7 +18,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Once};
-use std::time::Instant;
 
 pub mod epoch;
 mod field_names;

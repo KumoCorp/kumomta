@@ -18,6 +18,7 @@ use kumo_api_types::tsa::{
     ReadyQSuspension, SchedQBounce, SchedQSuspension, SubscriptionItem, SuspensionEntry,
     Suspensions,
 };
+use kumo_chrono_helper::Instant;
 use kumo_log_types::*;
 use kumo_server_common::http_server::{AppError, RouterAndDocs};
 use kumo_server_common::router_with_docs;
@@ -28,7 +29,6 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 use tokio::sync::broadcast::{channel, Receiver, Sender};
 use utoipa::OpenApi;
 
@@ -889,7 +889,7 @@ async fn process_event_subscription_inner(
              {num_sched_q_sus} schedq suspensions, \
              {num_bounces} bounces). \
             waiting for data to pass on",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 

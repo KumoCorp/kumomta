@@ -29,7 +29,7 @@ enum SubCommand {
 }
 
 async fn show_size_stats(label: &str, spool: &dyn Spool) -> anyhow::Result<()> {
-    let start = std::time::Instant::now();
+    let start = kumo_chrono_helper::Instant::now();
     let (tx, rx) = flume::bounded(1024);
     spool.enumerate(tx, Utc::now())?;
     let mut stats = incr_stats::incr::Stats::new();
@@ -47,7 +47,10 @@ async fn show_size_stats(label: &str, spool: &dyn Spool) -> anyhow::Result<()> {
         }
     }
 
-    println!("{label} size stats computed in {:?}", start.elapsed());
+    println!(
+        "{label} size stats computed in {:?}",
+        start.saturating_elapsed()
+    );
     println!("count = {}", stats.count());
     println!("min = {}", human_bytes(stats.min()?));
     println!("max = {}", human_bytes(stats.max()?));
