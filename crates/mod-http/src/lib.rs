@@ -329,7 +329,7 @@ impl ResponseWrapper {
         r.text().await.map_err(any_err)
     }
 
-    async fn bytes(&self, lua: &Lua) -> mlua::Result<mlua::String> {
+    async fn bytes(&self, lua: &Lua) -> mlua::Result<mlua::LuaString> {
         let r = self
             .response
             .lock()

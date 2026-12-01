@@ -223,7 +223,7 @@ metrics-prometheus = "0.11"
 metrics-tracing-context = "0.18"
 minijinja = {version="2.7.0",features=["loader", "builtins", "json", "loop_controls"]}
 minijinja-contrib = {version="2.7.0",features=["datetime", "pycompat", "rand", "textwrap", "unicode_wordwrap", "wordcount", "timezone"]}
-mlua = "0.11"
+mlua = "0.12"
 mockito = "1.6.1"
 nix = "0.30"
 nom = "8.0.0"

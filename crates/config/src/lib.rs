@@ -893,8 +893,8 @@ impl<'a, T: Default> CallbackDisposition<'a, T> {
     }
 }
 
-pub fn serialize_options() -> mlua::SerializeOptions {
-    mlua::SerializeOptions::new()
+pub fn serialize_options() -> mlua::serde::SerializeOptions {
+    mlua::serde::SerializeOptions::new()
         .serialize_none_to_null(false)
         .serialize_unit_to_null(false)
 }

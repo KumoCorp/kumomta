@@ -61,6 +61,16 @@
   not set the global option, we will generate TransientFailure records instead
   of delivering mail on that egress path to protect you from this misconfiguration.
 
+* Passing a number with a fractional part, such as `1.5` or `'3.5'`, as an
+  integer argument to a KumoMTA Lua function is now an error that reports the
+  value as `out of range`. Previously the value was silently truncated toward
+  zero. Numbers with no fractional part, such as `2.0`, are still accepted.
+  This comes from our upgrade of the `mlua` Lua bindings to version 0.12. If
+  your policy computes such a value, round it explicitly with `math.floor` or
+  `math.ceil`. Integer fields in configuration tables already rejected
+  fractional numbers, and now also accept numbers with no fractional part,
+  such as `2.0`.
+
 ## Other Changes and Enhancements
 
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts

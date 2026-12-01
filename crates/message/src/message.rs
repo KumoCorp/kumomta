@@ -1807,7 +1807,7 @@ impl UserData for Message {
             let data = this.data().await.map_err(any_err)?;
             lua.create_string(&*data)
         });
-        methods.add_method("set_data", move |_lua, this, data: mlua::String| {
+        methods.add_method("set_data", move |_lua, this, data: mlua::LuaString| {
             this.assign_data(data.as_bytes().to_vec());
             Ok(())
         });
@@ -1922,7 +1922,7 @@ impl UserData for Message {
 
         methods.add_async_method(
             "add_authentication_results",
-            |lua, this, (serv_id, results): (mlua::String, mlua::Value)| async move {
+            |lua, this, (serv_id, results): (mlua::LuaString, mlua::Value)| async move {
                 let results: Vec<AuthenticationResult> = lua.from_value(results)?;
                 let results = AuthenticationResults {
                     serv_id: serv_id.as_bytes().as_ref().into(),
@@ -1957,7 +1957,7 @@ impl UserData for Message {
              this,
              (signer, serv_id, auth_res, opt_resolver_name): (
                 Signer,
-                mlua::String,
+                mlua::LuaString,
                 mlua::Value,
                 Option<String>,
             )| async move {

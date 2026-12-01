@@ -391,7 +391,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     kumo_mod.set(
         "make_message",
         lua.create_function(
-            move |_lua, (sender, recip, body): (String, String, mlua::String)| {
+            move |_lua, (sender, recip, body): (String, String, mlua::LuaString)| {
                 Message::new_dirty(
                     SpoolId::new(),
                     EnvelopeAddress::parse(&sender).map_err(any_err)?,
