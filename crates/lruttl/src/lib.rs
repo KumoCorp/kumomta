@@ -199,7 +199,7 @@ impl<
 
         // Sort by ascending tick, which is equivalent to having the
         // LRU within that set towards the front of the vec
-        samples.sort_by(|(_ka, tick_a), (_kb, tick_b)| tick_a.cmp(tick_b));
+        samples.sort_by_key(|(_ka, tick_a)| *tick_a);
 
         for (key, tick) in samples {
             // Sanity check that the tick value is the same as we expect.

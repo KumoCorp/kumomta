@@ -178,7 +178,7 @@ fn render_dispatchers(
     let mut dispatchers: Vec<&kumo_api_types::DispatcherSummary> = r.dispatchers.iter().collect();
     // Oldest first; long-lived dispatchers are the more interesting
     // ones when investigating wedges.
-    dispatchers.sort_by(|a, b| b.age.cmp(&a.age));
+    dispatchers.sort_by_key(|a| std::cmp::Reverse(a.age));
 
     let columns = [
         Column {

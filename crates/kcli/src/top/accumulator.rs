@@ -210,10 +210,8 @@ impl Accumulator for ThreadPoolAccumulator {
                     self.size = metric.value();
                 }
             }
-            "thread_pool_parked" => {
-                if metric.label_is("pool", &self.pool) {
-                    self.parked = metric.value();
-                }
+            "thread_pool_parked" if metric.label_is("pool", &self.pool) => {
+                self.parked = metric.value();
             }
             _ => {}
         }

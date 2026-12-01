@@ -201,12 +201,11 @@ impl MultiConsumerTailerConfig {
                 (None, Some(cp)) => {
                     earliest_checkpoint = Some(cp.clone());
                 }
-                (Some(existing), Some(cp)) => {
-                    if cp.file < existing.file
-                        || (cp.file == existing.file && cp.line < existing.line)
-                    {
-                        earliest_checkpoint = Some(cp.clone());
-                    }
+                (Some(existing), Some(cp))
+                    if (cp.file < existing.file
+                        || (cp.file == existing.file && cp.line < existing.line)) =>
+                {
+                    earliest_checkpoint = Some(cp.clone());
                 }
                 _ => {}
             }

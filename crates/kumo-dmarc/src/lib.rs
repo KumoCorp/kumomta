@@ -452,7 +452,7 @@ impl<'a> DmarcContext<'a> {
                     } else {
                         return DispositionWithContext {
                             result: x.into(),
-                            context: format!("no DMARC records found for {}", &self.from_domain),
+                            context: format!("no DMARC records found for {}", self.from_domain),
                             props: BTreeMap::new(),
                         };
                     }
@@ -462,7 +462,7 @@ impl<'a> DmarcContext<'a> {
 
         DispositionWithContext {
             result: Disposition::None,
-            context: format!("no DMARC records found for {}", &self.from_domain),
+            context: format!("no DMARC records found for {}", self.from_domain),
             props: BTreeMap::new(),
         }
     }

@@ -13,7 +13,6 @@ chrono = {workspace=true, default-features=false, features=["now"]}
 dir-probe = {path="../dir-probe"}
 duration-serde = {path="../duration-serde"}
 flume = {workspace=true}
-getrandom = {workspace=true}
 jwalk = {workspace=true}
 kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-prometheus = {path="../kumo-prometheus"}

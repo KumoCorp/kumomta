@@ -37,7 +37,6 @@ kumo-chrono-helper = {path="../kumo-chrono-helper"}
 lruttl = {path="../lruttl"}
 metrics = {workspace=true}
 metrics-prometheus = {workspace=true}
-metrics-tracing-context = {workspace=true}
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"]}
 mod-amqp = {path="../mod-amqp"}
 mod-aws-sigv4 = {path="../mod-aws-sigv4"}

@@ -306,7 +306,7 @@ async fn lookup_mx_record_limited(
     }
 
     // Sort by preference
-    records.sort_unstable_by(|a, b| a.pref.cmp(&b.pref));
+    records.sort_unstable_by_key(|a| a.pref);
 
     // Sort the hosts at each preference level to produce the
     // overall ordered list of hosts for this site

@@ -514,7 +514,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     http_mod.set(
         "build_url",
         lua.create_function(|_lua, (url, params): (String, HashMap<String, String>)| {
-            let url = Url::parse_with_params(&url, params.into_iter()).map_err(any_err)?;
+            let url = Url::parse_with_params(&url, params).map_err(any_err)?;
             let url: String = url.into();
             Ok(url)
         })?,

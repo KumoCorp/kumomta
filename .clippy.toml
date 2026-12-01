@@ -27,7 +27,9 @@ disallowed-methods = [
   { path = "chrono::TimeZone::from_local_datetime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
   { path = "chrono::NaiveDateTime::and_utc", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
   { path = "chrono::NaiveDateTime::and_local_timezone", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
-  { path = "kumo_chrono_helper::DateTime::naive_utc", reason = "returns a chrono::NaiveDateTime, whose + and - panic on overflow" },
+  # The path does not resolve inside kumo-chrono-helper itself, which names
+  # the type as `crate::DateTime`; allow-invalid covers that crate.
+  { path = "kumo_chrono_helper::DateTime::naive_utc", reason = "returns a chrono::NaiveDateTime, whose + and - panic on overflow", allow-invalid = true },
 ]
 
 disallowed-types = [
