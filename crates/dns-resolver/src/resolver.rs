@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use hickory_resolver::net::{DnsError as NetDnsError, NetError};
 use hickory_resolver::proto::dnssec::Proof;
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::rdata::{A, AAAA, PTR, TXT};
+use hickory_resolver::proto::rr::rdata::{PTR, TXT};
 #[cfg(feature = "unbound")]
 use hickory_resolver::proto::rr::DNSClass;
 use hickory_resolver::proto::rr::{
@@ -297,25 +297,25 @@ impl TestResolver {
     }
 
     /// Cause any lookup for `name` to return SERVFAIL.
-    pub fn with_servfail(mut self, name: &str) -> Self {
+    pub fn with_servfail(mut self, name: &str) -> Result<Self, String> {
         let mut name = Name::from_str_relaxed(name)
-            .expect("valid name passed to with_servfail")
+            .map_err(|err| format!("invalid servfail name {name}: {err}"))?
             .to_lowercase();
         name.set_fqdn(true);
         self.servfail.insert(name);
-        self
+        Ok(self)
     }
 
     /// Makes any lookup for `name` return its normal records (if any) marked
     /// DNSSEC-bogus, as a validating resolver would for a forged or tampered
     /// RRset.
-    pub fn with_bogus(mut self, name: &str) -> Self {
+    pub fn with_bogus(mut self, name: &str) -> Result<Self, String> {
         let mut name = Name::from_str_relaxed(name)
-            .expect("valid name passed to with_bogus")
+            .map_err(|err| format!("invalid bogus name {name}: {err}"))?
             .to_lowercase();
         name.set_fqdn(true);
         self.bogus.insert(name);
-        self
+        Ok(self)
     }
 
     pub fn with_txt(self, domain: &str, value: impl Into<String>) -> Result<Self, String> {
@@ -473,14 +473,16 @@ impl Resolver for TestResolver {
         let mut values = vec![];
         let answer = self.get(&name, RecordType::A)?;
         for record in answer.records {
-            let a = A::try_borrow(&record).unwrap();
-            values.push(IpAddr::V4(a.0));
+            if let RData::A(a) = record {
+                values.push(IpAddr::V4(a.0));
+            }
         }
 
         let answer = self.get(&name, RecordType::AAAA)?;
         for record in answer.records {
-            let a = AAAA::try_borrow(&record).unwrap();
-            values.push(IpAddr::V6(a.0));
+            if let RData::AAAA(a) = record {
+                values.push(IpAddr::V6(a.0));
+            }
         }
 
         Ok(values)
@@ -964,6 +966,16 @@ mod tests {
         let name = Name::from_str_relaxed("example.com").unwrap();
         let answer = resolver.resolve(name, RecordType::TXT).await.unwrap();
         k9::assert_equal!(answer.as_txt(), vec![value]);
+    }
+
+    #[test]
+    fn invalid_servfail_and_bogus_names_are_errors() {
+        // A DNS label is limited to 63 octets
+        let name = "a".repeat(64);
+        let err = TestResolver::default().with_servfail(&name).err().unwrap();
+        k9::snapshot!(err, "invalid servfail name aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: decoding error: label bytes exceed 63: 64");
+        let err = TestResolver::default().with_bogus(&name).err().unwrap();
+        k9::snapshot!(err, "invalid bogus name aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: decoding error: label bytes exceed 63: 64");
     }
 
     #[test]

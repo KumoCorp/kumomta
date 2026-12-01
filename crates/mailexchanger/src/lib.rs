@@ -1480,7 +1480,9 @@ $ORIGIN example.com.
         // A SERVFAIL on the MX query must be a temporary failure, not treated
         // as NODATA (which would synthesise the A/AAAA of the domain as an
         // implicit MX and deliver on the back of a failed lookup).
-        let resolver = TestResolver::default().with_servfail("example.com");
+        let resolver = TestResolver::default()
+            .with_servfail("example.com")
+            .unwrap();
         let name = fully_qualify("example.com").unwrap();
         let err = lookup_mx_record_limited(
             &name,
@@ -1514,7 +1516,8 @@ $ORIGIN example.com.
         let resolver = TestResolver::default()
             .with_zone(EXAMPLE_MX_ZONE)
             .unwrap()
-            .with_bogus("example.com");
+            .with_bogus("example.com")
+            .unwrap();
         let err = lookup_mx_record_limited(
             &name,
             Some(&resolver),
