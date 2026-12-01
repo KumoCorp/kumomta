@@ -73,6 +73,8 @@ comparison_chain = "allow"
 derivable_impls = "allow"
 # The disallowed methods themselves are listed in .clippy.toml.
 disallowed_methods = "deny"
+# The disallowed types themselves are listed in .clippy.toml.
+disallowed_types = "deny"
 drop_non_drop = "allow"
 explicit_auto_deref = "allow"
 if_same_then_else = "allow"

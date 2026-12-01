@@ -51,10 +51,12 @@ pub const FAR_FUTURE: Duration = Duration::from_secs(86400 * 365 * 30);
 /// panic. It wraps `tokio::time::Instant` to follow tokio's test clock, and
 /// converts to and from both the std and tokio instants at interop boundaries.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[allow(clippy::disallowed_types)]
 pub struct Instant(tokio::time::Instant);
 
 impl Instant {
     /// Returns an instant corresponding to now.
+    #[allow(clippy::disallowed_types)]
     pub fn now() -> Self {
         Self(tokio::time::Instant::now())
     }

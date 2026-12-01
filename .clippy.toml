@@ -15,3 +15,11 @@ disallowed-methods = [
   { path = "reqwest::Client::builder", reason = "build HTTP clients with kumo_http_client::builder() to trust only the OS certificate store" },
   { path = "reqwest::ClientBuilder::new", reason = "build HTTP clients with kumo_http_client::builder() to trust only the OS certificate store" },
 ]
+
+disallowed-types = [
+  { path = "std::time::Instant", reason = "its + and - panic on overflow; use kumo_chrono_helper::Instant" },
+  { path = "tokio::time::Instant", reason = "its + and - panic on overflow; use kumo_chrono_helper::Instant" },
+  # No workspace crate uses this today (the time crate is only a transitive
+  # dependency); allow-invalid covers crates where the path does not resolve.
+  { path = "time::Instant", reason = "its + and - panic on overflow; use kumo_chrono_helper::Instant", allow-invalid = true },
+]
