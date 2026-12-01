@@ -7,6 +7,7 @@ use dns_resolver::{
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use kumo_address::host_or_socket::HostOrSocketAddress;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::declare_metric;
 use lruttl::declare_cache;
@@ -18,7 +19,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -121,7 +122,7 @@ fn mx_cache_ttl(mx_result: &Result<Arc<MailExchanger>, MxResolveError>) -> Durat
     match mx_result {
         Ok(mx) => match mx.expires {
             Some(exp) => exp
-                .checked_duration_since(std::time::Instant::now())
+                .checked_duration_since(Instant::now())
                 .unwrap_or_else(|| Duration::from_secs(10)),
             None => get_mx_negative_ttl(),
         },
@@ -550,7 +551,9 @@ async fn apply_mta_sts(
             // A transient fetch failure must not be treated as "impossible";
             // proceed as no-policy but re-attempt sooner than the full DNS TTL.
             tracing::debug!("MTA-STS policy fetch for {policy_domain} failed: {err:#}");
-            *expires = (*expires).min(Instant::now() + MTA_STS_FETCH_RETRY);
+            if let Some(retry) = Instant::now().checked_add(MTA_STS_FETCH_RETRY) {
+                *expires = (*expires).min(retry);
+            }
             return Ok(PolicyMode::None);
         }
     };
@@ -702,7 +705,7 @@ impl MailExchanger {
             Err(err) => {
                 let error = format!(
                     "MX lookup for {domain_name} failed after {elapsed:?}: {err}",
-                    elapsed = start.elapsed()
+                    elapsed = start.saturating_elapsed()
                 );
                 tracing::debug!(
                     target: "mx_resolve",
@@ -786,7 +789,7 @@ impl MailExchanger {
             ?hosts,
             is_mx,
             is_secure,
-            elapsed_ms = start.elapsed().as_millis() as u64,
+            elapsed_ms = start.saturating_elapsed().as_millis() as u64,
             "resolved MX to site_name"
         );
         let mx = Self {

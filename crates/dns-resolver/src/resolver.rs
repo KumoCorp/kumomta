@@ -10,12 +10,13 @@ use hickory_resolver::proto::rr::{
 };
 use hickory_resolver::proto::serialize::txt::Parser;
 use hickory_resolver::TokioResolver;
+use kumo_chrono_helper::Instant;
 #[cfg(feature = "unbound")]
 use libunbound::{AsyncContext, Context};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 
 /// Negative-cache TTL, in seconds, applied when an answer has no TTL.
@@ -166,6 +167,14 @@ impl DnsError {
     pub(crate) fn from_resolve(name: &impl fmt::Display, err: NetError) -> Self {
         DnsError::ResolveFailed(format!("failed to query DNS for {name}: {err}"))
     }
+}
+
+/// Returns the instant `ttl` from now, or an error if that overflows the
+/// monotonic clock.
+fn expires_after(ttl: Duration) -> Result<Instant, DnsError> {
+    Instant::now().checked_add(ttl).ok_or_else(|| {
+        DnsError::ResolveFailed(format!("ttl {ttl:?} overflows the monotonic clock"))
+    })
 }
 
 fn no_records(err: &NetError) -> Option<&hickory_resolver::net::NoRecords> {
@@ -370,7 +379,7 @@ impl TestResolver {
                 secure: false,
                 bogus: false,
                 why_bogus: None,
-                expires: Instant::now() + Duration::from_secs(60),
+                expires: expires_after(Duration::from_secs(60))?,
                 response_code: ResponseCode::ServFail,
             });
         }
@@ -394,7 +403,7 @@ impl TestResolver {
                 secure: false,
                 bogus: false,
                 why_bogus: None,
-                expires: Instant::now() + Duration::from_secs(60),
+                expires: expires_after(Duration::from_secs(60))?,
                 response_code: ResponseCode::NXDomain,
             });
         };
@@ -440,7 +449,7 @@ impl TestResolver {
                 secure: zone.secure,
                 bogus: false,
                 why_bogus: None,
-                expires: Instant::now() + Duration::from_secs(60),
+                expires: expires_after(Duration::from_secs(60))?,
                 response_code: ResponseCode::NoError,
             });
         };
@@ -455,7 +464,7 @@ impl TestResolver {
             secure: zone.secure,
             bogus: false,
             why_bogus: None,
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: expires_after(Duration::from_secs(60))?,
             response_code: ResponseCode::NoError,
         })
     }
@@ -653,7 +662,7 @@ impl Resolver for UnboundResolver {
             bogus: answer.bogus(),
             why_bogus: answer.why_bogus().map(|s| s.to_string()),
             response_code: answer.rcode(),
-            expires: Instant::now() + Duration::from_secs(answer.ttl() as u64),
+            expires: expires_after(Duration::from_secs(answer.ttl() as u64))?,
         })
     }
 }
@@ -762,7 +771,7 @@ impl Resolver for HickoryResolver {
     async fn resolve(&self, name: Name, rrtype: RecordType) -> Result<Answer, DnsError> {
         match self.inner.lookup(name.clone(), rrtype).await {
             Ok(result) => {
-                let expires = result.valid_until();
+                let expires = Instant::from(result.valid_until());
                 let answers = result.answers();
                 // Surface bogus so that callers (e.g. DANE) can defer rather
                 // than downgrade.
@@ -797,10 +806,9 @@ impl Resolver for HickoryResolver {
                         bogus,
                         why_bogus: None,
                         response_code: no_records.response_code,
-                        expires: Instant::now()
-                            + Duration::from_secs(
-                                no_records.negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL_SECS) as u64,
-                            ),
+                        expires: expires_after(Duration::from_secs(
+                            no_records.negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL_SECS) as u64,
+                        ))?,
                     })
                 }
                 None => Err(DnsError::from_resolve(&name, err)),
@@ -922,7 +930,7 @@ impl Resolver for AggregateResolver {
                     secure: false,
                     bogus: false,
                     why_bogus: None,
-                    expires: Instant::now() + Duration::from_secs(60),
+                    expires: expires_after(Duration::from_secs(60))?,
                     response_code: ResponseCode::NXDomain,
                 }),
             }

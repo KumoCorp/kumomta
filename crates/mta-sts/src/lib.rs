@@ -1,10 +1,11 @@
 use dns_resolver::Resolver;
 use futures::future::BoxFuture;
 use hickory_resolver::proto::rr::Name;
+use kumo_chrono_helper::Instant;
 use policy::MtaStsPolicy;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 lruttl::declare_cache! {
 /// Caches MTA-STS policy information by domain
@@ -153,7 +154,7 @@ async fn get_policy_for_domain_impl(
                 id: record.id,
                 policy: Arc::clone(&policy),
             },
-            expires.into(),
+            expires,
         )
         .await;
 

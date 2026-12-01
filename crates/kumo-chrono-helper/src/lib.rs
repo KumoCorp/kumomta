@@ -83,6 +83,12 @@ impl Instant {
     pub fn checked_elapsed(self) -> Option<Duration> {
         Self::now().checked_duration_since(self)
     }
+
+    /// Returns the duration elapsed since this instant, or a zero duration if
+    /// this instant is later than now.
+    pub fn saturating_elapsed(self) -> Duration {
+        Self::now().saturating_duration_since(self)
+    }
 }
 
 impl std::fmt::Debug for Instant {
