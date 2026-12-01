@@ -662,21 +662,6 @@ async fn spool_restart_after_corruption() -> anyhow::Result<()> {
     // wait we would race the maintainer tick.
     tokio::time::sleep(Duration::from_secs(10)).await;
 
-    // Verify the disposition path that messages take when their
-    // data cannot be loaded from the corrupted spool.  Each of the
-    // 5 pre-restart messages produces a Reception (250) and a 451
-    // "suspended" TransientFailure from the pre-restart suspend.
-    // Post-restart, the 5 messages collectively produce 5 further
-    // TransientFailure records distributed between two contents:
-    //   * a 400 record carrying the rocksdb IO error verbatim, for
-    //     the message whose delivery was already in flight when
-    //     the gate latched, and
-    //   * a 451 record carrying the spool-unhealthy hold reason,
-    //     for messages caught by `spool_health` before they could
-    //     try to load.
-    // The exact split is timing-dependent (first dispatch wins
-    // the IO-error path; the rest are held) so we assert on the
-    // total to keep the test stable.
     let data_spool_display = daemon.source.dir.path().join("data-spool");
     let sst_name = sst.file_name().unwrap().to_string_lossy();
     let expected_spool_error = format!(
@@ -696,9 +681,17 @@ async fn spool_restart_after_corruption() -> anyhow::Result<()> {
         "KumoMTA internal: scheduled queue is suspended: \
          hold for restart-after-corruption test",
     );
-    let post_restart_io_error =
-        histogram.count(RecordType::TransientFailure, 400, &expected_spool_error);
-    let post_restart_unhealthy = histogram.count(
+    let ids_with = |kind: RecordType, code: u16, content: &str| -> BTreeSet<&str> {
+        logs.iter()
+            .filter(|r| r.kind == kind && r.response.code == code && r.response.content == content)
+            .map(|r| r.id.as_str())
+            .collect()
+    };
+    let received = ids_with(RecordType::Reception, 250, "");
+    // A message whose delivery was already in flight when the gate latched
+    // fails with the rocksdb IO error below.
+    let post_restart_io_error = ids_with(RecordType::TransientFailure, 400, &expected_spool_error);
+    let post_restart_unhealthy = ids_with(
         RecordType::Delayed,
         451,
         "KumoMTA internal: delivery suspended: spool unhealthy: \
@@ -707,12 +700,19 @@ async fn spool_restart_after_corruption() -> anyhow::Result<()> {
 
     assert_equal!(receptions, 5);
     assert_equal!(pre_restart_suspended, 5);
-    assert_equal!(post_restart_io_error + post_restart_unhealthy, 5);
+    // Every received message took at least one of the two paths.
+    let post_restart: BTreeSet<&str> = post_restart_io_error
+        .union(&post_restart_unhealthy)
+        .copied()
+        .collect();
+    // A held message can be requeued and held again before the logs are
+    // collected, logging a second Delayed record for the same id.
+    assert_equal!(post_restart, received);
     // Both paths must have been exercised: a real IO error
     // surfacing through the dispatch path, and the spool_health
     // hold path catching the rest.
-    assert!(post_restart_io_error >= 1);
-    assert!(post_restart_unhealthy >= 1);
+    assert!(!post_restart_io_error.is_empty());
+    assert!(!post_restart_unhealthy.is_empty());
 
     daemon.stop_both().await.context("stop_both")?;
     Ok(())
