@@ -169,14 +169,6 @@ impl DnsError {
     }
 }
 
-/// Returns the instant `ttl` from now, or an error if that overflows the
-/// monotonic clock.
-fn expires_after(ttl: Duration) -> Result<Instant, DnsError> {
-    Instant::now().checked_add(ttl).ok_or_else(|| {
-        DnsError::ResolveFailed(format!("ttl {ttl:?} overflows the monotonic clock"))
-    })
-}
-
 fn no_records(err: &NetError) -> Option<&hickory_resolver::net::NoRecords> {
     match err {
         NetError::Dns(NetDnsError::NoRecordsFound(nr)) => Some(nr),
@@ -379,7 +371,7 @@ impl TestResolver {
                 secure: false,
                 bogus: false,
                 why_bogus: None,
-                expires: expires_after(Duration::from_secs(60))?,
+                expires: Instant::now().saturating_add(Duration::from_secs(60)),
                 response_code: ResponseCode::ServFail,
             });
         }
@@ -403,7 +395,7 @@ impl TestResolver {
                 secure: false,
                 bogus: false,
                 why_bogus: None,
-                expires: expires_after(Duration::from_secs(60))?,
+                expires: Instant::now().saturating_add(Duration::from_secs(60)),
                 response_code: ResponseCode::NXDomain,
             });
         };
@@ -449,7 +441,7 @@ impl TestResolver {
                 secure: zone.secure,
                 bogus: false,
                 why_bogus: None,
-                expires: expires_after(Duration::from_secs(60))?,
+                expires: Instant::now().saturating_add(Duration::from_secs(60)),
                 response_code: ResponseCode::NoError,
             });
         };
@@ -464,7 +456,7 @@ impl TestResolver {
             secure: zone.secure,
             bogus: false,
             why_bogus: None,
-            expires: expires_after(Duration::from_secs(60))?,
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             response_code: ResponseCode::NoError,
         })
     }
@@ -662,7 +654,7 @@ impl Resolver for UnboundResolver {
             bogus: answer.bogus(),
             why_bogus: answer.why_bogus().map(|s| s.to_string()),
             response_code: answer.rcode(),
-            expires: expires_after(Duration::from_secs(answer.ttl() as u64))?,
+            expires: Instant::now().saturating_add(Duration::from_secs(answer.ttl() as u64)),
         })
     }
 }
@@ -806,9 +798,9 @@ impl Resolver for HickoryResolver {
                         bogus,
                         why_bogus: None,
                         response_code: no_records.response_code,
-                        expires: expires_after(Duration::from_secs(
+                        expires: Instant::now().saturating_add(Duration::from_secs(
                             no_records.negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL_SECS) as u64,
-                        ))?,
+                        )),
                     })
                 }
                 None => Err(DnsError::from_resolve(&name, err)),
@@ -930,7 +922,7 @@ impl Resolver for AggregateResolver {
                     secure: false,
                     bogus: false,
                     why_bogus: None,
-                    expires: expires_after(Duration::from_secs(60))?,
+                    expires: Instant::now().saturating_add(Duration::from_secs(60)),
                     response_code: ResponseCode::NXDomain,
                 }),
             }

@@ -471,11 +471,7 @@ impl LuaUserData for WebSocketStream {
                     return Err(mlua::Error::external("invalid timeout duration"));
                 }
             };
-            let deadline = Instant::now().checked_add(duration).ok_or_else(|| {
-                mlua::Error::external(format!(
-                    "recv_batch timeout {duration:?} overflows the monotonic clock"
-                ))
-            })?;
+            let deadline = Instant::now().saturating_add(duration);
             let mut messages = vec![];
             while let Ok(maybe_msg) = tokio::time::timeout_at(deadline.into(), async {
                 let mut stream = this.stream.lock().await;

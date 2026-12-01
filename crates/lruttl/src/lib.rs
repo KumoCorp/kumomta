@@ -767,21 +767,6 @@ impl<
         item
     }
 
-    /// Returns the instant `delay` from `now`, or an error if adding `delay`
-    /// overflows the monotonic clock.
-    fn checked_expiration(
-        &self,
-        now: Instant,
-        delay: Duration,
-    ) -> Result<Instant, Arc<anyhow::Error>> {
-        now.checked_add(delay).ok_or_else(|| {
-            Arc::new(anyhow::anyhow!(
-                "{}: a delay of {delay:?} beyond now overflows the monotonic clock",
-                self.inner.name
-            ))
-        })
-    }
-
     fn clone_item_state(
         &self,
         name: &K,
@@ -818,9 +803,7 @@ impl<
                             self.inner.name
                         );
                         entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
-                        if let Some(expiration) = now.checked_add(timeout_duration) {
-                            entry.value_mut().expiration = expiration;
-                        }
+                        entry.value_mut().expiration = now.saturating_add(timeout_duration);
                     }
                 }
             }
@@ -855,9 +838,7 @@ impl<
                 if now >= entry.expiration {
                     // Expired; we will need to fetch it
                     entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
-                    if let Some(expiration) = now.checked_add(timeout_duration) {
-                        entry.value_mut().expiration = expiration;
-                    }
+                    entry.value_mut().expiration = now.saturating_add(timeout_duration);
                 }
             }
         }
@@ -1035,7 +1016,7 @@ impl<
         let timeout_duration = Duration::from_millis(
             self.inner.sema_timeout_milliseconds.load(Ordering::Relaxed) as u64,
         );
-        let deadline = self.checked_expiration(Instant::now(), timeout_duration)?;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         let permit = match self.acquire(name, deadline, timeout_duration).await {
             Acquisition::Resolved(result) => return result,
@@ -1057,7 +1038,7 @@ impl<
         let (item_result, return_value, expiration) = match future_result {
             Ok(item) => {
                 let ttl = ttl_func(&item);
-                let expiration = self.checked_expiration(now, ttl)?;
+                let expiration = now.saturating_add(ttl);
                 (
                     ItemState::Present(item.clone()),
                     Ok(ItemLookup {
@@ -1072,7 +1053,7 @@ impl<
                 self.inner.error_counter.inc();
                 let err = Arc::new(err.into());
                 // A failed populate is cached briefly under a fixed TTL.
-                let expiration = self.checked_expiration(now, Duration::from_secs(60))?;
+                let expiration = now.saturating_add(Duration::from_secs(60));
                 (ItemState::Failed(err.clone()), Err(err), expiration)
             }
         };
@@ -1119,7 +1100,7 @@ impl<
         let timeout_duration = Duration::from_millis(
             self.inner.sema_timeout_milliseconds.load(Ordering::Relaxed) as u64,
         );
-        let deadline = self.checked_expiration(Instant::now(), timeout_duration)?;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         {
             let permit = match self.acquire(name, deadline, timeout_duration).await {
@@ -1134,12 +1115,10 @@ impl<
             // handle left to close the semaphore if the spawn itself fails.
             let sema = permit.semaphore().clone();
 
-            // The entry's expiration is extended to now + populate_timeout;
-            // otherwise it keeps the caller's wait deadline, which may be
-            // nearly elapsed already.
-            if let Some(pending_expiration) = Instant::now().checked_add(populate_timeout) {
-                self.set_pending_expiration(name, pending_expiration);
-            }
+            // Extend the entry's expiration to populate_timeout. Without this,
+            // it keeps the wait deadline of the calling task, which can be
+            // shorter.
+            self.set_pending_expiration(name, Instant::now().saturating_add(populate_timeout));
 
             // Explicitly move processing to the `main` runtime to avoid
             // performance-impacting contention with the calling runtime.
@@ -1198,11 +1177,9 @@ impl<
                         ItemState::Present(_) | ItemState::Failed(_) => false,
                     };
                     if is_current {
-                        if let Some(expiration) = Instant::now().checked_add(ttl) {
-                            entry.item = item;
-                            entry.expiration = expiration;
-                            entry.last_tick = this.inc_tick().into();
-                        }
+                        entry.item = item;
+                        entry.expiration = Instant::now().saturating_add(ttl);
+                        entry.last_tick = this.inc_tick().into();
                     }
                 }
                 this.inner.maybe_evict();
@@ -1520,14 +1497,22 @@ mod test {
     }
 
     #[test(tokio::test)]
-    async fn test_overflowing_ttl_errors() {
+    async fn test_overflowing_ttl_is_clamped() {
         let cache = LruCacheWithTtl::<u32, u32>::new("test_overflow_ttl", 16);
 
-        // A ttl so large that its expiration overflows the clock yields an
-        // error rather than panicking.
-        let result = cache
+        // A ttl too large for the clock is clamped rather than panicking, and
+        // the value stays cached.
+        let first = cache
             .get_or_try_insert(&0, |_| Duration::MAX, async { Ok::<_, anyhow::Error>(1) })
-            .await;
-        result.unwrap_err();
+            .await
+            .unwrap();
+        assert!(first.is_fresh);
+
+        let second = cache
+            .get_or_try_insert(&0, |_| Duration::MAX, async { Ok::<_, anyhow::Error>(2) })
+            .await
+            .unwrap();
+        assert_eq!(second.item, 1, "the clamped entry is still cached");
+        assert!(!second.is_fresh);
     }
 }

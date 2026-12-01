@@ -116,11 +116,7 @@ impl AuthKind {
                     .await
                     .map_err(|err| format!("{err:#}"));
 
-                let expiration = Instant::now()
-                    .checked_add(Duration::from_secs(60))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("auth cache ttl overflows the monotonic clock")
-                    })?;
+                let expiration = Instant::now().saturating_add(Duration::from_secs(60));
                 let res = AUTH_CACHE.insert(self.clone(), res, expiration).await;
 
                 res.map_err(|err| anyhow::anyhow!("{err}"))

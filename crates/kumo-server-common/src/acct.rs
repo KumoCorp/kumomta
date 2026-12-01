@@ -256,7 +256,7 @@ impl AuditLogParams {
             written: 0,
             expires: self
                 .max_segment_duration
-                .and_then(|duration| Instant::now().checked_add(duration)),
+                .map(|duration| Instant::now().saturating_add(duration)),
         };
 
         current_file.replace(file);

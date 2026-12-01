@@ -831,8 +831,9 @@ fn make_multi_stream(
                                         }
                                         // Start the deadline timer on first record
                                         if deadlines[i].is_none() {
-                                            deadlines[i] = Instant::now()
-                                                .checked_add(max_batch_latencies[i]);
+                                            deadlines[i] = Some(
+                                                Instant::now().saturating_add(max_batch_latencies[i]),
+                                            );
                                         }
                                     }
                                     global_line_in_file += 1;

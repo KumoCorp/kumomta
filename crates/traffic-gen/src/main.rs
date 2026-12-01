@@ -593,9 +593,7 @@ async fn main() -> anyhow::Result<()> {
         }));
     }
 
-    let deadline = Instant::now()
-        .checked_add(duration)
-        .ok_or_else(|| anyhow::anyhow!("duration {duration:?} overflows the monotonic clock"))?;
+    let deadline = Instant::now().saturating_add(duration);
     let update_interval = Duration::from_secs(1);
     let mut last_update_time = Instant::now();
     let mut last_sent = 0;

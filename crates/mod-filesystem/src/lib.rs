@@ -142,11 +142,7 @@ async fn cached_glob(
 
     let ttl = Duration::from_secs_f32(ttl.unwrap_or(DEFAULT_CACHE_TTL));
 
-    let expiration = Instant::now().checked_add(ttl).ok_or_else(|| {
-        mlua::Error::external(format!(
-            "glob cache ttl {ttl:?} overflows the monotonic clock"
-        ))
-    })?;
+    let expiration = Instant::now().saturating_add(ttl);
     CACHE
         .insert(key, result.clone(), expiration)
         .await

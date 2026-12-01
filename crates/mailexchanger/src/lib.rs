@@ -551,9 +551,7 @@ async fn apply_mta_sts(
             // A transient fetch failure must not be treated as "impossible";
             // proceed as no-policy but re-attempt sooner than the full DNS TTL.
             tracing::debug!("MTA-STS policy fetch for {policy_domain} failed: {err:#}");
-            if let Some(retry) = Instant::now().checked_add(MTA_STS_FETCH_RETRY) {
-                *expires = (*expires).min(retry);
-            }
+            *expires = (*expires).min(Instant::now().saturating_add(MTA_STS_FETCH_RETRY));
             return Ok(PolicyMode::None);
         }
     };
@@ -591,12 +589,11 @@ async fn apply_mta_sts(
         }
     };
 
-    // Refresh in full: re-resolve when either the MX records or the policy
-    // expire. max_age is clamped on parse, but guard the addition anyway so an
-    // overflowing value expires immediately rather than panicking.
-    let policy_expires = Instant::now()
-        .checked_add(Duration::from_secs(policy.max_age))
-        .unwrap_or_else(Instant::now);
+    // max_age comes from the remote domain's policy and is capped on parse to
+    // the RFC 8461 limit of about a year. The addition saturates anyway rather
+    // than panicking.
+    let policy_expires = Instant::now().saturating_add(Duration::from_secs(policy.max_age));
+    // Re-resolve as soon as either the MX records or the policy expire.
     *expires = (*expires).min(policy_expires);
     Ok(mta_sts)
 }

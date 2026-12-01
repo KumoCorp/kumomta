@@ -71,8 +71,6 @@ pub enum ClientError {
     },
     #[error("Timed Out sending message payload data")]
     TimeOutData,
-    #[error("Timeout {duration:?} is too large to represent as a deadline")]
-    TimeoutTooLarge { duration: Duration },
     #[error("SSL Error: {0}")]
     SslErrorStack(#[from] openssl::error::ErrorStack),
     #[error("No usable DANE TLSA records for {hostname}: {tlsa:?}")]
@@ -138,7 +136,6 @@ impl ClientError {
             | Self::FlushError { .. }
             | Self::WriteError { .. }
             | Self::TimeOutData
-            | Self::TimeoutTooLarge { .. }
             | Self::SslErrorStack(_)
             | Self::NoUsableDaneTlsa { .. } => false,
             Self::Rejected(response) => response.was_due_to_message(),
@@ -437,12 +434,7 @@ impl SmtpClient {
         command: Option<&Command>,
         timeout_duration: Duration,
     ) -> Result<Response, ClientError> {
-        let deadline =
-            Instant::now()
-                .checked_add(timeout_duration)
-                .ok_or(ClientError::TimeoutTooLarge {
-                    duration: timeout_duration,
-                })?;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         if let Some(sock) = self.socket.as_mut() {
             match timeout_at(deadline.into(), sock.flush()).await {

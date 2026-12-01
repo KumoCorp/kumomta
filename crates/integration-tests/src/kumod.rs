@@ -898,9 +898,7 @@ impl KumoDaemon {
         condition: impl Fn(&[f64]) -> bool,
     ) -> anyhow::Result<()> {
         let client = self.api_client();
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| anyhow::anyhow!("timeout {timeout:?} overflows the monotonic clock"))?;
+        let deadline = Instant::now().saturating_add(timeout);
         loop {
             let values: Vec<f64> = client
                 .get_metrics(|m| if filter(m) { Some(m.value()) } else { None })

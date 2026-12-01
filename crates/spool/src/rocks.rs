@@ -387,14 +387,7 @@ impl RocksSpool {
             }
         }
 
-        let spool_deadline = Instant::now()
-            .checked_add(self.store_deadline)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "store_deadline {:?} overflows the monotonic clock",
-                    self.store_deadline
-                )
-            })?;
+        let spool_deadline = Instant::now().saturating_add(self.store_deadline);
         let (effective_deadline, caller_wins) =
             select_effective_deadline(caller_deadline, spool_deadline);
 

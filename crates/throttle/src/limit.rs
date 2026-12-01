@@ -251,16 +251,6 @@ impl Drop for LimitLease {
     }
 }
 
-/// Returns the instant a lease of `duration` taken at `now` expires, or an
-/// error if that overflows the monotonic clock.
-fn lease_expiry(now: Instant, duration: Duration) -> Result<Instant, Error> {
-    now.checked_add(duration).ok_or_else(|| {
-        Error::Generic(format!(
-            "lease duration {duration:?} overflows the monotonic clock"
-        ))
-    })
-}
-
 struct LeaseSet {
     members: Mutex<HashMap<Uuid, Instant>>,
     notify: Notify,
@@ -274,17 +264,17 @@ impl LeaseSet {
         }
     }
 
-    fn acquire_immediate(&self, uuid: Uuid, limit: u64, duration: Duration) -> Result<bool, Error> {
+    fn acquire_immediate(&self, uuid: Uuid, limit: u64, duration: Duration) -> bool {
         let mut members = self.members.lock();
         let now = Instant::now();
         members.retain(|_k, expiry| *expiry > now);
 
         if members.len() as u64 + 1 <= limit {
-            members.insert(uuid, lease_expiry(now, duration)?);
-            return Ok(true);
+            members.insert(uuid, now.saturating_add(duration));
+            return true;
         }
 
-        Ok(false)
+        false
     }
 
     async fn acquire(
@@ -295,13 +285,13 @@ impl LeaseSet {
         deadline: Instant,
     ) -> Result<(), Error> {
         loop {
-            if self.acquire_immediate(uuid, limit, duration)? {
+            if self.acquire_immediate(uuid, limit, duration) {
                 return Ok(());
             }
 
             match tokio::time::timeout_at(deadline.into(), self.notify.notified()).await {
                 Err(_) => {
-                    if self.acquire_immediate(uuid, limit, duration)? {
+                    if self.acquire_immediate(uuid, limit, duration) {
                         return Ok(());
                     }
                     let min_expiration = self
@@ -326,7 +316,7 @@ impl LeaseSet {
     fn extend(&self, uuid: Uuid, duration: Duration) -> Result<(), Error> {
         match self.members.lock().get_mut(&uuid) {
             Some(entry) => {
-                *entry = lease_expiry(Instant::now(), duration)?;
+                *entry = Instant::now().saturating_add(duration);
                 Ok(())
             }
             None => Err(Error::NonExistentLease),

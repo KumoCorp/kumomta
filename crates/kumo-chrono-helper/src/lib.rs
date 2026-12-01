@@ -37,6 +37,11 @@ pub fn days(days: i64) -> anyhow::Result<chrono::Duration> {
         .ok_or_else(|| anyhow::anyhow!("{days} is out of range for chrono::Duration::try_days"))
 }
 
+/// The longest delay [`Instant::saturating_add`] adds: roughly 30 years. Larger
+/// delays overflow the clock on some platforms (100 years does on FreeBSD, 1000
+/// years on macOS). Tokio clamps its sleeps to the same bound.
+pub const FAR_FUTURE: Duration = Duration::from_secs(86400 * 365 * 30);
+
 /// A monotonic clock instant whose arithmetic cannot panic.
 ///
 /// Both `std::time::Instant` and `tokio::time::Instant` implement `+`/`-` that
@@ -89,6 +94,13 @@ impl Instant {
     pub fn saturating_elapsed(self) -> Duration {
         Self::now().saturating_duration_since(self)
     }
+
+    /// Returns the instant `duration` after this one, with `duration` clamped
+    /// to [`FAR_FUTURE`]. Use this where a very long duration means "never",
+    /// such as a configured timeout or suspension.
+    pub fn saturating_add(self, duration: Duration) -> Self {
+        self.checked_add(duration.min(FAR_FUTURE)).unwrap_or(self)
+    }
 }
 
 impl std::fmt::Debug for Instant {
@@ -124,5 +136,26 @@ mod instant_interop {
         fn from(instant: Instant) -> Self {
             instant.0
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn saturating_add_within_range_matches_checked_add() {
+        let now = Instant::now();
+        let delay = Duration::from_secs(60);
+        assert_eq!(now.saturating_add(delay), now.checked_add(delay).unwrap());
+    }
+
+    #[test]
+    fn saturating_add_clamps_to_far_future() {
+        let now = Instant::now();
+        assert_eq!(
+            now.saturating_add(Duration::MAX),
+            now.checked_add(FAR_FUTURE).unwrap()
+        );
     }
 }

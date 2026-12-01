@@ -100,11 +100,7 @@ impl RustlsCacheKey {
     async fn set(self, value: Arc<ClientConfig>) {
         // Cap the cache lifetime at 15 minutes to bound how long a reloaded
         // system certificate can take to reach the cached client config.
-        let Some(expiration) = Instant::now().checked_add(Duration::from_secs(15 * 60)) else {
-            // 15 minutes past a monotonic now cannot overflow on any real
-            // system; if it somehow did, decline to cache rather than panic.
-            return;
-        };
+        let expiration = Instant::now().saturating_add(Duration::from_secs(15 * 60));
         RUSTLS_CACHE.insert(self, value, expiration).await;
     }
 }

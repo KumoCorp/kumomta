@@ -378,7 +378,7 @@ impl LogThreadState {
                 expires: self
                     .params
                     .max_segment_duration
-                    .and_then(|duration| Instant::now().checked_add(duration)),
+                    .map(|duration| Instant::now().saturating_add(duration)),
             };
 
             if let Some(per_rec) = self.per_record(record.kind) {

@@ -74,7 +74,7 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
         assert!(SLOTS > 0 && SLOTS <= 4, "SLOTS must be 1..=4");
         Self {
             tick_resolution,
-            next_run: now.checked_add(tick_resolution).unwrap_or(now),
+            next_run: now.saturating_add(tick_resolution),
             last_dispatched: now,
             created: now,
             buckets: std::array::from_fn(|_| Default::default()),
@@ -182,11 +182,7 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
             return Err(message);
         }
 
-        let Some(due_instant) = now.checked_add(due_in) else {
-            // The due time overflows the monotonic clock. Treat it the
-            // same as an unschedulable due time: hand it back as due now.
-            return Err(message);
-        };
+        let due_instant = now.saturating_add(due_in);
 
         let id = *message.id();
         let entry_slot = self.next_entry_slot_id;
@@ -321,9 +317,7 @@ impl<const SLOTS: usize> TimeQ<SLOTS> {
         }
 
         self.last_dispatched = now;
-        if let Some(next_run) = now.checked_add(self.tick_resolution) {
-            self.next_run = next_run;
-        }
+        self.next_run = now.saturating_add(self.tick_resolution);
 
         ready_messages
     }

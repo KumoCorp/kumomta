@@ -665,9 +665,7 @@ fn combine_ip_families(
     });
     let mut exp = expires.unwrap_or(now);
     if !errors.is_empty() {
-        if let Some(cap) = now.checked_add(Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64)) {
-            exp = exp.min(cap);
-        }
+        exp = exp.min(now.saturating_add(Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64)));
     }
     Ok((result, exp))
 }
