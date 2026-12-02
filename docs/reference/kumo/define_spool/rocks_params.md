@@ -260,21 +260,17 @@ the cost of additional periodic scanning work.
 
 {{since('2025.03.19-1d3f1f67')}}
 
-When saving to RocksDB, KumoMTA first attempts the write with
-RocksDB's `no_slowdown` flag set.  If memtable backpressure causes
-RocksDB to reject the immediate attempt, KumoMTA polls with a
-short backoff until the write is accepted or the deadline expires
-(see [store_deadline](#store_deadline)).
+Writes to RocksDB are offloaded to a dedicated OS writer thread per spool
+that coalesces queued operations into `WriteBatch` commits using RocksDB's
+`no_slowdown` flag and retries on memtable backpressure until the effective
+deadline expires (see [store_deadline](#store_deadline)).
 
-This option caps the number of concurrent store calls that are
-allowed to hold a backpressure-retry slot at the same time.  In a
-healthy spool no slot is held -- the first attempt succeeds
-immediately.  Under backpressure, the cap prevents an unbounded
-number of in-flight retrying tasks from amplifying contention on
-the memtable lock.
+This option caps the number of concurrent `store()` calls that may be in
+flight waiting for the writer thread at the same time.  Additional callers
+wait up to the effective deadline for a slot before timing out cleanly.
 
-You should experiment to find which setting works best for your
-workload, but the recommended starting point is shown below:
+You should experiment to find which setting works best for your workload,
+but the recommended starting point is shown below:
 
 ```lua
 kumo.on('init', function()
@@ -344,21 +340,15 @@ end)
 
 {{since('2025.03.19-1d3f1f67')}}
 
-When deleting from RocksDB, KumoMTA first attempts the delete with
-RocksDB's `no_slowdown` flag set.  If memtable backpressure causes
-RocksDB to reject the immediate attempt, KumoMTA polls with a
-short backoff until the delete is accepted or the deadline expires
-(see [store_deadline](#store_deadline)).
+Deletes from RocksDB are submitted to the same dedicated OS writer thread as
+`store()` calls and coalesce cheaply onto write batches using RocksDB's
+`no_slowdown` flag and the spool's [store_deadline](#store_deadline).
 
-This option caps the number of concurrent remove calls that are
-allowed to hold a backpressure-retry slot at the same time.  In a
-healthy spool no slot is held -- the first attempt succeeds
-immediately.  Under backpressure, the cap prevents an unbounded
-number of in-flight retrying tasks from amplifying contention on
-the memtable lock.
+This option caps the number of concurrent `remove()` calls that may be in
+flight waiting for the writer thread at the same time.
 
-You should experiment to find which setting works best for your
-workload, but the recommended starting point is shown below.
+You should experiment to find which setting works best for your workload,
+but the recommended starting point is shown below.
 
 ```lua
 kumo.on('init', function()
@@ -380,6 +370,49 @@ kumo.on('init', function()
   }
 end)
 ```
+
+## write_batch_max_bytes
+
+{{since('dev')}}
+
+Soft maximum total payload size, in bytes, of `store()` and `remove()`
+operations coalesced into a single RocksDB `WriteBatch` by the dedicated
+writer thread.  Must be at least `1`.  Defaults to `524288` (512 KiB).
+
+A single operation whose payload exceeds this value is still accepted as a
+batch of one so large messages are never rejected.  Keeping this bound
+moderate prevents multi-megabyte write bursts from starving small `remove()`
+operations or causing flush spikes.
+
+## write_batch_max_ops
+
+{{since('dev')}}
+
+Maximum number of `store()` and `remove()` operations coalesced into a
+single RocksDB `WriteBatch` by the dedicated writer thread.  Must be at
+least `1`.  Defaults to `64`.
+
+Coalescing is strictly zero-linger: when the writer thread is idle, the
+first arriving operation is submitted immediately without waiting for more
+operations; only operations already queued when the writer wakes or finishes
+the previous batch are combined.  Operations with `force_sync = true` are
+never mixed with non-sync operations, though concurrent `force_sync = true`
+operations group-commit together.
+
+Setting `write_batch_max_ops = 1` disables batch coalescing while keeping
+RocksDB writes offloaded to the dedicated writer thread.
+
+## write_queue_capacity
+
+{{since('dev')}}
+
+Maximum number of pending write operations buffered in the bounded channel
+feeding the dedicated RocksDB writer thread.  Must be at least `1`.
+Defaults to `1024`.
+
+When the queue is full, callers wait asynchronously up to their effective
+deadline (see [store_deadline](#store_deadline)) before failing cleanly
+without committing.
 
 ## store_deadline
 
