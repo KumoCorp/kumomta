@@ -1,5 +1,5 @@
-use chrono::TimeZone;
 use criterion::{criterion_group, criterion_main, Criterion, SamplingMode, Throughput};
+use kumo_chrono_helper::DateTime;
 use kumo_dkim::canonicalization::Type;
 use kumo_dkim::{DkimPrivateKey, ParsedEmail, SignerBuilder};
 
@@ -50,32 +50,73 @@ ipsum dolor sit a.
     .replace("\n", "\r\n")
 }
 
+fn large_html_email_text() -> String {
+    let mut body = String::with_capacity(185_000);
+    body.push_str("Subject: Monthly Newsletter\r\n");
+    body.push_str("From: Sender <sender@example.com>\r\n");
+    body.push_str("Content-Type: text/html; charset=utf-8\r\n\r\n");
+    body.push_str("<!DOCTYPE html><html><body>\r\n");
+    let row = "  <tr class=\"item\" style=\"padding: 8px 12px;\"><td><a href=\"https://example.com/item/12345\">Featured product   description\twith   mixed spaces</a></td></tr>  \r\n";
+    while body.len() < 182 * 1024 {
+        body.push_str(row);
+    }
+    body.push_str("</body></html>\r\n");
+    body
+}
+
 pub fn criterion_benchmark(c: &mut Criterion) {
-    let email_text = email_text();
-    let email = ParsedEmail::parse(email_text.clone()).unwrap();
+    let small_email_text = email_text();
+    let large_email_text = large_html_email_text();
 
+    let data = std::fs::read("./test/keys/2022.private").unwrap();
+    let pkey = openssl::rsa::Rsa::private_key_from_pem(&data).unwrap();
+    let ed_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let time = DateTime::with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+
+    for (size_label, text) in [("3KB", &small_email_text), ("182KB", &large_email_text)] {
+        let email = ParsedEmail::parse(text.clone()).unwrap();
+        for canon in [Type::Simple, Type::Relaxed] {
+            let signer = SignerBuilder::new()
+                .with_signed_headers(["From", "Subject"])
+                .unwrap()
+                .with_body_canonicalization(canon)
+                .with_header_canonicalization(canon)
+                .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey.clone()))
+                .with_selector("s20")
+                .with_signing_domain("example.com")
+                .with_time(time)
+                .build()
+                .unwrap();
+
+            let mut group = c.benchmark_group("kumo_dkim openssl signing");
+            group.sampling_mode(SamplingMode::Flat);
+            group.throughput(Throughput::Bytes(text.len() as u64));
+            group.bench_function(format!("sign {size_label} {canon:?}"), |b| {
+                b.iter(|| signer.sign(std::hint::black_box(&email)).unwrap())
+            });
+            group.finish();
+        }
+    }
+
+    let large_email = ParsedEmail::parse(large_email_text.clone()).unwrap();
     for canon in [Type::Simple, Type::Relaxed] {
-        let data = std::fs::read("./test/keys/2022.private").unwrap();
-        let pkey = openssl::rsa::Rsa::private_key_from_pem(&data).unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
-
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
             .unwrap()
             .with_body_canonicalization(canon)
             .with_header_canonicalization(canon)
-            .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey))
-            .with_selector("s20")
+            .with_private_key(DkimPrivateKey::Ed25519(ed_key.clone()))
+            .with_selector("ed")
             .with_signing_domain("example.com")
-            .with_time(time.into())
+            .with_time(time)
             .build()
             .unwrap();
 
-        let mut group = c.benchmark_group("kumo_dkim openssl signing");
+        let mut group = c.benchmark_group("kumo_dkim ed25519 signing");
         group.sampling_mode(SamplingMode::Flat);
-        group.throughput(Throughput::Bytes(email_text.len() as u64));
-        group.bench_function(format!("sign {canon:?}"), |b| {
-            b.iter(|| signer.sign(std::hint::black_box(&email)).unwrap())
+        group.throughput(Throughput::Bytes(large_email_text.len() as u64));
+        group.bench_function(format!("sign 182KB {canon:?}"), |b| {
+            b.iter(|| signer.sign(std::hint::black_box(&large_email)).unwrap())
         });
         group.finish();
     }
