@@ -267,6 +267,38 @@ kumo.on('smtp_server_message_received', function(msg)
   -- This tenant header import is used by xfer.rs as a way to set
   -- the tenant metadata for the incoming message
   msg:import_x_headers { 'tenant' }
+
+  -- Used by scheduled_queue_size_limit.rs to exercise
+  -- kumo.get_scheduled_queue_size as a reception admission check
+  local limit = msg:get_first_named_header_value 'X-Test-Max-Scheduled'
+  if limit then
+    local queue_name = msg:queue_name()
+    local size = kumo.get_scheduled_queue_size(queue_name)
+    if size and size >= tonumber(limit) then
+      kumo.reject(
+        451,
+        string.format(
+          '4.3.2 queue %s has %d scheduled messages',
+          queue_name,
+          size
+        )
+      )
+    end
+  end
+end)
+
+kumo.on('smtp_server_rcpt_to', function(recipient, conn_meta)
+  -- Used by scheduled_queue_size_limit.rs to exercise
+  -- kumo.get_scheduled_queue_size before DATA. There is no message
+  -- yet, so build the queue name the same way msg:queue_name() would
+  -- for a message with no tenant, campaign or routing_domain
+  if recipient.user == 'rcpt-max-scheduled-2' then
+    local queue_name = recipient.domain:lower()
+    local size = kumo.get_scheduled_queue_size(queue_name)
+    if size and size >= 2 then
+      kumo.reject(451, '4.3.2 queue ' .. queue_name .. ' is too deep')
+    end
+  end
 end)
 
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
