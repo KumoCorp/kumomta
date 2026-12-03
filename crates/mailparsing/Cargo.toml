@@ -25,8 +25,13 @@ thiserror = {workspace=true}
 uuid = {workspace=true, features=["v4", "fast-rng"]}
 
 [dev-dependencies]
+criterion = {workspace=true}
 k9 = {workspace=true}
 serde_json = {workspace=true}
+
+[[bench]]
+name = "mime_encode"
+harness = false
 
 [lints]
 workspace = true
