@@ -313,7 +313,7 @@ async fn reinsert_messages(messages: impl IntoIterator<Item = (Message, Option<Q
 
             Ok(())
         }
-            .await;
+        .await;
 
         if dispatch_by_queue {
             result.expect("impossible queue strategy");
@@ -563,7 +563,8 @@ fn tick_singleton_wheel(strategy: &QueueStrategy) {
         return;
     }
 
-    if let Err(err) = QMAINT_RUNTIME.spawn("reinsert_batch", reinsert_batch(batch, total_scheduled)) {
+    if let Err(err) = QMAINT_RUNTIME.spawn("reinsert_batch", reinsert_batch(batch, total_scheduled))
+    {
         tracing::error!("{strategy:?}: failed to spawn reinsert_batch: {err:#}");
     }
 }

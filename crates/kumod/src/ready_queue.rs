@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use config::epoch::ConfigEpoch;
 use config::{declare_event, load_config};
 use dashmap::DashMap;
+use futures::StreamExt;
 use kumo_api_types::egress_path::{
     ConfigRefreshStrategy, EgressPathConfig, MemoryReductionPolicy, WakeupStrategy,
 };
@@ -49,7 +50,6 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
-use futures::StreamExt;
 use throttle::limit::{LimitLease, LimitSpecWithDuration};
 use throttle::ThrottleSpec;
 use tokio::sync::Notify;
@@ -69,14 +69,11 @@ pub fn set_ready_qmaint_threads(n: usize) {
     RQMAINT_THREADS.store(n, Ordering::SeqCst);
 }
 
-static CONFIG_THREADS: AtomicUsize =
-    AtomicUsize::new(8);
+static CONFIG_THREADS: AtomicUsize = AtomicUsize::new(8);
 
 pub fn set_config_threads(n: usize) {
     CONFIG_THREADS.store(n.max(1), Ordering::SeqCst);
 }
-
-
 
 declare_event! {
 pub static GET_EGRESS_PATH_CONFIG_SIG: Single(
@@ -526,12 +523,8 @@ impl ReadyQueueManager {
         // Gather queues ready to be refreshed and
         // creates a thread for each up to the
         // user-defined amount.
-        let mut refreshes = stream::iter(
-            queues.into_iter().take_while(|_| !is_shutting_down()),
-        )
-            .map(|queue| {
-                queue.perform_config_refresh_if_due(now, epoch, epoch_changed)
-            })
+        let mut refreshes = stream::iter(queues.into_iter().take_while(|_| !is_shutting_down()))
+            .map(|queue| queue.perform_config_refresh_if_due(now, epoch, epoch_changed))
             .buffer_unordered(CONFIG_THREADS.load(Ordering::SeqCst));
 
         while let Some(due) = refreshes.next().await {
@@ -541,9 +534,9 @@ impl ReadyQueueManager {
         }
 
         tracing::debug!(
-        "refreshed {num_due} configs out of {num_queues} ready queues in {:?}",
-        now.elapsed()
-    );
+            "refreshed {num_due} configs out of {num_queues} ready queues in {:?}",
+            now.elapsed()
+        );
     }
 
     async fn maintainer_task(name: String, notify_maintainer: Arc<Notify>) -> anyhow::Result<()> {
@@ -653,14 +646,14 @@ impl ReadyQueueManager {
                             tokio::select! {
                                 _ = tokio::time::sleep(delay) => {},
                                 _ = shutdown.shutting_down() => {}
-                            };
+                            }
                         }
                     }
 
                     last_notify = Instant::now();
                     age_out_time = last_notify + AGE_OUT_INTERVAL;
                 },
-            };
+            }
 
             TOTAL_READYQ_RUNS.inc();
 
@@ -684,7 +677,7 @@ impl ReadyQueueManager {
                         queue.shrink_ready_queue_due_to_low_mem().await;
                     }
                 },
-            };
+            }
 
             queue.check_dispatcher_progress();
 
@@ -1645,17 +1638,14 @@ impl ReadyQueue {
             &self.egress_source.name,
         );
         let result = match timeout {
-            Some(duration) => {
-                match tokio::time::timeout(duration, refresh).await {
-                    Ok(result) => result,
-                    Err(err) => Err(err.into()),
-                }
-            }
+            Some(duration) => match tokio::time::timeout(duration, refresh).await {
+                Ok(result) => result,
+                Err(err) => Err(err.into()),
+            },
             None => refresh.await,
         };
 
-        match result
-        {
+        match result {
             Ok(ReadyQueueConfig { path_config, .. }) => {
                 if self.protocol != self.queue_config.borrow().protocol {
                     // The cached `protocol` no longer matches what the
@@ -2282,7 +2272,7 @@ impl Dispatcher {
                     _ = shutdown.shutting_down() => {
                         return Ok(true);
                     }
-                };
+                }
                 self.enter_phase(DispatcherPhase::DeliveringMessage);
             } else {
                 return Ok(false);
@@ -2832,7 +2822,7 @@ impl Dispatcher {
                 _ = shutting_down.shutting_down() => {
                     return Ok(false);
                 }
-            };
+            }
         }
     }
 

@@ -163,11 +163,11 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     )?;
 
     kumo_mod.set(
-      "set_refresh_threads",
-      lua.create_function(move |_, limit| {
-          crate::ready_queue::set_config_threads(limit);
-          Ok(())
-      })?,
+        "set_refresh_threads",
+        lua.create_function(move |_, limit| {
+            crate::ready_queue::set_config_threads(limit);
+            Ok(())
+        })?,
     )?;
 
     kumo_mod.set(
@@ -559,7 +559,7 @@ impl LuaUserData for UserThrottle {
                                 _ = shutdown.shutting_down() => {
                                     return Err(mlua::Error::external("sleep_if_throttled: aborted due to shutdown"));
                                 }
-                            };
+                            }
                         }
                         None => break
                     }
