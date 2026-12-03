@@ -2,7 +2,9 @@ use crate::http_server::admin_bounce_v1::AdminBounceEntry;
 use crate::queue::insert_context::InsertReason;
 use crate::queue::manager::QueueManager;
 use crate::queue::queue::{Queue, QueueHandle};
-use crate::queue::strategy::{QueueStructure, WheelV1Entry, SINGLETON_WHEEL, SINGLETON_WHEEL_V2};
+use crate::queue::strategy::{
+    QueueStrategy, QueueStructure, WheelV1Entry, SINGLETON_WHEEL, SINGLETON_WHEEL_V2,
+};
 use crate::queue::wait_for_message_batch;
 use crate::ready_queue::ReadyQueueManager;
 use anyhow::Context;
@@ -10,19 +12,19 @@ use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::{Activity, ShutdownSubcription, ShuttingDownError};
 use kumo_server_runtime::Runtime;
-use message::message::MessageList;
 use message::Message;
 use parking_lot::FairMutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once};
 use std::time::Duration;
-use timeq::PopResult;
+use timeq::{PopResult, TimerError};
 use tracing::instrument;
 
 const ONE_SECOND: Duration = Duration::from_secs(1);
 const ONE_MINUTE: Duration = Duration::from_secs(60);
 const ONE_DAY: Duration = Duration::from_secs(86400);
+const SINGLETON_TICK_INTERVAL: Duration = Duration::from_secs(3);
 
 static QMAINT_THREADS: AtomicUsize = AtomicUsize::new(0);
 pub static QMAINT_RUNTIME: LazyLock<Runtime> =
@@ -175,185 +177,8 @@ pub async fn maintain_named_queue(q: &QueueHandle) -> anyhow::Result<()> {
     }
 }
 
-fn reinsert_ready(msg: Message, queue: &QueueHandle) -> Option<Message> {
-    fn remove(q: &FairMutex<HashSet<Message>>, msg: &Message) -> bool {
-        q.lock().remove(msg)
-    }
-
-    // Verify that the message is still in the queue
-    match &queue.queue {
-        QueueStructure::SingletonTimerWheel(q) | QueueStructure::SingletonTimerWheelV2(q) => {
-            if remove(q, &msg) {
-                let now = DateTime::now();
-                let due = msg.get_due().unwrap_or(now);
-                REINSERT_TARDY.observe(
-                    now.signed_duration_since(due)
-                        .to_std()
-                        .unwrap_or(Duration::ZERO)
-                        .as_secs_f64(),
-                );
-
-                queue.metrics().sub(1);
-
-                Some(msg)
-            } else {
-                None
-            }
-        }
-        _ => {
-            unreachable!("impossible queue strategy");
-        }
-    }
-}
-
-async fn reinsert_batch(messages: Vec<(Message, QueueHandle)>, total_scheduled: usize) {
-    struct Entry {
-        queue: QueueHandle,
-        messages: Vec<Message>,
-    }
-    let mut by_queue: HashMap<Arc<String>, Entry> = HashMap::new();
-    let mut reinserted = 0;
-
-    let messages_only: Vec<Message> = messages.iter().map(|(msg, _q)| msg.clone()).collect();
-    wait_for_message_batch(&messages_only).await;
-    for (msg, queue) in messages {
-        reinserted += 1;
-        match reinsert_ready(msg, &queue) {
-            Some(msg) => {
-                let entry = by_queue.entry(queue.name.clone()).or_insert_with(|| Entry {
-                    queue: queue.clone(),
-                    messages: vec![],
-                });
-                entry.messages.push(msg);
-            }
-            None => {}
-        }
-    }
-    tracing::debug!(
-        "singleton_wheel: done reinserting {reinserted}. total scheduled={total_scheduled}"
-    );
-
-    for (_queue_name, entry) in by_queue.drain() {
-        let queue = entry.queue.clone();
-        let messages = entry.messages;
-        QMAINT_RUNTIME
-            .spawn("reinsert", async move {
-                for msg in messages {
-                    if let Err(err) = queue
-                        .insert_ready(msg, InsertReason::DueTimeWasReached.into(), None)
-                        .await
-                    {
-                        if !ShuttingDownError::is_shutting_down(&err) {
-                            tracing::error!("Error reinserting message: {err:#}");
-                        }
-                    }
-                }
-            })
-            .expect("spawn reinsert failed");
-        entry.queue.queue.shrink();
-    }
-}
-
-async fn reinsert_ready_v2(
-    msg: Message,
-    to_shrink: &mut HashMap<String, QueueHandle>,
-) -> anyhow::Result<()> {
-    // Note that there is a potential race here that we cannot detect
-    // until we try to call the v2 cancel method.
-    // If we are no longer responsible for the message (detected later),
-    // we might load the metadata here while a concurrent actor is requeing
-    // the message and releasing the metadata.
-    // That can cause the get_queue_name method to fail.
-    // We address this in the v1 flavor of this function by keeping
-    // the associate Queue handle so that we don't need to muck with the
-    // metadata at all.
-    // Here, we don't and can't do that.
-    msg.load_meta_if_needed().await?;
-    let queue_name = msg.get_queue_name().await.context("msg.get_queue_name")?;
-    // Use get_opt rather than resolve here. If the queue is not currently
-    // tracked in the QueueManager then this message cannot possibly belong
-    // to it. Using resolve would have the side effect of creating an empty
-    // queue for it, which will then age out later. It's a waste to do that,
-    // so we just check and skip.
-    let queue =
-        QueueManager::get_opt(&queue_name).ok_or_else(|| anyhow::anyhow!("no scheduled queue"))?;
-
-    fn remove(q: &FairMutex<HashSet<Message>>, msg: &Message) -> bool {
-        q.lock().remove(msg)
-    }
-
-    // Verify that the message is still in the queue
-    match &queue.queue {
-        QueueStructure::SingletonTimerWheel(q) | QueueStructure::SingletonTimerWheelV2(q) => {
-            if remove(q, &msg) {
-                queue.metrics().sub(1);
-                let now = DateTime::now();
-                let due = msg.get_due().unwrap_or(now);
-                REINSERT_TARDY.observe(
-                    now.signed_duration_since(due)
-                        .to_std()
-                        .unwrap_or(Duration::ZERO)
-                        .as_secs_f64(),
-                );
-                queue
-                    .insert_ready(msg, InsertReason::DueTimeWasReached.into(), None)
-                    .await?;
-                if !to_shrink.contains_key(queue.name.as_str()) {
-                    to_shrink.insert(queue.name.to_string(), queue);
-                }
-            }
-        }
-        _ => {
-            anyhow::bail!("impossible queue strategy");
-        }
-    }
-
-    Ok(())
-}
-
-async fn reinsert_batch_v2(messages: Vec<Message>, total_scheduled: usize) {
-    let mut to_shrink = HashMap::new();
-    let mut reinserted = 0;
-
-    wait_for_message_batch(&messages).await;
-    for msg in messages {
-        reinserted += 1;
-        if let Err(err) = reinsert_ready_v2(msg, &mut to_shrink).await {
-            tracing::error!("singleton_wheel: reinsert_ready: {err:#}");
-        }
-    }
-    tracing::debug!(
-        "singleton_wheel: done reinserting {reinserted}. total scheduled={total_scheduled}"
-    );
-
-    for (_queue_name, queue) in to_shrink.drain() {
-        queue.queue.shrink();
-    }
-    to_shrink.shrink_to_fit();
-}
-
-async fn process_batch_v2(messages: Vec<Message>, total_scheduled: usize) {
-    let now = DateTime::now();
-    for msg in &messages {
-        let due = msg.get_due().unwrap_or(now);
-        POP_TARDY.observe(
-            now.signed_duration_since(due)
-                .to_std()
-                .unwrap_or(Duration::ZERO)
-                .as_secs_f64(),
-        );
-    }
-
-    if let Err(err) = QMAINT_RUNTIME.spawn(
-        "reinsert_batch",
-        reinsert_batch_v2(messages, total_scheduled),
-    ) {
-        tracing::error!("run_singleton_wheel_v1: failed to spawn reinsert_batch: {err:#}");
-    }
-}
-
 declare_metric! {
-/// The number of seconds that passes between calls to a singleon timerwheel pop.
+/// Time spent acquiring the singleton wheel lock and popping entries.
 ///
 /// This gives an indication of how heavily loaded the timerwheel buckets might be, but is not
 /// generally useful to chart.
@@ -361,7 +186,7 @@ static POP_LATENCY: Histogram("timeq_pop_latency");
 }
 
 declare_metric! {
-/// The time difference between the due and current time for a singleon timerwheel pop.
+/// The time difference between the due and current time for a singleton timerwheel pop.
 ///
 /// This gives an indication of whether the scheduled queue
 /// maintainer is keeping up with the load.  It is generally
@@ -375,7 +200,7 @@ static POP_TARDY: Histogram(
 }
 
 declare_metric! {
-/// The time difference between the due and current time for a singleon timerwheel reinsertion.
+/// The time difference between the due and current time for a singleton timerwheel reinsertion.
 ///
 /// This gives an indication of whether the scheduled queue
 /// maintainer is keeping up with the load.  It is generally
@@ -389,95 +214,51 @@ static REINSERT_TARDY: Histogram(
     );
 }
 
-async fn run_singleton_wheel_v1() -> anyhow::Result<()> {
-    let mut shutdown = ShutdownSubcription::get();
+// Describes the type of reinsertion we are going to do.
+enum ReinsertBatch {
+    V1 {
+        messages: Vec<(Message, QueueHandle)>,
+        wait_until: Instant,
+    },
+    V2(Vec<Message>),
+}
 
-    tracing::debug!("singleton_wheel_v1: starting up");
-
-    loop {
-        if tokio::time::timeout(Duration::from_secs(3), shutdown.shutting_down())
-            .await
-            .is_ok()
-        {
-            tracing::info!("singleton_wheel: stopping");
-            return Ok(());
+impl ReinsertBatch {
+    fn len(&self) -> usize {
+        match self {
+            Self::V1 { messages, .. } => messages.len(),
+            Self::V2(messages) => messages.len(),
         }
-        tracing::trace!("singleton_wheel_v1 ticking");
-        TOTAL_QMAINT_RUNS.inc();
+    }
 
-        fn pop() -> (Vec<WheelV1Entry>, usize) {
-            let _timer = POP_LATENCY.start_timer();
-            let mut wheel = SINGLETON_WHEEL.lock();
-
-            let msgs = if let PopResult::Items(weak_messages) = wheel.pop() {
-                tracing::debug!("singleton_wheel: popped {} messages", weak_messages.len());
-                weak_messages
-            } else {
-                vec![]
-            };
-
-            (msgs, wheel.len())
-        }
-
-        let (msgs, total_scheduled) = pop();
-
-        let mut messages = vec![];
-        let now = DateTime::now();
-        for weak_message in msgs {
-            if let Some((msg, queue)) = weak_message.upgrade() {
-                let due = msg.get_due().unwrap_or(now);
-                POP_TARDY.observe(
-                    now.signed_duration_since(due)
-                        .to_std()
-                        .unwrap_or(Duration::ZERO)
-                        .as_secs_f64(),
-                );
-                messages.push((msg, queue));
-            }
-        }
-        if messages.is_empty() {
-            continue;
-        }
-
-        if let Err(err) =
-            QMAINT_RUNTIME.spawn("reinsert_batch", reinsert_batch(messages, total_scheduled))
-        {
-            tracing::error!("run_singleton_wheel_v1: failed to spawn reinsert_batch: {err:#}");
-        }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
-async fn run_singleton_wheel_v2() -> anyhow::Result<()> {
-    let mut shutdown = ShutdownSubcription::get();
+/// Due to the large similarities between SingletonTimerWheel and
+/// SingletonTimerWheelV2, the strategy here is to keep both
+/// control flows together as long as possible, until they
+/// must diverge into separate flows.
+///
+/// For purposes of still maintaining uniqueness, the
+/// `QueueStrategy` is passed downstream as a marker.
+pub fn start_singleton_wheel(strategy: QueueStrategy) {
+    static STARTED_V1: Once = Once::new();
+    static STARTED_V2: Once = Once::new();
 
-    tracing::debug!("singleton_wheel_v2: starting up");
+    let (started, label) = match strategy {
+        QueueStrategy::SingletonTimerWheel => (&STARTED_V1, "wheel_v1"),
+        QueueStrategy::SingletonTimerWheelV2 => (&STARTED_V2, "wheel_v2"),
+        _ => unreachable!("impossible queue strategy"),
+    };
 
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-            _ = shutdown.shutting_down() => {
-                tracing::info!("singleton_wheel: stopping");
-                return Ok(());
-            }
-        }
-        tracing::trace!("singleton_wheel_v2 ticking");
-        TOTAL_QMAINT_RUNS.inc();
-
-        fn pop() -> (MessageList, usize) {
-            let _timer = POP_LATENCY.start_timer();
-            let mut wheel = SINGLETON_WHEEL_V2.lock();
-
-            let ready = wheel.pop();
-            if !ready.is_empty() {
-                tracing::debug!("singleton_wheel_v2: popped {} messages", ready.len());
-            }
-
-            (ready, wheel.len())
-        }
-
-        let (messages, total_scheduled) = pop();
-        process_batch_v2(messages.into_iter().collect(), total_scheduled).await;
-    }
+    // Start the SingletonTimerWheel (either V1 or V2)
+    started.call_once(|| {
+        start_ticker(label, async move {
+            run_singleton_wheel(strategy).await;
+        });
+    });
 }
 
 fn start_ticker(label: &'static str, f: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -493,26 +274,347 @@ fn start_ticker(label: &'static str, f: impl std::future::Future<Output = ()> + 
         .expect("failed to spawn ticker");
 }
 
-#[inline]
-pub fn start_singleton_wheel_v1() {
-    static STARTED_SINGLETON_WHEEL: Once = Once::new();
-    STARTED_SINGLETON_WHEEL.call_once(|| {
-        start_ticker("wheel_v1", async move {
-            if let Err(err) = run_singleton_wheel_v1().await {
-                tracing::error!("run_singleton_wheel_v1: {err:#}");
+async fn run_singleton_wheel(strategy: QueueStrategy) {
+    let mut shutdown = ShutdownSubcription::get();
+
+    tracing::debug!("{strategy:?}: starting up");
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(SINGLETON_TICK_INTERVAL) => {}
+            _ = shutdown.shutting_down() => {
+                tracing::info!("{strategy:?}: stopping");
+                return;
             }
-        });
-    });
+        }
+
+        tracing::trace!("{strategy:?}: ticking");
+        TOTAL_QMAINT_RUNS.inc();
+        tick_singleton_wheel(&strategy);
+    }
 }
 
-#[inline]
-pub fn start_singleton_wheel_v2() {
-    static STARTED_SINGLETON_WHEEL_V2: Once = Once::new();
-    STARTED_SINGLETON_WHEEL_V2.call_once(|| {
-        start_ticker("wheel_v2", async move {
-            if let Err(err) = run_singleton_wheel_v2().await {
-                tracing::error!("run_singleton_wheel_v2: {err:#}");
+fn tick_singleton_wheel(strategy: &QueueStrategy) {
+    let (batch, total_scheduled) = prepare_singleton_batch(strategy);
+
+    if batch.is_empty() {
+        return;
+    }
+
+    if let Err(err) = QMAINT_RUNTIME.spawn("reinsert_batch", reinsert_batch(batch, total_scheduled))
+    {
+        tracing::error!("{strategy:?}: failed to spawn reinsert_batch: {err:#}");
+    }
+}
+
+/// This is primarily where separation of implementation occurs.
+/// The primary difference between SingletonTimerWheel V1/V2
+/// is that V1 upgrades weak messages/queues and V2 consumes popped messages
+fn prepare_singleton_batch(strategy: &QueueStrategy) -> (ReinsertBatch, usize) {
+    match strategy {
+        QueueStrategy::SingletonTimerWheel => {
+            let (entries, total_scheduled) = {
+                let _timer = POP_LATENCY.start_timer();
+                let mut wheel = SINGLETON_WHEEL.lock();
+                let entries = match wheel.pop() {
+                    PopResult::Items(entries) => entries,
+                    PopResult::Sleep(_) | PopResult::Empty => vec![],
+                };
+                if !entries.is_empty() {
+                    tracing::debug!("singleton_wheel: popped {} messages", entries.len());
+                }
+                (entries, wheel.len())
+            };
+
+            let (messages, wait_until) = prepare_messages(
+                entries.into_iter().filter_map(|entry| entry.upgrade()),
+                |(msg, queue)| (msg, Some(queue)),
+                0,
+            );
+            (
+                ReinsertBatch::V1 {
+                    messages,
+                    wait_until,
+                },
+                total_scheduled,
+            )
+        }
+        QueueStrategy::SingletonTimerWheelV2 => {
+            let (messages, total_scheduled) = {
+                let _timer = POP_LATENCY.start_timer();
+                let mut wheel = SINGLETON_WHEEL_V2.lock();
+                let messages = wheel.pop();
+                if !messages.is_empty() {
+                    tracing::debug!("singleton_wheel_v2: popped {} messages", messages.len());
+                }
+                (messages, wheel.len())
+            };
+
+            // V2 retains every popped message, so its capacity is known.
+            let capacity = messages.len();
+            let (messages, _) = prepare_messages(messages, |msg| (msg, None), capacity);
+            (ReinsertBatch::V2(messages), total_scheduled)
+        }
+        _ => unreachable!("impossible queue strategy"),
+    }
+}
+
+fn prepare_messages<T>(
+    entries: impl IntoIterator<Item = T>,
+    message_and_queue: impl Fn(&T) -> (&Message, Option<&QueueHandle>),
+    capacity: usize,
+) -> (Vec<T>, Instant) {
+    let started = Instant::now();
+    let now = DateTime::now();
+    let mut wait = Duration::ZERO;
+    let mut messages = Vec::with_capacity(capacity);
+
+    for entry in entries {
+        let (msg, queue) = message_and_queue(&entry);
+        let due = if let Some(queue) = queue {
+            // A V1 rebind may have removed the message or changed its due time.
+            let members = v1_members(queue).lock();
+            if !members.contains(msg) {
+                continue;
             }
-        });
-    });
+            msg.get_due().unwrap_or(now)
+        } else {
+            msg.get_due().unwrap_or(now)
+        };
+
+        if let Some(queue) = queue {
+            let delay = due
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+
+            if delay > SINGLETON_TICK_INTERVAL {
+                if reschedule_v1(msg, queue) {
+                    continue;
+                }
+            } else {
+                wait = wait.max(delay);
+            }
+        }
+
+        POP_TARDY.observe(
+            now.signed_duration_since(due)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+                .as_secs_f64(),
+        );
+        messages.push(entry);
+    }
+
+    (messages, started.saturating_add(wait))
+}
+
+async fn reinsert_batch(batch: ReinsertBatch, total_scheduled: usize) {
+    let candidates = batch.len();
+    match batch {
+        ReinsertBatch::V1 {
+            messages,
+            wait_until,
+        } => {
+            // A subsequent rebind cannot extend the validated deadline.
+            tokio::time::sleep_until(wait_until.into()).await;
+            reinsert_messages(messages.into_iter().map(|(msg, queue)| (msg, Some(queue)))).await;
+        }
+        ReinsertBatch::V2(messages) => {
+            wait_for_message_batch(&messages).await;
+            reinsert_messages(messages.into_iter().map(|msg| (msg, None))).await;
+        }
+    }
+
+    tracing::debug!(
+        "singleton_wheel: processed {candidates} candidates. scheduled after pop={total_scheduled}"
+    );
+}
+
+async fn reinsert_messages(messages: impl IntoIterator<Item = (Message, Option<QueueHandle>)>) {
+    struct Entry {
+        queue: QueueHandle,
+        messages: Vec<Message>,
+    }
+
+    let mut by_queue: HashMap<Arc<String>, Entry> = HashMap::new();
+    let mut to_shrink: HashMap<Arc<String>, QueueHandle> = HashMap::new();
+
+    for (msg, queue) in messages {
+        // Only V1 retains a queue handle and dispatches work per queue.
+        let dispatch_by_queue = queue.is_some();
+        let result: anyhow::Result<()> = async {
+            let queue = match queue {
+                Some(queue) => queue,
+                None => {
+                    // V2 has no retained handle. A concurrent requeue may have
+                    // released the metadata needed to find the scheduled queue.
+                    msg.load_meta_if_needed().await?;
+                    let queue_name = msg.get_queue_name().await.context("msg.get_queue_name")?;
+                    // If the queue is not tracked, the message cannot belong
+                    // to it. Use get_opt rather than resolve to avoid creating
+                    // an empty queue that would later need to be reaped.
+                    QueueManager::get_opt(&queue_name)
+                        .ok_or_else(|| anyhow::anyhow!("no scheduled queue"))?
+                }
+            };
+
+            if !claim_ready(&msg, &queue).await? {
+                return Ok(());
+            }
+
+            if dispatch_by_queue {
+                let entry = by_queue.entry(queue.name.clone()).or_insert_with(|| Entry {
+                    queue: queue.clone(),
+                    messages: vec![],
+                });
+                entry.messages.push(msg);
+            } else {
+                // Track every successfully claimed queue, including when
+                // insert_ready subsequently fails.
+                if !to_shrink.contains_key(&queue.name) {
+                    to_shrink.insert(queue.name.clone(), queue.clone());
+                }
+                queue
+                    .insert_ready(msg, InsertReason::DueTimeWasReached.into(), None)
+                    .await?;
+            }
+
+            Ok(())
+        }
+            .await;
+
+        if dispatch_by_queue {
+            result.expect("impossible queue strategy");
+        } else if let Err(err) = result {
+            tracing::error!("singleton_wheel: reinsert_ready: {err:#}");
+        }
+    }
+
+    // Dispatch each queue's messages independently.
+    for entry in by_queue.into_values() {
+        let queue = entry.queue.clone();
+        let messages = entry.messages;
+
+        QMAINT_RUNTIME
+            .spawn("reinsert", async move {
+                for msg in messages {
+                    if let Err(err) = queue
+                        .insert_ready(msg, InsertReason::DueTimeWasReached.into(), None)
+                        .await
+                    {
+                        if !ShuttingDownError::is_shutting_down(&err) {
+                            tracing::error!("Error reinserting message: {err:#}");
+                        }
+                    }
+                }
+            })
+            .expect("spawn reinsert failed");
+
+        entry.queue.queue.shrink();
+    }
+
+    for queue in to_shrink.into_values() {
+        queue.queue.shrink();
+    }
+}
+
+// Claim the message before promoting it so that another maintainer cannot
+// also promote the same scheduled entry.
+async fn claim_ready(msg: &Message, queue: &QueueHandle) -> anyhow::Result<bool> {
+    let (members, recheck_due) = match &queue.queue {
+        QueueStructure::SingletonTimerWheel(q) => (q, true),
+        QueueStructure::SingletonTimerWheelV2(q) => (q, false),
+        _ => anyhow::bail!("impossible queue strategy"),
+    };
+
+    loop {
+        let observation = {
+            let mut members = members.lock();
+
+            if recheck_due {
+                // A same-queue rebind can complete after preparation or while
+                // the batch sleeps. Validate the due time and remove membership
+                // under the same lock so drain cannot interleave with this claim.
+                let now = DateTime::now();
+                let due = msg.get_due().unwrap_or(now);
+
+                if due > now {
+                    None
+                } else if members.remove(msg) {
+                    Some((now, due))
+                } else {
+                    return Ok(false);
+                }
+            } else {
+                // V2 does not need to recheck the due time before claiming.
+                // Release the membership lock before reading message metadata,
+                // preserving the short lock scope of the original V2 path.
+                if !members.remove(msg) {
+                    return Ok(false);
+                }
+                drop(members);
+
+                let now = DateTime::now();
+                let due = msg.get_due().unwrap_or(now);
+                Some((now, due))
+            }
+        };
+
+        if let Some((now, due)) = observation {
+            REINSERT_TARDY.observe(
+                now.signed_duration_since(due)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs_f64(),
+            );
+            queue.metrics().sub(1);
+            return Ok(true);
+        }
+
+        // Release the membership lock before acquiring the wheel lock.
+        // reschedule_v1 rechecks membership with wheel-before-queue ordering.
+        if reschedule_v1(msg, queue) {
+            return Ok(false);
+        }
+
+        // The timer may expire between our check and insertion (including
+        // sub-millisecond rounding). Retry without spinning or claiming a
+        // message whose due time is still in the future.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+// Return a message to the timer wheel without changing queue membership.
+fn reschedule_v1(msg: &Message, queue: &QueueHandle) -> bool {
+    // Preserve the existing wheel-before-queue lock ordering.
+    let mut wheel = SINGLETON_WHEEL.lock();
+    let members = v1_members(queue).lock();
+
+    // Another operation may have removed the message
+    // since we originally inspected it.
+    if !members.contains(msg) {
+        return true;
+    }
+
+    // Insert a new scheduling entry using the current due time.
+    match wheel.insert(WheelV1Entry::new(msg, queue)) {
+        // Successfully rescheduled.
+        Ok(()) => true,
+
+        // The timer wheel considers the message immediately due.
+        // The caller must continue processing it.
+        Err(TimerError::Expired(_)) => false,
+
+        // Insertion should never produce this error.
+        Err(TimerError::NotFound) => unreachable!(),
+    }
+}
+
+// Retrieve the membership set associated with a V1 queue.
+fn v1_members(queue: &QueueHandle) -> &FairMutex<HashSet<Message>> {
+    match &queue.queue {
+        QueueStructure::SingletonTimerWheel(q) => q,
+        _ => unreachable!("impossible queue strategy"),
+    }
 }
