@@ -414,3 +414,4 @@ to prevent a hanging configuration refresh.
    compiled `queues.toml` domain map from such a cache for every received
    message. In practical terms, that meant that the maximum ingress rate
    possible would fall as the size of `queues.toml` increased.
+ * Combine V1 and V2 `SingletonWheelTimer` into a single control flow in order to promote readability and maintainability. SingletonTimerV1 implementation now checks membership and due time before adding it to a batch in order to prevent head-of-line hangups.
