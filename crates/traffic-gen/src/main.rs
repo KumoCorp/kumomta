@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use throttle::ThrottleSpec;
-use tokio::net::TcpStream;
 use uuid::Uuid;
 
 const DOMAINS: &[&str] = &["aol.com", "gmail.com", "hotmail.com", "yahoo.com"];
@@ -58,6 +57,11 @@ struct Opt {
     /// Whether to use STARTTLS for submission
     #[arg(long)]
     starttls: bool,
+
+    /// Don't pipeline SMTP commands, even if the target
+    /// advertises PIPELINING
+    #[arg(long)]
+    no_pipelining: bool,
 
     /// Take the message contents from the specified file
     #[arg(long)]
@@ -447,12 +451,14 @@ impl Opt {
     async fn make_smtp_client(&self) -> anyhow::Result<SmtpClient> {
         let timeouts = SmtpClientTimeouts::default();
 
-        let stream =
-            tokio::time::timeout(timeouts.connect_timeout, TcpStream::connect(&self.target))
-                .await
-                .with_context(|| format!("timed out connecting to {}", self.target))?
-                .with_context(|| format!("failed to connect to {}", self.target))?;
-        let mut client = SmtpClient::with_stream(stream, &self.target, timeouts);
+        let mut client = tokio::time::timeout(
+            timeouts.connect_timeout,
+            SmtpClient::new(self.target.as_str(), timeouts),
+        )
+        .await
+        .with_context(|| format!("timed out connecting to {}", self.target))?
+        .with_context(|| format!("failed to connect to {}", self.target))?;
+        client.set_enable_pipelining(!self.no_pipelining);
 
         // Read banner
         let banner_timeout = client.timeouts().banner_timeout;
@@ -460,10 +466,11 @@ impl Opt {
         anyhow::ensure!(banner.code == 220, "unexpected banner: {banner:#?}");
 
         // Say EHLO
-        let caps = client.ehlo(&self.pick_a_domain()).await?;
+        let ehlo_domain = self.pick_a_domain();
+        let caps = client.ehlo(&ehlo_domain).await?;
 
         if self.starttls && caps.contains_key("STARTTLS") {
-            client
+            let status = client
                 .starttls(TlsOptions {
                     insecure: true,
                     prefer_openssl: false,
@@ -472,6 +479,13 @@ impl Opt {
                     ..Default::default()
                 })
                 .await?;
+            if let TlsStatus::FailedHandshake(error) = status {
+                anyhow::bail!("TLS handshake with {} failed: {error}", self.target);
+            }
+
+            // RFC 3207 requires discarding the capabilities learned before
+            // the handshake and issuing EHLO again
+            client.ehlo(&ehlo_domain).await?;
         }
 
         Ok(client)
@@ -619,11 +633,11 @@ async fn main() -> anyhow::Result<()> {
                 last_sent = total_sent;
             },
             item = clients.next() => {
-                running_clients -= 1;
                 if item.is_none(){
                     println!("\nAll clients finished");
                     break;
                 }
+                running_clients -= 1;
             }
         };
     }
