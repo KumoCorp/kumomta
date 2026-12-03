@@ -2,13 +2,14 @@ use crate::authn_authz::{Access, AuditRecord, AuthInfo, Identity};
 use crate::disk_space::{MinFree, MonitoredPath};
 use crate::log::{mark_existing_logs_as_done_in_dir, OpenedFile};
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+use kumo_chrono_helper::{DateTime, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::task::JoinHandle;
 use zstd::Encoder;
@@ -206,7 +207,7 @@ impl AuditLogParams {
         if current_file.is_some() {
             return Ok(());
         }
-        let now = Utc::now();
+        let now = DateTime::now();
 
         let base_name = now.format("acct-%Y%m%d-%H%M%S%.f").to_string();
 
@@ -255,7 +256,7 @@ impl AuditLogParams {
             written: 0,
             expires: self
                 .max_segment_duration
-                .map(|duration| Instant::now() + duration),
+                .map(|duration| Instant::now().saturating_add(duration)),
         };
 
         current_file.replace(file);
@@ -384,7 +385,7 @@ mod test {
 
     fn authn_record(identity: &str) -> AcctLogRecord {
         AcctLogRecord::Authentication(AuthnAuditRecord {
-            timestamp: Utc::now(),
+            timestamp: DateTime::now(),
             attempted_identity: Identity {
                 identity: identity.to_string(),
                 context: IdentityContext::SmtpAuthPlainAuthentication,

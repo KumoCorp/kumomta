@@ -1,11 +1,12 @@
 use crate::kumod::{DaemonWithMaildirOptions, FaultInjector, KumoArgs, KumoDaemon, MailGenParams};
 use anyhow::Context;
 use k9::assert_equal;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::{JsonLogRecord, RecordType};
 use rfc5321::client::{ClientError, SmtpClient};
 use rfc5321::client_types::SmtpClientTimeouts;
 use rfc5321::Response;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs;
@@ -661,21 +662,6 @@ async fn spool_restart_after_corruption() -> anyhow::Result<()> {
     // wait we would race the maintainer tick.
     tokio::time::sleep(Duration::from_secs(10)).await;
 
-    // Verify the disposition path that messages take when their
-    // data cannot be loaded from the corrupted spool.  Each of the
-    // 5 pre-restart messages produces a Reception (250) and a 451
-    // "suspended" TransientFailure from the pre-restart suspend.
-    // Post-restart, the 5 messages collectively produce 5 further
-    // TransientFailure records distributed between two contents:
-    //   * a 400 record carrying the rocksdb IO error verbatim, for
-    //     the message whose delivery was already in flight when
-    //     the gate latched, and
-    //   * a 451 record carrying the spool-unhealthy hold reason,
-    //     for messages caught by `spool_health` before they could
-    //     try to load.
-    // The exact split is timing-dependent (first dispatch wins
-    // the IO-error path; the rest are held) so we assert on the
-    // total to keep the test stable.
     let data_spool_display = daemon.source.dir.path().join("data-spool");
     let sst_name = sst.file_name().unwrap().to_string_lossy();
     let expected_spool_error = format!(
@@ -695,9 +681,17 @@ async fn spool_restart_after_corruption() -> anyhow::Result<()> {
         "KumoMTA internal: scheduled queue is suspended: \
          hold for restart-after-corruption test",
     );
-    let post_restart_io_error =
-        histogram.count(RecordType::TransientFailure, 400, &expected_spool_error);
-    let post_restart_unhealthy = histogram.count(
+    let ids_with = |kind: RecordType, code: u16, content: &str| -> BTreeSet<&str> {
+        logs.iter()
+            .filter(|r| r.kind == kind && r.response.code == code && r.response.content == content)
+            .map(|r| r.id.as_str())
+            .collect()
+    };
+    let received = ids_with(RecordType::Reception, 250, "");
+    // A message whose delivery was already in flight when the gate latched
+    // fails with the rocksdb IO error below.
+    let post_restart_io_error = ids_with(RecordType::TransientFailure, 400, &expected_spool_error);
+    let post_restart_unhealthy = ids_with(
         RecordType::Delayed,
         451,
         "KumoMTA internal: delivery suspended: spool unhealthy: \
@@ -706,12 +700,19 @@ async fn spool_restart_after_corruption() -> anyhow::Result<()> {
 
     assert_equal!(receptions, 5);
     assert_equal!(pre_restart_suspended, 5);
-    assert_equal!(post_restart_io_error + post_restart_unhealthy, 5);
+    // Every received message took at least one of the two paths.
+    let post_restart: BTreeSet<&str> = post_restart_io_error
+        .union(&post_restart_unhealthy)
+        .copied()
+        .collect();
+    // A held message can be requeued and held again before the logs are
+    // collected, logging a second Delayed record for the same id.
+    assert_equal!(post_restart, received);
     // Both paths must have been exercised: a real IO error
     // surfacing through the dispatch path, and the spool_health
     // hold path catching the rest.
-    assert!(post_restart_io_error >= 1);
-    assert!(post_restart_unhealthy >= 1);
+    assert!(!post_restart_io_error.is_empty());
+    assert!(!post_restart_unhealthy.is_empty());
 
     daemon.stop_both().await.context("stop_both")?;
     Ok(())
@@ -967,6 +968,159 @@ async fn spool_backpressure_timeout_latches() -> anyhow::Result<()> {
     }
 
     fault.disable().await?;
+    daemon.stop_both().await.context("stop_both")?;
+    Ok(())
+}
+
+/// A message with a near-term `set_scheduling` expiry must not expire while
+/// delivery is suspended for an unhealthy spool. It must still be delivered
+/// once the spool recovers.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn spool_unhealthy_delays_without_expiring_scheduled_messages() -> anyhow::Result<()> {
+    const COUNT: usize = 20;
+
+    // Identifies a Delayed record as caused by the spool-unhealthy delay.
+    const DELAYED_CONTENT: &str = "KumoMTA internal: delivery suspended: spool unhealthy: \
+         the spool is not accepting writes";
+
+    // Writes through this fault fail with ENOSPC. Reads still succeed.
+    let fault = FaultInjector::new()?;
+
+    let mut daemon = DaemonWithMaildirOptions::new()
+        .policy_file("source-rocks-spool.lua")
+        .env("KUMOD_ROCKS_SPOOL_DIR", fault.path().to_str().unwrap())
+        // The unlatch duration must outlast the ENOSPC fault window below.
+        .env("KUMOD_ROCKS_ERROR_UNLATCH_DURATION", "10s")
+        // Limiting egress to one connection at 2/s keeps delivery slow
+        // enough that most of the injected backlog is still queued, not
+        // yet delivered, when the fault latches the gate below.
+        .env("KUMOD_EGRESS_CONNECTION_LIMIT", "1")
+        .env("KUMOD_EGRESS_MAX_MESSAGE_RATE", "2/s")
+        .envs(fault.env_vars()?)
+        .start()
+        .await
+        .context("start daemon")?;
+
+    // 300s: short enough to catch a requeue that wrongly advances the
+    // retry due time by a full backoff interval instead of a brief delay.
+    let expires = DateTime::now()
+        .checked_add_signed(chrono::Duration::seconds(300))
+        .unwrap()
+        .to_rfc3339();
+    let content = format!("X-Schedule: {{\"expires\":\"{expires}\"}}\r\n\r\nspool delay test\r\n");
+
+    for _ in 0..COUNT {
+        let mut client = daemon.smtp_client().await?;
+        let resp = MailGenParams {
+            full_content: Some(&content),
+            recip: Some("recip@example.com"),
+            ..Default::default()
+        }
+        .send(&mut client)
+        .await
+        .context("inject backlog")?;
+        assert_equal!(resp.code, 250);
+    }
+
+    // Wedge the spool: writes now fail with ENOSPC, but reads still succeed.
+    // Most of the backlog above is still queued at this point, since 2/s
+    // delivery has barely begun draining it.
+    fault.enable().await?;
+    wait_for_load_shed_active(&daemon.source, Duration::from_secs(30))
+        .await
+        .context("gate did not latch under ENOSPC")?;
+
+    // A few seconds is enough for the maintainer to promote some of the
+    // queued backlog for delivery while the gate is still latched. Each such
+    // promotion is turned away and logged as a spool-unhealthy Delayed
+    // record.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    // Disable well inside the error-unlatch duration
+    // (KUMOD_ROCKS_ERROR_UNLATCH_DURATION, 10s above): the gate must stay
+    // latched here, since a message delivered while it is unhealthy cannot
+    // be removed from the spool and would be sent again on retry.
+    fault.disable().await?;
+    daemon
+        .source
+        .wait_for_metric(
+            Duration::from_secs(60),
+            |m| m.name().as_str() == "rocks_spool_load_shed_active",
+            |values| !values.is_empty() && values.iter().all(|v| *v == 0.0),
+        )
+        .await
+        .context("gate did not reopen after fault cleared")?;
+
+    // Rebind to make every delayed message due now, rather than wait out
+    // its own recheck delay.
+    daemon
+        .source
+        .kcli_text([
+            "rebind",
+            "--everything",
+            "--always-flush",
+            "--reason",
+            "flush delayed backlog after recovery",
+        ])
+        .await
+        .context("post-recovery rebind")?;
+
+    // This only waits for COUNT Delivery records, which a duplicate delivery
+    // can satisfy on its own. It is not the success check.
+    daemon
+        .wait_for_source_summary(
+            |s| s.get(&RecordType::Delivery).copied().unwrap_or(0) >= COUNT,
+            Duration::from_secs(90),
+        )
+        .await;
+
+    let logs = daemon.source.collect_logs().await?;
+
+    // Every injected message must reach a Delivery. Counting distinct ids
+    // rather than records tolerates duplicate deliveries while still catching a
+    // message that the outage caused to expire instead of deliver.
+    let delivered: BTreeSet<&str> = logs
+        .iter()
+        .filter(|r| r.kind == RecordType::Delivery)
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_equal!(delivered.len(), COUNT);
+
+    // The per-message expiry is 5 minutes out and the test runs well under that
+    // duration. Any Expiration record here means the spool outage expired a
+    // message before its own expiry arrived, which is the regression this test
+    // guards against.
+    let expirations = logs
+        .iter()
+        .filter(|r| r.kind == RecordType::Expiration)
+        .count();
+    assert_equal!(expirations, 0);
+
+    // At least one message had its delivery suspended by the unhealthy spool.
+    let delayed: Vec<&JsonLogRecord> = logs
+        .iter()
+        .filter(|r| r.kind == RecordType::Delayed && r.response.content == DELAYED_CONTENT)
+        .collect();
+    assert!(
+        !delayed.is_empty(),
+        "expected at least one spool-unhealthy delivery suspension"
+    );
+
+    // Tally the spool-unhealthy Delayed records per message id.
+    let mut per_id: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in &delayed {
+        *per_id.entry(r.id.as_str()).or_insert(0) += 1;
+    }
+    let worst = per_id.values().copied().max().unwrap_or(0);
+    // 3 allows for timing noise but is still well below the dozens of
+    // records per id that the pre-fix re-offer loop produced.
+    assert!(
+        worst <= 3,
+        "message id produced {worst} spool-unhealthy Delayed records; \
+         expected the re-offer loop to be fixed"
+    );
+
     daemon.stop_both().await.context("stop_both")?;
     Ok(())
 }

@@ -9,6 +9,7 @@ use dns_resolver::{resolve_socket_addr, IpLookupStrategy};
 use gcd::Gcd;
 use kumo_address::resolvable::ResolvableSocketAddr;
 use kumo_api_types::shaping::Trigger;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::MaybeProxiedSourceAddress;
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
@@ -23,7 +24,7 @@ use socksv5::v5::{
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
@@ -337,7 +338,7 @@ impl EgressSource {
             .into());
         }
 
-        let deadline = Instant::now() + timeout_duration;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         let candidates = self.resolve_proxy_protocols(address, deadline).await?;
 
@@ -794,7 +795,7 @@ impl EgressPoolSourceSelector {
                 CachedReadyQueueNameEntry::Hit(Arc::new(CachedReadyQueueName { name, generation }))
             }
             Err(_) => CachedReadyQueueNameEntry::Negative {
-                expires_at: Instant::now() + Duration::from_secs(60),
+                expires_at: Instant::now().saturating_add(Duration::from_secs(60)),
             },
         };
 
@@ -1432,11 +1433,12 @@ pub(crate) mod source_health {
     use dashmap::mapref::entry::Entry;
     use dashmap::DashMap;
     use kumo_api_types::shaping::Trigger;
+    use kumo_chrono_helper::Instant;
     use kumo_counter_series::{CounterSeries, CounterSeriesConfig};
     use kumo_prometheus::declare_metric;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{LazyLock, Once};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokio::sync::Notify;
 
     /// Which failure class a source-health event belongs to.
@@ -1468,7 +1470,7 @@ pub(crate) mod source_health {
         }
         let entry = SUSPENDED.get(name)?;
         let now = Instant::now();
-        (entry.expires > now).then(|| entry.expires - now)
+        (entry.expires > now).then(|| entry.expires.saturating_duration_since(now))
     }
 
     /// Record a classified connection failure against a source.
@@ -1664,7 +1666,7 @@ pub(crate) mod source_health {
 
     fn install_suspension(source_name: &str, reason: HealthEvent, duration: Duration) {
         let now = Instant::now();
-        let expires = now + duration;
+        let expires = now.saturating_add(duration);
 
         // Acquire the shard write lock for this source via `entry()`.
         // Each arm computes the appropriate `Transition` variant and

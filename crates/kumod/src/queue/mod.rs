@@ -1,8 +1,9 @@
 use crate::lua_deliver::LuaDeliveryProtocol;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+use kumo_chrono_helper::{DateTime, Instant};
 use message::Message;
 use serde::Serialize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::time::timeout_at;
 
@@ -56,11 +57,11 @@ async fn wait_for_message_batch(batch: &[Message]) {
     if batch.is_empty() {
         return;
     }
-    let now = Utc::now();
+    let now = DateTime::now();
     let mut delay = Duration::from_secs(0);
     for msg in batch {
         if let Some(due) = msg.get_due() {
-            if let Ok(delta) = (due - now).to_std() {
+            if let Ok(delta) = due.signed_duration_since(now).to_std() {
                 delay = delay.max(delta);
             }
         }
@@ -84,7 +85,7 @@ impl QueueState {
     pub fn new<S: Into<String>>(context: S) -> Self {
         Self {
             context: context.into(),
-            since: Utc::now(),
+            since: DateTime::now(),
         }
     }
 }

@@ -10,13 +10,13 @@ use crate::smtp_server::RejectError;
 use crate::spool::SpoolManager;
 use ::config::{declare_event, load_config};
 use config::SerdeWrappedValue;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::{is_shutting_down, Activity, ShuttingDownError};
 use message::Message;
 use mod_time::TimeDelta;
 use rfc5321::Response;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 use tracing::instrument;
 
 pub static MANAGER: LazyLock<QueueManager> = LazyLock::new(|| QueueManager::new());
@@ -334,7 +334,7 @@ impl QueueManager {
             }
             FinalizeDecision::CacheFailure(err) => {
                 let err = Arc::new(err);
-                owner.fail(err.clone(), Instant::now() + NEGATIVE_CACHE);
+                owner.fail(err.clone(), Instant::now().saturating_add(NEGATIVE_CACHE));
                 Err(wrap_cached(err))
             }
         }

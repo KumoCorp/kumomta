@@ -1,5 +1,6 @@
 use crate::metrics::*;
 use dashmap::DashMap;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::prometheus::{Histogram, IntCounter, IntGauge};
 use kumo_server_memory::subscribe_to_memory_status_changes_async;
 pub use linkme;
@@ -14,7 +15,7 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+use tokio::time::{timeout, timeout_at, Duration};
 
 mod metrics;
 
@@ -198,7 +199,7 @@ impl<
 
         // Sort by ascending tick, which is equivalent to having the
         // LRU within that set towards the front of the vec
-        samples.sort_by(|(_ka, tick_a), (_kb, tick_b)| tick_a.cmp(tick_b));
+        samples.sort_by_key(|(_ka, tick_a)| *tick_a);
 
         for (key, tick) in samples {
             // Sanity check that the tick value is the same as we expect.
@@ -802,7 +803,7 @@ impl<
                             self.inner.name
                         );
                         entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
-                        entry.value_mut().expiration = now + timeout_duration;
+                        entry.value_mut().expiration = now.saturating_add(timeout_duration);
                     }
                 }
             }
@@ -837,7 +838,7 @@ impl<
                 if now >= entry.expiration {
                     // Expired; we will need to fetch it
                     entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
-                    entry.value_mut().expiration = now + timeout_duration;
+                    entry.value_mut().expiration = now.saturating_add(timeout_duration);
                 }
             }
         }
@@ -898,7 +899,7 @@ impl<
                 // This unbounded loop does not busy-spin: acquire_owned blocks
                 // each iteration until the semaphore is released or closed, and
                 // only resolves when one of those happens.
-                match timeout_at(deadline, sema.acquire_owned()).await {
+                match timeout_at(deadline.into(), sema.acquire_owned()).await {
                     Err(_) => {
                         if let Some((item, expiration)) = stale_value {
                             tracing::debug!(
@@ -1015,8 +1016,7 @@ impl<
         let timeout_duration = Duration::from_millis(
             self.inner.sema_timeout_milliseconds.load(Ordering::Relaxed) as u64,
         );
-        let start = Instant::now();
-        let deadline = start + timeout_duration;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         let permit = match self.acquire(name, deadline, timeout_duration).await {
             Acquisition::Resolved(result) => return result,
@@ -1030,28 +1030,31 @@ impl<
         }
 
         self.inner.populate_counter.inc();
-        let mut ttl = Duration::from_secs(60);
         let populate_timer = self.inner.populate_histogram.start_timer();
         let future_result = fut.await;
         populate_timer.observe_duration();
         let now = Instant::now();
 
-        let (item_result, return_value) = match future_result {
+        let (item_result, return_value, expiration) = match future_result {
             Ok(item) => {
-                ttl = ttl_func(&item);
+                let ttl = ttl_func(&item);
+                let expiration = now.saturating_add(ttl);
                 (
                     ItemState::Present(item.clone()),
                     Ok(ItemLookup {
                         item,
-                        expiration: now + ttl,
+                        expiration,
                         is_fresh: true,
                     }),
+                    expiration,
                 )
             }
             Err(err) => {
                 self.inner.error_counter.inc();
                 let err = Arc::new(err.into());
-                (ItemState::Failed(err.clone()), Err(err))
+                // A failed populate is cached briefly under a fixed TTL.
+                let expiration = now.saturating_add(Duration::from_secs(60));
+                (ItemState::Failed(err.clone()), Err(err), expiration)
             }
         };
 
@@ -1060,7 +1063,7 @@ impl<
             name.clone(),
             Item {
                 item: item_result,
-                expiration: Instant::now() + ttl,
+                expiration,
                 last_tick: self.inc_tick().into(),
             },
         );
@@ -1097,7 +1100,7 @@ impl<
         let timeout_duration = Duration::from_millis(
             self.inner.sema_timeout_milliseconds.load(Ordering::Relaxed) as u64,
         );
-        let deadline = Instant::now() + timeout_duration;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         {
             let permit = match self.acquire(name, deadline, timeout_duration).await {
@@ -1115,7 +1118,7 @@ impl<
             // Extend the entry's expiration to populate_timeout. Without this,
             // it keeps the wait deadline of the calling task, which can be
             // shorter.
-            self.set_pending_expiration(name, Instant::now() + populate_timeout);
+            self.set_pending_expiration(name, Instant::now().saturating_add(populate_timeout));
 
             // Explicitly move processing to the `main` runtime to avoid
             // performance-impacting contention with the calling runtime.
@@ -1175,7 +1178,7 @@ impl<
                     };
                     if is_current {
                         entry.item = item;
-                        entry.expiration = Instant::now() + ttl;
+                        entry.expiration = Instant::now().saturating_add(ttl);
                         entry.last_tick = this.inc_tick().into();
                     }
                 }
@@ -1234,7 +1237,9 @@ mod test {
     async fn test_capacity() {
         let cache = LruCacheWithTtl::new("test_capacity", 40);
 
-        let expiration = Instant::now() + Duration::from_secs(60);
+        let expiration = Instant::now()
+            .checked_add(Duration::from_secs(60))
+            .expect("60s from now is representable");
         for i in 0..100 {
             cache.insert(i, i, expiration).await;
         }
@@ -1247,7 +1252,9 @@ mod test {
         let cache = LruCacheWithTtl::new("test_expiration", 1);
 
         tokio::time::pause();
-        let expiration = Instant::now() + Duration::from_secs(1);
+        let expiration = Instant::now()
+            .checked_add(Duration::from_secs(1))
+            .expect("1s from now is representable");
         cache.insert(0, 0, expiration).await;
 
         cache.get(&0).expect("still in cache");
@@ -1487,5 +1494,25 @@ mod test {
             1,
             "a timed-out populate must leave a Failed entry, not spin up repeated populates"
         );
+    }
+
+    #[test(tokio::test)]
+    async fn test_overflowing_ttl_is_clamped() {
+        let cache = LruCacheWithTtl::<u32, u32>::new("test_overflow_ttl", 16);
+
+        // A ttl too large for the clock is clamped rather than panicking, and
+        // the value stays cached.
+        let first = cache
+            .get_or_try_insert(&0, |_| Duration::MAX, async { Ok::<_, anyhow::Error>(1) })
+            .await
+            .unwrap();
+        assert!(first.is_fresh);
+
+        let second = cache
+            .get_or_try_insert(&0, |_| Duration::MAX, async { Ok::<_, anyhow::Error>(2) })
+            .await
+            .unwrap();
+        assert_eq!(second.item, 1, "the clamped entry is still cached");
+        assert!(!second.is_fresh);
     }
 }

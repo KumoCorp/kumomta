@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use config::get_or_create_sub_module;
 use kumo_api_types::{BounceV1CancelRequest, BounceV1ListEntry, BounceV1Request, BounceV1Response};
+use kumo_chrono_helper::Instant;
 use kumo_server_common::http_server::AppError;
 use kumo_server_runtime::rt_spawn;
 use message::message::QueueNameComponents;
@@ -17,7 +18,6 @@ use mlua::{Lua, LuaSerdeExt};
 use parking_lot::FairMutex as Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 use uuid::Uuid;
 
 static ENTRIES: LazyLock<Mutex<QueueNameMultiIndexMap<AdminBounceEntry>>> =
@@ -221,7 +221,7 @@ pub async fn bounce_v1(
         },
         reason: request.reason,
         suppress_logging: request.suppress_logging,
-        expires: Instant::now() + duration,
+        expires: Instant::now().saturating_add(duration),
         bounced: Arc::new(Mutex::new(HashMap::new())),
     };
 
@@ -312,7 +312,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                     queue_names: request.queue_names.into_iter().collect(),
                 },
                 reason: request.reason,
-                expires: Instant::now() + duration,
+                expires: Instant::now().saturating_add(duration),
                 suppress_logging: false,
                 bounced: Arc::new(Mutex::new(HashMap::new())),
             };

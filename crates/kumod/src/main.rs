@@ -1,9 +1,9 @@
 #![recursion_limit = "256"]
 
 use anyhow::Context;
-use chrono::Utc;
 use clap::Parser;
 use config::{declare_event, CallbackSignature};
+use kumo_chrono_helper::DateTime;
 use kumo_server_common::diagnostic_logging::{DiagnosticFormat, LoggingConfig};
 use kumo_server_common::start::StartConfig;
 use kumo_server_lifecycle::LifeCycle;
@@ -295,7 +295,7 @@ async fn perform_init(opts: Opt) -> anyhow::Result<()> {
             available_parallelism={num_cores}."
         );
     }
-    let start_time = Utc::now();
+    let start_time = DateTime::now();
 
     let mut config = config::load_config().await.context("load_config")?;
 

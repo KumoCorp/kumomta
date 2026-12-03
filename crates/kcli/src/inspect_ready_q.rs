@@ -178,7 +178,7 @@ fn render_dispatchers(
     let mut dispatchers: Vec<&kumo_api_types::DispatcherSummary> = r.dispatchers.iter().collect();
     // Oldest first; long-lived dispatchers are the more interesting
     // ones when investigating wedges.
-    dispatchers.sort_by(|a, b| b.age.cmp(&a.age));
+    dispatchers.sort_by_key(|a| std::cmp::Reverse(a.age));
 
     let columns = [
         Column {
@@ -313,10 +313,11 @@ mod tests {
     };
     use uuid::Uuid;
 
-    fn fixed_time() -> chrono::DateTime<chrono::Utc> {
+    fn fixed_time() -> kumo_chrono_helper::DateTime<chrono::Utc> {
         chrono::Utc
             .with_ymd_and_hms(2026, 6, 19, 13, 42, 17)
             .unwrap()
+            .into()
     }
 
     fn build_response() -> InspectReadyQV1Response {

@@ -1109,12 +1109,9 @@ impl SmtpDispatcher {
         };
         if let Some(duration) = duration {
             self.site_has_broken_tls = true;
+            let expiration = kumo_chrono_helper::Instant::now().saturating_add(duration);
             BROKEN_TLS_BY_SITE
-                .insert(
-                    site_name.to_string(),
-                    (),
-                    tokio::time::Instant::now() + duration,
-                )
+                .insert(site_name.to_string(), (), expiration)
                 .await;
         }
     }
@@ -1404,27 +1401,6 @@ impl QueueDispatcher for SmtpDispatcher {
                 // The excess is ready to go immediately
                 retry_immediately = true;
             }
-        }
-
-        // Race protection: the load-shedding gate may have latched
-        // between obtain_message and here.  If so, do not start a
-        // new SMTP transaction -- log the hold against this message
-        // and let the dispatcher's normal "no more messages" path
-        // (obtain_message at the top of the next loop iteration)
-        // close the SMTP session.
-        if let Some(reason) = crate::spool::delivery_suspension_reason() {
-            let id = *msg.id();
-            if let Err(err) = crate::spool::log_and_requeue_for_unhealthy_spool(
-                msg,
-                &dispatcher.name,
-                Some(dispatcher.session_id),
-                reason,
-            )
-            .await
-            {
-                tracing::error!("failed to requeue {id} while spool is unhealthy: {err:#}");
-            }
-            return Ok(());
         }
 
         dispatcher.set_detail(format!(

@@ -257,7 +257,9 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             }
 
             for name in servfail {
-                resolver = resolver.with_servfail(name);
+                resolver = resolver
+                    .with_servfail(name)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
             }
 
             Ok(resolver)

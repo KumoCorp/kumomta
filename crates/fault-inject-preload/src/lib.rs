@@ -23,7 +23,7 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use libc::{c_char, c_int, c_void, iovec, mode_t, off_t, size_t, ssize_t};
-    use std::ffi::CStr;
+    use std::ffi::{CStr, VaList};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
     use std::time::Duration;
@@ -160,8 +160,8 @@ mod linux {
         }};
     }
 
-    type OpenFn = unsafe extern "C" fn(*const c_char, c_int, mode_t) -> c_int;
-    type OpenatFn = unsafe extern "C" fn(c_int, *const c_char, c_int, mode_t) -> c_int;
+    type OpenFn = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
+    type OpenatFn = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
     type WriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t) -> ssize_t;
     type PwriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t, off_t) -> ssize_t;
     type WritevFn = unsafe extern "C" fn(c_int, *const iovec, c_int) -> ssize_t;
@@ -171,22 +171,31 @@ mod linux {
     type FtruncateFn = unsafe extern "C" fn(c_int, off_t) -> c_int;
     type CloseFn = unsafe extern "C" fn(c_int) -> c_int;
 
-    // The `mode` argument of `open`/`openat` is variadic in C and only read
-    // when `O_CREAT`/`O_TMPFILE` is set. Declaring it as a fixed parameter
-    // and forwarding it is sound because the real call ignores it otherwise.
-    unsafe extern "C" fn open_impl(fd: c_int, path: *const c_char) {
+    // The caller passes `mode` only when `flags` requests file creation;
+    // reading it otherwise would consume an argument that was never passed.
+    unsafe fn open_mode(flags: c_int, args: &mut VaList<'_>) -> mode_t {
+        if flags & libc::O_CREAT != 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE {
+            args.next_arg::<mode_t>()
+        } else {
+            0
+        }
+    }
+
+    fn open_impl(fd: c_int, path: *const c_char) {
         set_tracked(fd, fd >= 0 && path_is_faulted(path));
     }
 
     #[no_mangle]
-    pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+        let mode = open_mode(flags, &mut args);
         let fd = real!(REAL_OPEN, OpenFn, "open")(path, flags, mode);
         open_impl(fd, path);
         fd
     }
 
     #[no_mangle]
-    pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+        let mode = open_mode(flags, &mut args);
         let fd = real!(REAL_OPEN64, OpenFn, "open64")(path, flags, mode);
         open_impl(fd, path);
         fd
@@ -197,8 +206,9 @@ mod linux {
         dirfd: c_int,
         path: *const c_char,
         flags: c_int,
-        mode: mode_t,
+        mut args: ...
     ) -> c_int {
+        let mode = open_mode(flags, &mut args);
         let fd = real!(REAL_OPENAT, OpenatFn, "openat")(dirfd, path, flags, mode);
         open_impl(fd, path);
         fd
@@ -209,8 +219,9 @@ mod linux {
         dirfd: c_int,
         path: *const c_char,
         flags: c_int,
-        mode: mode_t,
+        mut args: ...
     ) -> c_int {
+        let mode = open_mode(flags, &mut args);
         let fd = real!(REAL_OPENAT64, OpenatFn, "openat64")(dirfd, path, flags, mode);
         open_impl(fd, path);
         fd

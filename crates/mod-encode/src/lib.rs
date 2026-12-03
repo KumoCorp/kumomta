@@ -68,7 +68,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     digest_mod.set(
         "charset_decode",
         lua.create_function(
-            move |_lua, (charset, input_bytes): (String, mlua::String)| {
+            move |_lua, (charset, input_bytes): (String, mlua::LuaString)| {
                 let encoding = CharsetEncoding::by_name(&charset)
                     .ok_or_else(|| mlua::Error::external(format!("unknown charset {charset}")))?;
                 encoding

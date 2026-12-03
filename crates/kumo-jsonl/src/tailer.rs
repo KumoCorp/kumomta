@@ -7,6 +7,7 @@ use anyhow::Context;
 use camino::Utf8PathBuf;
 use filenamegen::Glob;
 use futures::Stream;
+use kumo_chrono_helper::Instant;
 use notify::event::{CreateKind, ModifyKind};
 use notify::{Event, EventKind, Watcher};
 use serde::{Deserialize, Serialize};
@@ -200,12 +201,11 @@ impl MultiConsumerTailerConfig {
                 (None, Some(cp)) => {
                     earliest_checkpoint = Some(cp.clone());
                 }
-                (Some(existing), Some(cp)) => {
-                    if cp.file < existing.file
-                        || (cp.file == existing.file && cp.line < existing.line)
-                    {
-                        earliest_checkpoint = Some(cp.clone());
-                    }
+                (Some(existing), Some(cp))
+                    if (cp.file < existing.file
+                        || (cp.file == existing.file && cp.line < existing.line)) =>
+                {
+                    earliest_checkpoint = Some(cp.clone());
                 }
                 _ => {}
             }
@@ -768,7 +768,7 @@ fn make_multi_stream(
             let mut batches: Vec<LogBatch> = (0..num_consumers)
                 .map(|i| LogBatch::with_consumer_name(consumer_names[i].clone()))
                 .collect();
-            let mut deadlines: Vec<Option<tokio::time::Instant>> = vec![None; num_consumers];
+            let mut deadlines: Vec<Option<Instant>> = vec![None; num_consumers];
 
             while decomp.is_some() {
                 if shared.closed.load(Ordering::SeqCst) {
@@ -782,7 +782,7 @@ fn make_multi_stream(
                     }
 
                     // Check if any consumer already has a ready batch
-                    let now = tokio::time::Instant::now();
+                    let now = Instant::now();
                     let any_ready = (0..num_consumers).any(|i| {
                         !batches[i].is_empty()
                             && (batches[i].len() >= max_batch_sizes[i]
@@ -831,7 +831,7 @@ fn make_multi_stream(
                                         // Start the deadline timer on first record
                                         if deadlines[i].is_none() {
                                             deadlines[i] = Some(
-                                                tokio::time::Instant::now() + max_batch_latencies[i],
+                                                Instant::now().saturating_add(max_batch_latencies[i]),
                                             );
                                         }
                                     }
@@ -927,7 +927,7 @@ fn make_multi_stream(
 
                                 if let Some(deadline) = earliest_deadline {
                                     let remaining = deadline.saturating_duration_since(
-                                        tokio::time::Instant::now(),
+                                        Instant::now(),
                                     );
                                     if remaining.is_zero() {
                                         break 'fill;
@@ -1004,7 +1004,7 @@ fn make_multi_stream(
                 }
 
                 // Determine which batches are ready to yield
-                let now = tokio::time::Instant::now();
+                let now = Instant::now();
                 let mut ready: Vec<LogBatch> = Vec::new();
                 for i in 0..num_consumers {
                     let is_ready = !batches[i].is_empty()

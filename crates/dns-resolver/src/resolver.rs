@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use hickory_resolver::net::{DnsError as NetDnsError, NetError};
 use hickory_resolver::proto::dnssec::Proof;
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::rdata::{A, AAAA, PTR, TXT};
+use hickory_resolver::proto::rr::rdata::{PTR, TXT};
 #[cfg(feature = "unbound")]
 use hickory_resolver::proto::rr::DNSClass;
 use hickory_resolver::proto::rr::{
@@ -10,13 +10,13 @@ use hickory_resolver::proto::rr::{
 };
 use hickory_resolver::proto::serialize::txt::Parser;
 use hickory_resolver::TokioResolver;
+use kumo_chrono_helper::Instant;
 #[cfg(feature = "unbound")]
 use libunbound::{AsyncContext, Context};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 
 /// Negative-cache TTL, in seconds, applied when an answer has no TTL.
@@ -99,11 +99,16 @@ impl Answer {
         let mut result = vec![];
         for r in &self.records {
             if let RData::TXT(txt) = r {
-                let mut joined = String::new();
-                for t in txt.txt_data.iter() {
-                    joined.push_str(&String::from_utf8_lossy(t));
-                }
-                result.push(joined);
+                // `txt_data` holds the record's character-strings as raw,
+                // undecoded bytes, and a multi-byte UTF-8 character may be
+                // split across two of them. Decoding each piece separately
+                // would corrupt such a character. Concatenating the bytes first
+                // and decoding once keeps it intact.
+                let joined = txt.txt_data.concat();
+                result
+                    .push(String::from_utf8(joined).unwrap_or_else(|err| {
+                        String::from_utf8_lossy(err.as_bytes()).into_owned()
+                    }));
             }
         }
         result
@@ -293,43 +298,46 @@ impl TestResolver {
     }
 
     /// Cause any lookup for `name` to return SERVFAIL.
-    pub fn with_servfail(mut self, name: &str) -> Self {
+    pub fn with_servfail(mut self, name: &str) -> Result<Self, String> {
         let mut name = Name::from_str_relaxed(name)
-            .expect("valid name passed to with_servfail")
+            .map_err(|err| format!("invalid servfail name {name}: {err}"))?
             .to_lowercase();
         name.set_fqdn(true);
         self.servfail.insert(name);
-        self
+        Ok(self)
     }
 
     /// Makes any lookup for `name` return its normal records (if any) marked
     /// DNSSEC-bogus, as a validating resolver would for a forged or tampered
     /// RRset.
-    pub fn with_bogus(mut self, name: &str) -> Self {
+    pub fn with_bogus(mut self, name: &str) -> Result<Self, String> {
         let mut name = Name::from_str_relaxed(name)
-            .expect("valid name passed to with_bogus")
+            .map_err(|err| format!("invalid bogus name {name}: {err}"))?
             .to_lowercase();
         name.set_fqdn(true);
         self.bogus.insert(name);
-        self
+        Ok(self)
     }
 
-    pub fn with_txt(self, domain: &str, value: impl Into<String>) -> Self {
+    pub fn with_txt(self, domain: &str, value: impl Into<String>) -> Result<Self, String> {
         self.with_txt_multiple(domain, vec![value.into()])
     }
 
     /// Add multiple separate TXT records for the specified domain
-    pub fn with_txt_multiple(mut self, domain: &str, value: Vec<String>) -> Self {
+    pub fn with_txt_multiple(mut self, domain: &str, value: Vec<String>) -> Result<Self, String> {
         let fqdn = format!("{}.", domain);
-        let authority = Name::from_str_relaxed(&fqdn).unwrap();
+        let authority = Name::from_str_relaxed(&fqdn)
+            .map_err(|err| format!("invalid TXT domain {domain}: {err}"))?;
         let key = RrKey {
-            name: LowerName::from_str(&fqdn).unwrap(),
+            name: LowerName::new(&authority),
             record_type: RecordType::TXT,
         };
 
         let mut records = RecordSet::new(authority.clone(), RecordType::TXT, 0);
         for item in value {
-            records.add_rdata(RData::TXT(TXT::new(vec![item])));
+            let txt = TXT::try_new(item.as_bytes().chunks(MAX_TXT_CHARACTER_STRING_LEN))
+                .map_err(|err| format!("invalid TXT value for {domain}: {err}"))?;
+            records.add_rdata(RData::TXT(txt));
         }
         self.zones
             .entry(authority)
@@ -337,7 +345,7 @@ impl TestResolver {
             .records
             .insert(key, records);
 
-        self
+        Ok(self)
     }
 
     fn get(&self, full: &Name, record_type: RecordType) -> Result<Answer, DnsError> {
@@ -363,7 +371,7 @@ impl TestResolver {
                 secure: false,
                 bogus: false,
                 why_bogus: None,
-                expires: Instant::now() + Duration::from_secs(60),
+                expires: Instant::now().saturating_add(Duration::from_secs(60)),
                 response_code: ResponseCode::ServFail,
             });
         }
@@ -387,7 +395,7 @@ impl TestResolver {
                 secure: false,
                 bogus: false,
                 why_bogus: None,
-                expires: Instant::now() + Duration::from_secs(60),
+                expires: Instant::now().saturating_add(Duration::from_secs(60)),
                 response_code: ResponseCode::NXDomain,
             });
         };
@@ -433,7 +441,7 @@ impl TestResolver {
                 secure: zone.secure,
                 bogus: false,
                 why_bogus: None,
-                expires: Instant::now() + Duration::from_secs(60),
+                expires: Instant::now().saturating_add(Duration::from_secs(60)),
                 response_code: ResponseCode::NoError,
             });
         };
@@ -448,11 +456,14 @@ impl TestResolver {
             secure: zone.secure,
             bogus: false,
             why_bogus: None,
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             response_code: ResponseCode::NoError,
         })
     }
 }
+
+/// The wire format prefixes each TXT character-string with a one-octet length.
+const MAX_TXT_CHARACTER_STRING_LEN: usize = 255;
 
 #[async_trait]
 impl Resolver for TestResolver {
@@ -463,14 +474,16 @@ impl Resolver for TestResolver {
         let mut values = vec![];
         let answer = self.get(&name, RecordType::A)?;
         for record in answer.records {
-            let a = A::try_borrow(&record).unwrap();
-            values.push(IpAddr::V4(a.0));
+            if let RData::A(a) = record {
+                values.push(IpAddr::V4(a.0));
+            }
         }
 
         let answer = self.get(&name, RecordType::AAAA)?;
         for record in answer.records {
-            let a = AAAA::try_borrow(&record).unwrap();
-            values.push(IpAddr::V6(a.0));
+            if let RData::AAAA(a) = record {
+                values.push(IpAddr::V6(a.0));
+            }
         }
 
         Ok(values)
@@ -641,7 +654,7 @@ impl Resolver for UnboundResolver {
             bogus: answer.bogus(),
             why_bogus: answer.why_bogus().map(|s| s.to_string()),
             response_code: answer.rcode(),
-            expires: Instant::now() + Duration::from_secs(answer.ttl() as u64),
+            expires: Instant::now().saturating_add(Duration::from_secs(answer.ttl() as u64)),
         })
     }
 }
@@ -750,7 +763,7 @@ impl Resolver for HickoryResolver {
     async fn resolve(&self, name: Name, rrtype: RecordType) -> Result<Answer, DnsError> {
         match self.inner.lookup(name.clone(), rrtype).await {
             Ok(result) => {
-                let expires = result.valid_until();
+                let expires = Instant::from(result.valid_until());
                 let answers = result.answers();
                 // Surface bogus so that callers (e.g. DANE) can defer rather
                 // than downgrade.
@@ -785,10 +798,9 @@ impl Resolver for HickoryResolver {
                         bogus,
                         why_bogus: None,
                         response_code: no_records.response_code,
-                        expires: Instant::now()
-                            + Duration::from_secs(
-                                no_records.negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL_SECS) as u64,
-                            ),
+                        expires: Instant::now().saturating_add(Duration::from_secs(
+                            no_records.negative_ttl.unwrap_or(DEFAULT_NEGATIVE_TTL_SECS) as u64,
+                        )),
                     })
                 }
                 None => Err(DnsError::from_resolve(&name, err)),
@@ -910,7 +922,7 @@ impl Resolver for AggregateResolver {
                     secure: false,
                     bogus: false,
                     why_bogus: None,
-                    expires: Instant::now() + Duration::from_secs(60),
+                    expires: Instant::now().saturating_add(Duration::from_secs(60)),
                     response_code: ResponseCode::NXDomain,
                 }),
             }
@@ -920,7 +932,8 @@ impl Resolver for AggregateResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::ptr_host;
+    use super::{ptr_host, Resolver, TestResolver, MAX_TXT_CHARACTER_STRING_LEN};
+    use hickory_resolver::proto::rr::{Name, RecordType};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
 
@@ -933,6 +946,47 @@ mod tests {
         assert_eq!(
             ptr_host(Ipv6Addr::from_str("2001:db8::1").unwrap().into()),
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_txt_round_trips() {
+        // `with_txt` splits raw bytes into fixed-size character-strings
+        // without regard to character boundaries. This value places the
+        // two-octet character exactly at the 255-octet split point to
+        // exercise a character split across two character-strings.
+        let value = format!(
+            "{}\u{e9}{}",
+            "a".repeat(MAX_TXT_CHARACTER_STRING_LEN - 1),
+            "b".repeat(MAX_TXT_CHARACTER_STRING_LEN)
+        );
+        let resolver = TestResolver::default()
+            .with_txt("example.com", value.clone())
+            .unwrap();
+        let name = Name::from_str_relaxed("example.com").unwrap();
+        let answer = resolver.resolve(name, RecordType::TXT).await.unwrap();
+        k9::assert_equal!(answer.as_txt(), vec![value]);
+    }
+
+    #[test]
+    fn invalid_servfail_and_bogus_names_are_errors() {
+        // A DNS label is limited to 63 octets
+        let name = "a".repeat(64);
+        let err = TestResolver::default().with_servfail(&name).err().unwrap();
+        k9::snapshot!(err, "invalid servfail name aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: decoding error: label bytes exceed 63: 64");
+        let err = TestResolver::default().with_bogus(&name).err().unwrap();
+        k9::snapshot!(err, "invalid bogus name aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: decoding error: label bytes exceed 63: 64");
+    }
+
+    #[test]
+    fn oversized_txt_is_an_error() {
+        let err = TestResolver::default()
+            .with_txt("example.com", "a".repeat(u16::MAX as usize))
+            .err()
+            .unwrap();
+        k9::assert_equal!(
+            err,
+            "invalid TXT value for example.com: TXT record data must not exceed 65535 octets"
         );
     }
 }

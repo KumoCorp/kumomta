@@ -1,7 +1,7 @@
 use camino::Utf8PathBuf;
 
 /// Callback that writes a checkpoint when invoked.
-type CommitFn = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+type CommitFn = Box<dyn FnOnce() -> anyhow::Result<()> + Send + Sync>;
 
 /// A batch of log records yielded by the tailer stream.
 ///

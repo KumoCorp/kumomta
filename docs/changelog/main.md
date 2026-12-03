@@ -61,6 +61,16 @@
   not set the global option, we will generate TransientFailure records instead
   of delivering mail on that egress path to protect you from this misconfiguration.
 
+* Passing a number with a fractional part, such as `1.5` or `'3.5'`, as an
+  integer argument to a KumoMTA Lua function is now an error that reports the
+  value as `out of range`. Previously the value was silently truncated toward
+  zero. Numbers with no fractional part, such as `2.0`, are still accepted.
+  This comes from our upgrade of the `mlua` Lua bindings to version 0.12. If
+  your policy computes such a value, round it explicitly with `math.floor` or
+  `math.ceil`. Integer fields in configuration tables already rejected
+  fractional numbers, and now also accept numbers with no fractional part,
+  such as `2.0`.
+
 ## Other Changes and Enhancements
 
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
@@ -208,6 +218,17 @@ to prevent a hanging configuration refresh.
 
 ## Fixes
 
+ * When
+   [kumo.suspend_delivery_when_spool_unhealthy](../reference/kumo/suspend_delivery_when_spool_unhealthy.md)
+   suspended delivery because the local spool was unhealthy, messages in the
+   ready queue were erroneously considered to be immediately eligible for retry
+   and rapidly incremented the retry counter. This could cause an overflow
+   leading to a panic, or prematurely attempt to expire the message from spool.
+   The expiration attempt would fail but leave the system believing that it had
+   succeeded. `kumo.suspend_delivery_when_spool_unhealthy(false)` was the
+   mitigation. This is now fixed: suspending a message for an unhealthy spool
+   no longer counts as a delivery attempt or advances its retry backoff.
+
  * The [AAA accounting log](../reference/kumo.aaa/configure_acct_log.md)
    didn't finalize its active segment on shutdown, resulting in incomplete
    writes unless you had set `max_segment_duration` to a relatively short value.
@@ -225,8 +246,7 @@ to prevent a hanging configuration refresh.
    misclassify unsigned zones as DNSSEC-bogus and prevent delivery to the
    affected domains, due to an upstream hickory bug
    <https://github.com/hickory-dns/hickory-dns/issues/3974>. We now build
-   against a pre-release hickory, from its `release/0.26` branch,
-   until it is published as `0.26.4`. If you are a user of KumoMTA
+   against hickory `0.26.4`, which contains the fix. If you are a user of KumoMTA
    release `2026.09.22-a276d4a8` or `2026.09.29-b90d8bc1` you can switch to
    [kumo.dns.configure_unbound_resolver](../reference/kumo.dns/configure_unbound_resolver.md)
    in the meantime.  You only need to consider this if you require DNSSEC

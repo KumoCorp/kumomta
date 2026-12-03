@@ -1,4 +1,5 @@
-use tokio::time::{Duration, Instant};
+use kumo_chrono_helper::Instant;
+use tokio::time::Duration;
 
 pub struct CounterSeriesConfig {
     /// How many buckets should be maintained.
@@ -73,7 +74,7 @@ impl CounterSeries {
     /// since we last touched this structure.
     fn rotate_and_get_current_bucket(&mut self) -> usize {
         let num_buckets = self.buckets.len() as u64;
-        let elapsed_seconds = self.updated.elapsed().as_secs();
+        let elapsed_seconds = self.updated.saturating_elapsed().as_secs();
         let elapsed_slots = elapsed_seconds / self.bucket_size;
 
         if elapsed_slots > 0 {
@@ -161,7 +162,7 @@ mod test {
         Delta {
             buckets: &series.buckets,
             curr: series.curr_bucket,
-            elapsed: series.updated.elapsed(),
+            elapsed: series.updated.saturating_elapsed(),
         }
     }
 

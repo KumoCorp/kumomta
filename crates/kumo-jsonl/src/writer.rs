@@ -1,7 +1,8 @@
 use crate::registry::WriterRegistration;
 use camino::Utf8PathBuf;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use chrono_tz::Tz;
+use kumo_chrono_helper::{DateTime, Instant};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::time::Duration;
@@ -118,7 +119,7 @@ struct OpenSegment {
     encoder: Encoder<'static, std::fs::File>,
     path: Utf8PathBuf,
     bytes_written: u64,
-    opened_at: std::time::Instant,
+    opened_at: Instant,
 }
 
 /// A log writer that produces zstd-compressed JSONL segment files
@@ -231,7 +232,7 @@ impl LogWriter {
             return false;
         };
         if let Some(max_dur) = self.max_segment_duration {
-            if seg.opened_at.elapsed() >= max_dur {
+            if seg.opened_at.saturating_elapsed() >= max_dur {
                 return true;
             }
         }
@@ -239,7 +240,7 @@ impl LogWriter {
     }
 
     fn open_segment(&mut self) -> anyhow::Result<()> {
-        let now: DateTime<Utc> = Utc::now();
+        let now: DateTime<Utc> = DateTime::now();
         let mut base_name = match &self.tz {
             Some(tz) => now.with_timezone(tz).format("%Y%m%d-%H%M%S%.f").to_string(),
             None => now.format("%Y%m%d-%H%M%S%.f").to_string(),
@@ -258,7 +259,7 @@ impl LogWriter {
             encoder,
             path,
             bytes_written: 0,
-            opened_at: std::time::Instant::now(),
+            opened_at: Instant::now(),
         });
 
         Ok(())

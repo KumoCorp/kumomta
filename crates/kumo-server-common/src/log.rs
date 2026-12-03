@@ -1,6 +1,6 @@
+use kumo_chrono_helper::Instant;
 use std::fs::File;
 use std::path::PathBuf;
-use std::time::Instant;
 use zstd::stream::write::Encoder;
 
 /// Represents an opened log file

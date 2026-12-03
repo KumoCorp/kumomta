@@ -1,10 +1,11 @@
 use crate::logging::disposition::{log_disposition, LogDisposition, RecordType};
 use crate::queue::{IncrementAttempts, InsertContext, InsertReason, Queue, QueueManager};
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::{any_err, from_lua_value, get_or_create_module, CallbackSignature};
 use humansize::{format_size, DECIMAL};
 use humantime::format_duration;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_server_common::disk_space::{MinFree, MonitoredPath};
 use kumo_server_lifecycle::{Activity, LifeCycle, ShutdownSubcription, ShuttingDownError};
 use kumo_server_memory::subscribe_to_memory_status_changes_async;
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -191,7 +192,7 @@ pub async fn log_and_requeue_for_unhealthy_spool(
     .await;
     Box::pin(QueueManager::requeue_message(
         msg,
-        IncrementAttempts::Yes,
+        IncrementAttempts::No,
         None,
         response,
         InsertContext::from(InsertReason::SpoolUnhealthy),
@@ -267,7 +268,7 @@ impl SpoolManager {
                 tokio::task::spawn_blocking(|| drop(handle))
                     .await
                     .with_context(|| format!("{name}: spawning drop failed"))?;
-                Ok((name, start.elapsed()))
+                Ok((name, start.saturating_elapsed()))
             });
         }
 
@@ -411,7 +412,7 @@ impl SpoolManager {
         id: SpoolId,
         msg: Message,
         queue: &Arc<Queue>,
-        now: chrono::DateTime<Utc>,
+        now: kumo_chrono_helper::DateTime<Utc>,
     ) -> anyhow::Result<Option<Message>> {
         let queue_config = queue.get_config();
         let max_age = queue_config.borrow().get_max_age();
@@ -535,7 +536,7 @@ impl SpoolManager {
                 entry = rx.recv_async() => { entry },
             }?;
 
-            let now = Utc::now();
+            let now = DateTime::now();
             match entry {
                 SpoolEntry::Item { id, data } => match Message::new_from_spool(id, data) {
                     Ok(msg) => {
@@ -727,7 +728,7 @@ impl SpoolManager {
         while num_tasks > 0 {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
-                    let elapsed = start.elapsed();
+                    let elapsed = start.saturating_elapsed();
                     let total =
                         spooled_in.load(Ordering::SeqCst);
                     let rate = (total as f64 / elapsed.as_secs_f64()).ceil() as u64;
@@ -748,7 +749,7 @@ impl SpoolManager {
         };
         drop(activity);
 
-        let elapsed = start.elapsed();
+        let elapsed = start.saturating_elapsed();
         let total = spooled_in.load(Ordering::SeqCst);
         let failed = failed_spool_in.load(Ordering::SeqCst);
         let rate = (total as f64 / elapsed.as_secs_f64()).ceil() as u64;

@@ -10,7 +10,6 @@ use crate::ready_queue::{AttemptConnectionDisposition, Dispatcher, QueueDispatch
 use crate::spool::SpoolManager;
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
-use chrono::Utc;
 use cidr_map::{CidrMap, CidrSet};
 use config::{
     any_err, declare_event, load_config, serialize_options, CallbackSignature, SerdeWrappedValue,
@@ -19,6 +18,7 @@ use data_encoding::BASE64;
 use data_loader::KeySource;
 use derive_where::derive_where;
 use kumo_api_types::egress_path::TlsMode;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::prometheus::HistogramTimer;
 use kumo_prometheus::{declare_metric, AtomicCounter};
@@ -50,7 +50,7 @@ use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1062,7 +1062,7 @@ impl SmtpServerSession {
         SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
             conn_meta: server.meta.clone_inner(),
             payload: SmtpServerTraceEventPayload::Connected,
-            when: Utc::now(),
+            when: DateTime::now(),
         });
 
         if let Err(err) = server.process().await {
@@ -1100,7 +1100,7 @@ impl SmtpServerSession {
         SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
             conn_meta: server.meta.clone_inner(),
             payload: SmtpServerTraceEventPayload::Closed,
-            when: Utc::now(),
+            when: DateTime::now(),
         });
 
         Ok(())
@@ -1146,7 +1146,7 @@ impl SmtpServerSession {
                         result: serde_json::to_value(&v).ok(),
                         error: None,
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
                 v
             }
@@ -1158,7 +1158,7 @@ impl SmtpServerSession {
                         result: None,
                         error: Some(format!("{err:#}")),
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
                 return Err(err);
             }
@@ -1312,7 +1312,7 @@ impl SmtpServerSession {
                 SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                     conn_meta: self.meta.clone_inner(),
                     payload: SmtpServerTraceEventPayload::Write(text.clone()),
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
 
                 tracing::trace!("writing response line: {text}");
@@ -1379,7 +1379,7 @@ impl SmtpServerSession {
                             level: Level::ERROR,
                             message: "Data too big".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                     return Ok(ReadData::TooBig);
                 }
@@ -1405,7 +1405,7 @@ impl SmtpServerSession {
                             level: Level::ERROR,
                             message: "Line too long".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                     return Ok(ReadData::TooLong);
                 }
@@ -1438,7 +1438,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: format!("error reading: {err:#}"),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadData::Disconnected);
                         }
@@ -1449,7 +1449,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: "Peer Disconnected".to_string(),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadData::Disconnected);
                         }
@@ -1457,7 +1457,7 @@ impl SmtpServerSession {
                             SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                                 conn_meta: self.meta.clone_inner(),
                                 payload: SmtpServerTraceEventPayload::Read(data[0..size].to_vec()),
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             self.read_buffer.extend_from_slice(&data[0..size]);
                         }
@@ -1489,7 +1489,7 @@ impl SmtpServerSession {
                             level: Level::ERROR,
                             message: "Line too long".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                     return Ok(ReadLine::TooLong);
                 }
@@ -1529,7 +1529,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: format!("error reading: {err:#}"),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadLine::Disconnected);
                         }
@@ -1540,7 +1540,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: "Peer Disconnected".to_string(),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadLine::Disconnected);
                         }
@@ -1548,7 +1548,7 @@ impl SmtpServerSession {
                             SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                                 conn_meta: self.meta.clone_inner(),
                                 payload: SmtpServerTraceEventPayload::Read(data[0..size].to_vec()),
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             self.read_buffer.extend_from_slice(&data[0..size]);
                         }
@@ -1581,7 +1581,7 @@ impl SmtpServerSession {
                         result: serde_json::to_value(&r).ok(),
                         error: None,
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
 
                 Ok(Ok(r))
@@ -1594,7 +1594,7 @@ impl SmtpServerSession {
                         result: None,
                         error: Some(format!("{err:#}")),
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
                 if let Some(rej) = RejectError::from_anyhow(&err) {
                     Ok(Err(rej))
@@ -2325,7 +2325,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: format!("error reading: {err:#}"),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             anyhow::bail!("error reading proxy protocol header: {err:#}");
                         }
@@ -2336,7 +2336,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: "Peer Disconnected".to_string(),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             anyhow::bail!("peer disconnected while reading proxy protocol header");
                         }
@@ -2344,7 +2344,7 @@ impl SmtpServerSession {
                             SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                                 conn_meta: self.meta.clone_inner(),
                                 payload: SmtpServerTraceEventPayload::Read(data[0..size].to_vec()),
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             self.read_buffer.extend_from_slice(&data[0..size]);
                         }
@@ -2429,7 +2429,7 @@ impl SmtpServerSession {
                         self.peer_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
         if let Some(dest_addr) = dest_addr {
@@ -2450,7 +2450,7 @@ impl SmtpServerSession {
                         self.my_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
 
@@ -2569,7 +2569,7 @@ impl SmtpServerSession {
                         self.peer_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
 
@@ -2594,7 +2594,7 @@ impl SmtpServerSession {
                         self.my_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
 
@@ -2931,7 +2931,7 @@ impl SmtpServerSession {
             attempted_identity,
             success,
             auth_info,
-            timestamp: Utc::now(),
+            timestamp: DateTime::now(),
         })
         .await?;
 
@@ -2939,8 +2939,8 @@ impl SmtpServerSession {
     }
 
     async fn process_data(&mut self, mut data: Vec<u8>, activity: &Activity) -> anyhow::Result<()> {
-        let start = Instant::now();
-        let deadline = start + self.params.data_processing_timeout;
+        let deadline =
+            kumo_chrono_helper::Instant::now().saturating_add(self.params.data_processing_timeout);
 
         self.reception_count.inc();
         self.global_reception_count.inc();
@@ -2971,7 +2971,7 @@ impl SmtpServerSession {
                             level: Level::INFO,
                             message: "Allowing invalid line endings in DATA".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                 }
                 ConformanceDisposition::Fix => {
@@ -2981,7 +2981,7 @@ impl SmtpServerSession {
                             level: Level::INFO,
                             message: "Fixed line endings in DATA".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
 
                     data = mailparsing::normalize_crlf(&data);
@@ -3047,7 +3047,7 @@ impl SmtpServerSession {
         // any real work
         let mut accepted_messages = vec![];
 
-        let datestamp = mailparsing::format_rfc2822_date(Utc::now());
+        let datestamp = mailparsing::format_rfc2822_date(DateTime::now());
 
         // For multiple recipient messages, `batches` holds how we will
         // split and track delivery.
@@ -3319,7 +3319,7 @@ impl SmtpServerSession {
                     recipient,
                     id: *message.id(),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
 
             if relay_this_one && queue_name != "null" && !self.params.deferred_spool {
@@ -3456,7 +3456,7 @@ impl SmtpServerSession {
                         level: Level::ERROR,
                         message: format!("QueueManager::insert failed for {}: {err:#}", msg.id()),
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
 
                 if err.root_cause().is::<tokio::time::error::Elapsed>() {

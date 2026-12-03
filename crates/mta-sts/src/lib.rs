@@ -1,10 +1,11 @@
 use dns_resolver::Resolver;
 use futures::future::BoxFuture;
 use hickory_resolver::proto::rr::Name;
+use kumo_chrono_helper::Instant;
 use policy::MtaStsPolicy;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 lruttl::declare_cache! {
 /// Caches MTA-STS policy information by domain
@@ -139,12 +140,10 @@ async fn get_policy_for_domain_impl(
 
     let policy = Arc::new(policy::load_policy_for_domain(policy_domain, getter).await?);
 
-    // max_age is clamped on parse, but guard the addition anyway: a value that
-    // overflowed the monotonic clock would otherwise panic and take the process
-    // down. On overflow, expire immediately and re-fetch next lookup.
-    let expires = Instant::now()
-        .checked_add(Duration::from_secs(policy.max_age))
-        .unwrap_or_else(Instant::now);
+    // max_age comes from the remote domain's policy and is capped on parse to
+    // the RFC 8461 limit of about a year. The addition saturates anyway rather
+    // than panicking.
+    let expires = Instant::now().saturating_add(Duration::from_secs(policy.max_age));
 
     CACHE
         .insert(
@@ -153,7 +152,7 @@ async fn get_policy_for_domain_impl(
                 id: record.id,
                 policy: Arc::clone(&policy),
             },
-            expires.into(),
+            expires,
         )
         .await;
 

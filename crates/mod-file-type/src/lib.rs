@@ -41,7 +41,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 
     ft_mod.set(
         "from_bytes",
-        lua.create_function(move |lua, bytes: mlua::String| {
+        lua.create_function(move |lua, bytes: mlua::LuaString| {
             let ft = file_type::FileType::from_bytes(bytes.as_bytes());
             ft_to_lua(&ft, lua)
         })?,

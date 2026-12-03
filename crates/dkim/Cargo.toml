@@ -18,6 +18,7 @@ dns-resolver = {path="../dns-resolver"}
 ed25519-dalek = {workspace=true, features=["pkcs8", "pem"]}
 foreign-types = {workspace=true}
 indexmap = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 mailparsing = { path="../mailparsing" }
 memchr = {workspace=true}
 nom.workspace = true

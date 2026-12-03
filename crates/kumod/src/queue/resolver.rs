@@ -8,10 +8,10 @@
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::IntGauge;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::Semaphore;
 
 declare_metric! {
@@ -507,7 +507,12 @@ mod test {
         let o = owner(map.acquire("a"));
         let err = Arc::new(anyhow::anyhow!("boom"));
         // Cache a failure that has already expired.
-        o.fail(err, Instant::now() - std::time::Duration::from_secs(1));
+        o.fail(
+            err,
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .expect("test instant is representable"),
+        );
         assert_eq!(g.get(), 1);
         // Acquiring again replaces the expired failure with a fresh owner,
         // without changing the count.
@@ -523,7 +528,9 @@ mod test {
         let o = owner(map.acquire("a"));
         o.fail(
             Arc::new(anyhow::anyhow!("boom")),
-            Instant::now() + std::time::Duration::from_secs(60),
+            Instant::now()
+                .checked_add(std::time::Duration::from_secs(60))
+                .expect("test instant is representable"),
         );
         assert!(matches!(map.acquire("a"), Acquire::Failed(_)));
     }
@@ -533,7 +540,9 @@ mod test {
         let (map, g) = test_map(Arc::new(AtomicBool::new(false)));
         owner(map.acquire("fail")).fail(
             Arc::new(anyhow::anyhow!("boom")),
-            Instant::now() + std::time::Duration::from_secs(60),
+            Instant::now()
+                .checked_add(std::time::Duration::from_secs(60))
+                .expect("test instant is representable"),
         );
         let live = owner(map.acquire("live")).publish(Arc::new(1)).unwrap();
         assert_eq!(g.get(), 2);

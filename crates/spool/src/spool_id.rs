@@ -1,4 +1,5 @@
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{Duration, Utc};
+use kumo_chrono_helper::DateTime;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -102,14 +103,12 @@ impl SpoolId {
     /// Returns time elapsed since the id was created,
     /// given the current timestamp
     pub fn age(&self, now: DateTime<Utc>) -> Duration {
-        let created = self.created();
-        now - created
+        now.signed_duration_since(self.created())
     }
 
     pub fn created(&self) -> DateTime<Utc> {
         let (seconds, nanos) = self.0.get_timestamp().unwrap().to_unix();
-        Utc.timestamp_opt(seconds.try_into().unwrap(), nanos)
-            .unwrap()
+        DateTime::from_timestamp(seconds.try_into().unwrap(), nanos).unwrap()
     }
 
     /// Assuming that self is a SpoolId received from some other node,
@@ -217,7 +216,7 @@ mod test {
         let derived = id.derive_new_with_cloned_timestamp();
         assert_ne!(id, derived);
 
-        let delta = (derived.created() - id.created()).abs();
+        let delta = derived.created().signed_duration_since(&id.created()).abs();
         assert!(
             delta < Duration::seconds(1),
             "derived timestamp {} should be close to source {}, delta {delta:?}",

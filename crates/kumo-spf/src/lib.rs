@@ -280,9 +280,9 @@ impl<'a> SpfContext<'a> {
                     return SpfResult {
                         disposition: SpfDisposition::None,
                         context: if answer.records.is_empty() {
-                            format!("no SPF records found for {}", &self.domain)
+                            format!("no SPF records found for {}", self.domain)
                         } else {
-                            format!("domain {} not found", &self.domain)
+                            format!("domain {} not found", self.domain)
                         },
                     };
                 } else {
@@ -321,7 +321,7 @@ impl<'a> SpfContext<'a> {
         }
         SpfResult {
             disposition: SpfDisposition::None,
-            context: format!("no SPF records found for {}", &self.domain),
+            context: format!("no SPF records found for {}", self.domain),
         }
     }
 

@@ -1,11 +1,11 @@
 use anyhow::Context;
-use chrono::Utc;
 use clap::builder::ValueParser;
 use clap::Parser;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use hdrhistogram::sync::Recorder;
 use hdrhistogram::Histogram;
+use kumo_chrono_helper::{DateTime, Instant};
 use mailparsing::Header as MailHeader;
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use num_format::{Locale, ToFormattedString};
@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use throttle::ThrottleSpec;
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -383,7 +383,7 @@ impl Opt {
             return content.to_string();
         }
 
-        let now = Utc::now();
+        let now = DateTime::now();
         let datestamp = mailparsing::format_rfc2822_date(now);
         let id = Uuid::new_v4().simple().to_string();
 
@@ -481,7 +481,7 @@ impl Opt {
         if let Some(limit) = self.message_count {
             return counter.load(Ordering::SeqCst) >= limit;
         }
-        start.elapsed() >= Duration::from_secs(self.duration)
+        start.saturating_elapsed() >= Duration::from_secs(self.duration)
     }
 
     fn claim_one(&self, counter: &Arc<AtomicUsize>) -> bool {
@@ -530,7 +530,9 @@ impl Opt {
                 let (sender, recip, body) = self.generate_message();
                 let start = Instant::now();
                 let result = client.send_mail(sender, recip, body).await;
-                latency.record(start.elapsed().as_micros() as u64).ok();
+                latency
+                    .record(start.saturating_elapsed().as_micros() as u64)
+                    .ok();
 
                 match result {
                     SendDisposition::Ok => {}
@@ -590,7 +592,7 @@ async fn main() -> anyhow::Result<()> {
         }));
     }
 
-    let deadline = tokio::time::Instant::now() + duration;
+    let deadline = Instant::now().saturating_add(duration);
     let update_interval = Duration::from_secs(1);
     let mut last_update_time = Instant::now();
     let mut last_sent = 0;
@@ -599,14 +601,14 @@ async fn main() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(deadline.into()) => {
                 println!("\nDeadline reached, stopping");
                 break;
             },
             _ = tokio::time::sleep(update_interval) => {
                 let now = Instant::now();
                 let total_sent = counter.load(Ordering::Acquire);
-                let elapsed = now - last_update_time;
+                let elapsed = now.saturating_duration_since(last_update_time);
                 last_update_time = now;
 
                 let rate = Rates::new(total_sent - last_sent, elapsed);
@@ -628,7 +630,7 @@ async fn main() -> anyhow::Result<()> {
 
     let total_sent = counter.load(Ordering::Acquire);
     let failed_count = error_counter.load(Ordering::Acquire);
-    let elapsed = started.elapsed();
+    let elapsed = started.saturating_elapsed();
     let rates = Rates::new(total_sent, elapsed);
 
     println!(

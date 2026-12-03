@@ -869,26 +869,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bpaf"
-version = "0.9.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "597e81e56404b7a3e26ef7b449f82a4b7a661ae76c3cac692b42d6bad06a0fbe"
-dependencies = [
- "bpaf_derive",
-]
-
-[[package]]
-name = "bpaf_derive"
-version = "0.5.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f7e98cee839b19076cb3ce1afdb62bb182e04ff5f71f70188827002fae91094"
-dependencies = [
- "proc-macro2 1.0.107",
- "quote 1.0.47",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1368,6 +1348,7 @@ dependencies = [
  "data-encoding",
  "filenamegen",
  "k9",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
  "mlua",
@@ -2040,6 +2021,7 @@ dependencies = [
  "hickory-resolver",
  "k9",
  "kumo-address",
+ "kumo-chrono-helper",
  "kumo-log-types",
  "libunbound",
  "linkme",
@@ -2144,12 +2126,6 @@ dependencies = [
  "scopeguard",
  "simdutf8",
 ]
-
-[[package]]
-name = "endian-type"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 
 [[package]]
 name = "env_filter"
@@ -2794,8 +2770,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hickory-net"
-version = "0.26.3"
-source = "git+https://github.com/hickory-dns/hickory-dns.git?rev=b178d6d51a7db4b0bfd9bee24ea50151ab1415a6#b178d6d51a7db4b0bfd9bee24ea50151ab1415a6"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2823,8 +2800,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.3"
-source = "git+https://github.com/hickory-dns/hickory-dns.git?rev=b178d6d51a7db4b0bfd9bee24ea50151ab1415a6#b178d6d51a7db4b0bfd9bee24ea50151ab1415a6"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "aws-lc-rs",
  "bitflags 2.13.2",
@@ -2847,8 +2825,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.3"
-source = "git+https://github.com/hickory-dns/hickory-dns.git?rev=b178d6d51a7db4b0bfd9bee24ea50151ab1415a6#b178d6d51a7db4b0bfd9bee24ea50151ab1415a6"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -3502,6 +3481,7 @@ dependencies = [
  "k9",
  "kumo-api-client",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-dkim",
  "kumo-http-client",
  "kumo-jsonl",
@@ -3519,7 +3499,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rfc5321",
- "rustls-cert-gen",
  "serde",
  "serde_json",
  "sha2",
@@ -3544,6 +3523,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "189d0897e4cbe8c75efedf3502c18c887b05046e59d28404d4d8e46cbc4d1e86"
 dependencies = [
  "memoffset",
+]
+
+[[package]]
+name = "inventory"
+version = "0.3.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -3832,6 +3820,7 @@ dependencies = [
  "k9",
  "kumo-api-client",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "kumo-prometheus",
  "lexicmp",
@@ -3916,6 +3905,7 @@ dependencies = [
  "fancy-regex",
  "futures-util",
  "k9",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "kumo-log-types",
  "mailexchanger",
@@ -3949,6 +3939,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "k9",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3956,6 +3950,7 @@ name = "kumo-counter-series"
 version = "0.1.0"
 dependencies = [
  "k9",
+ "kumo-chrono-helper",
  "tokio",
 ]
 
@@ -3972,6 +3967,7 @@ dependencies = [
  "foreign-types",
  "indexmap 2.14.2",
  "k9",
+ "kumo-chrono-helper",
  "mailparsing",
  "memchr",
  "nom 8.0.0",
@@ -3994,6 +3990,7 @@ dependencies = [
  "dns-resolver",
  "instant-xml",
  "k9",
+ "kumo-chrono-helper",
  "kumo-spf",
  "mailparsing",
  "psl-utils",
@@ -4025,6 +4022,7 @@ dependencies = [
  "filenamegen",
  "futures",
  "k9",
+ "kumo-chrono-helper",
  "memchr",
  "mlua",
  "notify",
@@ -4033,7 +4031,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tracing",
  "zstd",
  "zstd-safe",
@@ -4050,6 +4047,7 @@ dependencies = [
  "data-encoding",
  "k9",
  "kumo-address",
+ "kumo-chrono-helper",
  "mailparsing",
  "rfc5321",
  "serde",
@@ -4077,6 +4075,7 @@ dependencies = [
  "chrono",
  "gethostname 1.1.0",
  "in-container",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "kumo-mac-address",
  "machine-uid",
@@ -4137,6 +4136,7 @@ dependencies = [
  "human_bytes",
  "k9",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-jsonl",
  "kumo-machine-info",
  "kumo-prometheus",
@@ -4148,7 +4148,6 @@ dependencies = [
  "lruttl",
  "metrics",
  "metrics-prometheus",
- "metrics-tracing-context",
  "mlua",
  "mod-amqp",
  "mod-aws-sigv4",
@@ -4292,6 +4291,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hickory-proto",
+ "kumo-chrono-helper",
  "linkme",
  "lruttl",
  "openssl",
@@ -4368,7 +4368,6 @@ dependencies = [
  "maildir",
  "mailexchanger",
  "mailparsing",
- "maplit",
  "memchr",
  "message",
  "mlua",
@@ -4619,12 +4618,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lockfree-object-pool"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9374ef4228402d4b7e403e5838cb880d9ee663314b0a900d5a6aabf0c213552e"
-
-[[package]]
 name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4660,6 +4653,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dashmap",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "kumo-server-memory",
  "kumo-server-runtime",
@@ -4676,18 +4670,18 @@ dependencies = [
 
 [[package]]
 name = "lua-src"
-version = "550.0.0"
+version = "551.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e836dc8ae16806c9bdcf42003a88da27d163433e3f9684c52f0301258004a4fb"
+checksum = "fc850974ab58b3b4bb65ac2415a077861a1c16b087629ee01cd04ccb9c82be61"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "luajit-src"
-version = "210.6.6+707c12b"
+version = "210.7.5+63c8f1a"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a86cc925d4053d0526ae7f5bc765dbd0d7a5d1a63d43974f4966cb349ca63295"
+checksum = "a98fb6f037124098f4c2283286a0431a4bb0b1d243b90ca1a4d34dd268ea5b96"
 dependencies = [
  "cc",
  "which",
@@ -4740,6 +4734,7 @@ dependencies = [
  "chrono",
  "dir-probe",
  "gethostname 1.1.0",
+ "kumo-chrono-helper",
  "mailparsing",
  "percent-encoding",
  "tempfile",
@@ -4756,6 +4751,7 @@ dependencies = [
  "hickory-resolver",
  "k9",
  "kumo-address",
+ "kumo-chrono-helper",
  "kumo-log-types",
  "kumo-prometheus",
  "linkme",
@@ -4789,6 +4785,7 @@ dependencies = [
  "data-encoding",
  "data-encoding-macro",
  "k9",
+ "kumo-chrono-helper",
  "kumo-wrap",
  "memchr",
  "nom 8.0.0",
@@ -4811,12 +4808,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f9b409b59b2604dd5d1b7b4ff2584286bc73d9092788427f13d8cd55f686e06"
 
 [[package]]
-name = "maplit"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
-
-[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4830,6 +4821,12 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "maybe-dangling"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59dbb09ed53f8e4f314e353dc6c1853ae5b4c480a668a422657804a544ea9f65"
 
 [[package]]
 name = "maybe-uninit"
@@ -4929,37 +4926,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "metrics-tracing-context"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93551ba7648013c25bece467fa087a54dd8dd50a4515182ecf9efb7630b1ed0d"
-dependencies = [
- "indexmap 2.14.2",
- "itoa",
- "lockfree-object-pool",
- "metrics",
- "metrics-util",
- "once_cell",
- "tracing",
- "tracing-core",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "metrics-util"
 version = "0.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
 dependencies = [
- "aho-corasick",
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "indexmap 2.14.2",
  "metrics",
- "ordered-float 5.5.0",
- "quanta",
- "radix_trie",
  "rand 0.9.5",
  "rand_xoshiro",
  "rapidhash",
@@ -5036,30 +5011,31 @@ dependencies = [
 
 [[package]]
 name = "mlua"
-version = "0.11.6"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccd36acfa49ce6ee56d1307a061dd302c564eee757e6e4cd67eb4f7204846fab"
+checksum = "b9d9ed6deb2d17dbd89b71140f7fb8c6a3e5d897cd1bbc82ffaec1658bed6983"
 dependencies = [
  "bstr",
  "either",
  "erased-serde",
  "futures-util",
+ "inventory",
  "libc",
+ "maybe-dangling",
  "mlua-sys",
  "mlua_derive",
  "num-traits",
  "parking_lot",
  "rustc-hash 2.1.3",
- "rustversion",
  "serde",
  "serde-value",
 ]
 
 [[package]]
 name = "mlua-sys"
-version = "0.10.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f1c3a7fc7580227ece249fd90aa2fa3b39eb2b49d3aec5e103b3e85f2c3dfc8"
+checksum = "8db86de232224cf3909104dd1a2b46eaf94f0f31e137dd15f1ff185a1e54a31f"
 dependencies = [
  "cc",
  "cfg-if",
@@ -5071,16 +5047,12 @@ dependencies = [
 
 [[package]]
 name = "mlua_derive"
-version = "0.11.0"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465bddde514c4eb3b50b543250e97c1d4b284fa3ef7dc0ba2992c77545dbceb2"
+checksum = "9c4070bd35dad9477c94311c4668145bae8991b8accacf7201a77b14cab8a9e3"
 dependencies = [
- "itertools 0.14.0",
- "once_cell",
- "proc-macro-error2",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
- "regex",
  "syn 2.0.119",
 ]
 
@@ -5141,6 +5113,7 @@ dependencies = [
  "data-encoding",
  "data-loader",
  "k9",
+ "kumo-chrono-helper",
  "mlua",
  "percent-encoding",
  "serde",
@@ -5243,6 +5216,7 @@ dependencies = [
  "config",
  "filenamegen",
  "k9",
+ "kumo-chrono-helper",
  "linkme",
  "lruttl",
  "mlua",
@@ -5262,6 +5236,7 @@ dependencies = [
  "futures-util",
  "humantime",
  "k9",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "mail-builder",
  "mailparse",
@@ -5360,6 +5335,7 @@ dependencies = [
  "crc32fast",
  "deadpool",
  "duration-serde",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
  "mlua",
@@ -5409,6 +5385,7 @@ dependencies = [
  "config",
  "criterion",
  "k9",
+ "kumo-chrono-helper",
  "memchr",
  "mlua",
  "phf 0.13.1",
@@ -5449,6 +5426,7 @@ dependencies = [
  "chrono",
  "config",
  "humantime",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
  "mailparsing",
@@ -5493,6 +5471,7 @@ dependencies = [
  "futures",
  "hickory-resolver",
  "k9",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "linkme",
  "lruttl",
@@ -5538,15 +5517,6 @@ name = "ndk-context"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
-
-[[package]]
-name = "nibble_vec"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77a5d83df9f36fe23f0c3648c6bbb8b0298bb5f1939c8f2704431371f4b84d43"
-dependencies = [
- "smallvec 1.16.3",
-]
 
 [[package]]
 name = "nix"
@@ -6028,15 +5998,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ordered-float"
-version = "5.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c7c9e0d9b23589f26070720bac724174bfec1083e82f7854cdd0267518343c0"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "ordermap"
 version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6510,28 +6471,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-error-attr2"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96de42df36bb9bba5542fe9f1a054b8cc87e172759a1868aa05c1f3acc89dfc5"
-dependencies = [
- "proc-macro2 1.0.107",
- "quote 1.0.47",
-]
-
-[[package]]
-name = "proc-macro-error2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
-dependencies = [
- "proc-macro-error-attr2",
- "proc-macro2 1.0.107",
- "quote 1.0.47",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "0.4.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6685,21 +6624,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quanta"
-version = "0.12.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3ab5a9d756f0d97bdc89019bd2e4ea098cf9cde50ee7564dde6b81ccc8f06c7"
-dependencies = [
- "crossbeam-utils",
- "libc",
- "once_cell",
- "raw-cpuid",
- "wasi",
- "web-sys",
- "winapi",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6790,16 +6714,6 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
-
-[[package]]
-name = "radix_trie"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c069c179fcdc6a2fe24d8d18305cf085fdbd4f922c041943e203685d6a1c58fd"
-dependencies = [
- "endian-type",
- "nibble_vec",
-]
 
 [[package]]
 name = "rand"
@@ -6932,15 +6846,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fef540f80dbe8a0773266fa6077788ceb65ef624cdbf36e131aaf90b4a52df4"
 dependencies = [
  "ratatui",
-]
-
-[[package]]
-name = "raw-cpuid"
-version = "11.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
-dependencies = [
- "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -7212,6 +7117,7 @@ dependencies = [
  "hickory-proto",
  "idna",
  "k9",
+ "kumo-chrono-helper",
  "kumo-tls-helper",
  "libc",
  "linkme",
@@ -7413,20 +7319,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-cert-gen"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0207d48722efec7effe77a631b6482bb8eaff6fb5d56ca334c32dfb59a046170"
-dependencies = [
- "anyhow",
- "bpaf",
- "pem 3.0.6",
- "rcgen 0.14.10",
- "ring",
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -8042,9 +7934,9 @@ dependencies = [
  "dir-probe",
  "duration-serde",
  "flume",
- "getrandom 0.3.4",
  "jwalk",
  "k9",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "libc",
  "linkme",
@@ -8072,6 +7964,7 @@ dependencies = [
  "hdrhistogram",
  "human_bytes",
  "incr_stats",
+ "kumo-chrono-helper",
  "spool",
  "tokio",
 ]
@@ -8627,6 +8520,7 @@ name = "throttle"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "kumo-chrono-helper",
  "mod-redis",
  "parking_lot",
  "redis-cell-impl",
@@ -8721,6 +8615,7 @@ name = "timeq"
 version = "0.1.0"
 dependencies = [
  "hierarchical_hash_wheel_timer",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "linkme",
 ]
@@ -9269,6 +9164,7 @@ dependencies = [
  "hdrhistogram",
  "humanize-rs",
  "humansize",
+ "kumo-chrono-helper",
  "kumo-http-client",
  "lipsum",
  "mailparsing",
@@ -9317,6 +9213,7 @@ dependencies = [
  "humansize",
  "k9",
  "kumo-api-types",
+ "kumo-chrono-helper",
  "kumo-log-types",
  "kumo-server-common",
  "kumo-server-memory",

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 tokio = {workspace = true, features = ["time"]}
 
 [dev-dependencies]

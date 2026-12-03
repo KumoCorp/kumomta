@@ -476,8 +476,9 @@ mod test {
     use super::*;
     use crate::roundtrip_test::{load_rsa_key, TEST_ZONE};
     use crate::SignerBuilder;
-    use chrono::{DateTime, TimeZone, Utc};
+    use chrono::{TimeZone, Utc};
     use dns_resolver::TestResolver;
+    use kumo_chrono_helper::DateTime;
 
     const EXAMPLE_MESSAGE: &str = include_str!("../test/arc-example.eml");
     const EXAMPLE_MESSAGE_2: &str = include_str!("../test/arc-example-2.eml");
@@ -493,7 +494,9 @@ mod test {
     #[tokio::test]
     async fn test_parse_example_1() {
         let email = ParsedEmail::parse(EXAMPLE_MESSAGE.replace('\n', "\r\n")).unwrap();
-        let resolver = TestResolver::default().with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT);
+        let resolver = TestResolver::default()
+            .with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT)
+            .unwrap();
         let arc = ARC::verify(&email, &resolver).await;
         eprintln!("{:#?}", arc.issues);
         assert_eq!(arc.chain_validation_status(), ChainValidationStatus::Pass);
@@ -502,7 +505,9 @@ mod test {
     #[tokio::test]
     async fn test_parse_example_2() {
         let email = ParsedEmail::parse(EXAMPLE_MESSAGE_2.replace('\n', "\r\n")).unwrap();
-        let resolver = TestResolver::default().with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT);
+        let resolver = TestResolver::default()
+            .with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT)
+            .unwrap();
         let arc = ARC::verify(&email, &resolver).await;
         eprintln!("{:#?}", arc.issues);
         assert_eq!(arc.chain_validation_status(), ChainValidationStatus::Pass);
@@ -518,12 +523,14 @@ mod test {
     }
 
     fn fixed_time() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap()
+        Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap().into()
     }
 
     #[tokio::test]
     async fn seal_1() {
-        let resolver = TestResolver::default().with_txt("s20._domainkey.example.com", TEST_ZONE);
+        let resolver = TestResolver::default()
+            .with_txt("s20._domainkey.example.com", TEST_ZONE)
+            .unwrap();
 
         let mut email_content = "Subject: hello\r\n\r\nHello\r\n".to_string();
 

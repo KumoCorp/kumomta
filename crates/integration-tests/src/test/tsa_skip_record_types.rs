@@ -1,6 +1,6 @@
 use crate::kumod::{generate_message_text, DaemonWithTsa, MailGenParams};
-use chrono::DateTime;
 use kumo_api_types::SuspendReadyQueueV1ListEntry;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::RecordType::Delivery;
 use regex::Regex;
 use std::time::Duration;

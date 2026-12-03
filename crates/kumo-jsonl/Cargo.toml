@@ -16,6 +16,7 @@ duration-serde = { path = "../duration-serde" }
 filenamegen = { workspace = true }
 futures = { workspace = true }
 
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 memchr = { workspace = true }
 mlua = { workspace = true, features = ["vendored", "lua54", "async", "send", "serialize"], optional = true }
 notify = { workspace = true }
@@ -28,7 +29,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 zstd = { workspace = true }
 tokio = { version = "1.32", features = ["fs", "io-util", "rt", "time", "sync", "macros"] }
-tokio-stream = { workspace = true }
 zstd-safe = { workspace = true }
 
 [dev-dependencies]

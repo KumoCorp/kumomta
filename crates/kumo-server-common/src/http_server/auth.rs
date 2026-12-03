@@ -8,11 +8,11 @@ use axum::extract::{FromRequestParts, Request, State};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
 use config::{declare_event, load_config, SerdeWrappedValue};
+use kumo_chrono_helper::{DateTime, Instant};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 lruttl::declare_cache! {
 /// Caches the results of the http server auth validation by auth credential
@@ -115,9 +115,8 @@ impl AuthKind {
                     .await
                     .map_err(|err| format!("{err:#}"));
 
-                let res = AUTH_CACHE
-                    .insert(self.clone(), res, Instant::now() + Duration::from_secs(60))
-                    .await;
+                let expiration = Instant::now().saturating_add(Duration::from_secs(60));
+                let res = AUTH_CACHE.insert(self.clone(), res, expiration).await;
 
                 res.map_err(|err| anyhow::anyhow!("{err}"))
             }
@@ -191,7 +190,7 @@ pub async fn auth_middleware(
                                 attempted_identity,
                                 success: true,
                                 auth_info: auth_info.clone(),
-                                timestamp: Utc::now(),
+                                timestamp: DateTime::now(),
                             })
                             .await
                             .ok();
@@ -206,7 +205,7 @@ pub async fn auth_middleware(
                                 attempted_identity,
                                 success: false,
                                 auth_info,
-                                timestamp: Utc::now(),
+                                timestamp: DateTime::now(),
                             })
                             .await
                             .ok();
@@ -232,7 +231,7 @@ pub async fn auth_middleware(
                                 attempted_identity,
                                 success: true,
                                 auth_info: auth_info.clone(),
-                                timestamp: Utc::now(),
+                                timestamp: DateTime::now(),
                             })
                             .await
                             .ok();

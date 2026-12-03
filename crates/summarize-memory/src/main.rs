@@ -175,7 +175,7 @@ fn main() -> anyhow::Result<()> {
         .collect();
     println!("Aggregated into {} stacks", stacks.len());
 
-    stacks.sort_by(|a, b| b.0.total_size.cmp(&a.0.total_size));
+    stacks.sort_by_key(|a| std::cmp::Reverse(a.0.total_size));
 
     let interesting_symbols = [
         (

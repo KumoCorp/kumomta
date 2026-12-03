@@ -1,7 +1,7 @@
 use chrono::naive::NaiveTime;
-use chrono::{DateTime, Datelike, FixedOffset, LocalResult, TimeZone, Timelike, Utc, Weekday};
+use chrono::{FixedOffset, LocalResult, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
-use kumo_chrono_helper::*;
+use kumo_chrono_helper::{DateTime, *};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
@@ -50,7 +50,8 @@ impl ScheduleRestriction {
         let m = dt.month();
         let d = dt.day();
 
-        let start = match self.timezone.with_ymd_and_hms(
+        let start = match DateTime::with_ymd_and_hms(
+            &self.timezone,
             y,
             m,
             d,
@@ -62,7 +63,8 @@ impl ScheduleRestriction {
             _ => return None,
         };
 
-        let end = match self.timezone.with_ymd_and_hms(
+        let end = match DateTime::with_ymd_and_hms(
+            &self.timezone,
             y,
             m,
             d,
@@ -249,8 +251,13 @@ impl Scheduling {
                 let (start, end) = match restrict.start_end_on_day(dt) {
                     Some(result) => result,
                     None => {
-                        // Wonky date/time, try the next day
-                        dt += one_day;
+                        // No valid window on this day. Advance to the next day.
+                        match dt.checked_add_signed(one_day) {
+                            Some(next) => dt = next,
+                            // No later day exists: dt is already at
+                            // chrono's maximum representable date.
+                            None => break,
+                        }
                         continue;
                     }
                 };
@@ -269,7 +276,10 @@ impl Scheduling {
                 }
 
                 // Try the same start time the next day
-                dt = start + one_day;
+                match start.checked_add_signed(one_day) {
+                    Some(next) => dt = next,
+                    None => break,
+                }
             }
             dt.with_timezone(&Utc)
         } else {
@@ -514,6 +524,28 @@ mod test {
             .unwrap()
             .into();
         k9::assert_equal!(sched.adjust_for_schedule(now), sched.first_attempt.unwrap());
+    }
+
+    #[test]
+    fn schedule_adjust_at_range_end() {
+        let phoenix: Tz = "America/Phoenix".parse().unwrap();
+        let sched = Scheduling {
+            restriction: Some(ScheduleRestriction {
+                days_of_week: DaysOfWeek::all(),
+                timezone: phoenix,
+                start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                end: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            }),
+            first_attempt: None,
+            expires: None,
+        };
+
+        // The last representable time is past the window's end on the last
+        // representable day, and the next day's start cannot be represented.
+        k9::assert_equal!(
+            sched.adjust_for_schedule(DateTime::MAX_UTC),
+            DateTime::MAX_UTC
+        );
     }
 
     #[test]

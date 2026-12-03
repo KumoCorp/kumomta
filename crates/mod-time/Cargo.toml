@@ -8,6 +8,7 @@ anyhow.workspace = true
 chrono = {workspace=true, default-features=false, features=["clock", "serde", "std"]}
 config = {path="../config"}
 humantime.workspace = true
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 linkme.workspace = true
 kumo-prometheus = { path = "../kumo-prometheus" }
 mailparsing = { path = "../mailparsing" }

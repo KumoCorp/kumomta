@@ -4,18 +4,18 @@ use crate::http_server::{
     DB_PATH,
 };
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use dashmap::DashMap;
 use kumo_api_types::shaping::{
     Action, EgressPathConfigValue, EgressPathConfigValueUnchecked, MatchScope, MatchedRule, Rule,
 };
 use kumo_api_types::tsa::{ReadyQSuspension, SchedQBounce, SchedQSuspension};
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_log_types::JsonLogRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 pub static TSA_STATE: OnceLock<TsaState> = OnceLock::new();
 
@@ -165,7 +165,7 @@ impl EventData {
         };
 
         self.series.insert(idx, ts);
-        let now = Utc::now();
+        let now = DateTime::now();
         let now_ts = to_unix_ts(&now);
         let report_thresh = now_ts - self.duration;
         let oldest_permitted = report_thresh - 300;
@@ -383,7 +383,7 @@ impl TsaState {
                 reason,
                 source: source.to_string(),
                 option: config.clone().into(),
-                expires: record.timestamp + matched.rule.duration,
+                expires: record.timestamp.saturating_add(matched.rule.duration),
             },
         );
     }
@@ -407,7 +407,7 @@ impl TsaState {
             reason,
             source: source.to_string(),
             option: config.clone().into(),
-            expires: record.timestamp + rule.duration,
+            expires: record.timestamp.saturating_add(rule.duration),
         };
         self.insert_provider_config_override(scope.clone(), over);
     }
@@ -416,7 +416,7 @@ impl TsaState {
     /// replacing any existing row for that key only if it has a later
     /// expiry.
     fn insert_provider_config_override(&self, scope: ActionHash, over: ConfigurationOverride) {
-        if Utc::now() >= over.expires {
+        if DateTime::now() >= over.expires {
             // Skip already expired entry
             return;
         }
@@ -430,7 +430,7 @@ impl TsaState {
     }
 
     pub fn insert_config_override(&self, scope: ActionHash, over: ConfigurationOverride) {
-        if Utc::now() >= over.expires {
+        if DateTime::now() >= over.expires {
             // Skip already expired entry
             return;
         }
@@ -440,7 +440,7 @@ impl TsaState {
     }
 
     pub fn insert_schedq_bounce(&self, key: SchedQBounceKey, bounce: SchedQBounceEntry) {
-        if Utc::now() >= bounce.expires {
+        if DateTime::now() >= bounce.expires {
             // Skip already expired entry
             return;
         }
@@ -450,7 +450,7 @@ impl TsaState {
     }
 
     pub fn insert_readyq_suspension(&self, key: ActionHash, entry: ReadyQSuspensionEntry) {
-        if Utc::now() >= entry.expires {
+        if DateTime::now() >= entry.expires {
             // Skip already expired entry
             return;
         }
@@ -460,7 +460,7 @@ impl TsaState {
     }
 
     pub fn insert_schedq_suspension(&self, key: SchedQSuspensionKey, entry: SchedQSuspensionEntry) {
-        if Utc::now() >= entry.expires {
+        if DateTime::now() >= entry.expires {
             // Skip already expired entry
             return;
         }
@@ -471,7 +471,7 @@ impl TsaState {
 
     pub fn export_schedq_suspensions(&self) -> Vec<SchedQSuspension> {
         let mut entries = vec![];
-        let now = Utc::now();
+        let now = DateTime::now();
         for entry in self.schedq_suspensions.iter() {
             let value = entry.value();
             if now >= value.expires {
@@ -502,7 +502,7 @@ impl TsaState {
 
     pub fn export_readyq_suspensions(&self) -> Vec<ReadyQSuspension> {
         let mut entries = vec![];
-        let now = Utc::now();
+        let now = DateTime::now();
         for entry in self.readyq_suspensions.iter() {
             let value = entry.value();
             if now >= value.expires {
@@ -525,7 +525,7 @@ impl TsaState {
 
     pub fn export_schedq_bounces(&self) -> Vec<SchedQBounce> {
         let mut entries = vec![];
-        let now = Utc::now();
+        let now = DateTime::now();
         for entry in self.schedq_bounces.iter() {
             let value = entry.value();
             if now >= value.expires {
@@ -557,7 +557,7 @@ impl TsaState {
     pub fn export_config_override_toml(&self) -> String {
         use toml_edit::{value, Item};
         let mut doc = toml_edit::DocumentMut::new();
-        let now = Utc::now();
+        let now = DateTime::now();
 
         let mut entries = vec![];
         for entry in self.config_overrides.iter() {
@@ -708,7 +708,7 @@ impl TsaState {
     }
 
     async fn prune(&self, verbose: bool) {
-        let now = Utc::now();
+        let now = DateTime::now();
         let now_ts = to_unix_ts(&now);
         self.prune_events(now_ts, verbose).await;
         self.prune_config_overrides(&now, verbose).await;
@@ -753,7 +753,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             schedq_bounces in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -793,7 +793,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             scheq_suspensions in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -833,7 +833,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             readyq_suspensions in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -873,7 +873,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             config_overrides entries in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -922,7 +922,7 @@ impl TsaState {
         tracing::debug!(
             "visited {visited} and pruned {num_pruned} \
             event_history entries in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 }
@@ -1068,7 +1068,7 @@ pub async fn save_state(background: bool) -> anyhow::Result<()> {
         .get()
         .expect("state not initialized")
         .serializable();
-    let extract = start.elapsed();
+    let extract = start.saturating_elapsed();
 
     let data = rmp_serde::to_vec_named(&state).context("failed to serialize state")?;
     let path = state_path();
@@ -1077,7 +1077,7 @@ pub async fn save_state(background: bool) -> anyhow::Result<()> {
     tokio::fs::write(&path, &data)
         .await
         .with_context(|| format!("failed to write to {path}"))?;
-    let write = start.elapsed();
+    let write = start.saturating_elapsed();
 
     let num_config_overrides = state.config_overrides.len();
     let num_schedq_bounces = state.schedq_bounces.len();
@@ -1111,7 +1111,7 @@ pub async fn state_pruner() -> anyhow::Result<()> {
             state.prune(false).await;
         }
 
-        if last_save.elapsed() > std::time::Duration::from_secs(300) {
+        if last_save.saturating_elapsed() > std::time::Duration::from_secs(300) {
             if let Err(err) = save_state(true).await {
                 tracing::error!("{err:#} saving state file");
             }
@@ -1137,7 +1137,9 @@ mod tests {
                 name: "connection_limit".to_string(),
                 value: toml::Value::Integer(3),
             },
-            expires: Utc::now() + chrono::Duration::hours(1),
+            expires: DateTime::now()
+                .checked_add_signed(chrono::Duration::hours(1))
+                .unwrap(),
         }
     }
 
@@ -1146,7 +1148,7 @@ mod tests {
     /// the overlay stable to snapshot while keeping the ordering between
     /// entries visible.
     fn normalize_overlay(exported: String) -> String {
-        let now = Utc::now();
+        let now = DateTime::now();
         exported
             .lines()
             .map(|line| match line.strip_prefix("# expires: ") {
@@ -1158,7 +1160,7 @@ mod tests {
                     let expires = DateTime::parse_from_rfc3339(ts)
                         .expect("expires is rfc3339")
                         .with_timezone(&Utc);
-                    let secs = (expires - now).num_seconds().max(0);
+                    let secs = expires.signed_duration_since(now).num_seconds().max(0);
                     let rounded = (secs + 9) / 10 * 10;
                     let rel = if rounded % 60 == 0 {
                         format!("{} minutes", rounded / 60)
@@ -1312,9 +1314,13 @@ connection_limit = 3
         let scope =
             ActionHash::from_matched_action_and_provider(&matched, action, "my-source", "yahoo");
 
-        let base = Utc::now();
+        let base = DateTime::now();
         // A record timestamped 10 minutes later arrives first...
-        let later = make_record_at(base + chrono::Duration::minutes(10), "two.example.com");
+        let later = make_record_at(
+            base.checked_add_signed(chrono::Duration::minutes(10))
+                .unwrap(),
+            "two.example.com",
+        );
         state.create_provider_config_override(
             &scope,
             &matched.rule,
@@ -1349,7 +1355,7 @@ connection_limit = 3
 
     #[test]
     fn identical_rules_in_different_scopes_get_distinct_keys() {
-        let base = Utc::now();
+        let base = DateTime::now();
         let record = make_record_at(base, "one.example.com");
 
         // Same rule reached through a default/site rollup block and through a
@@ -1383,7 +1389,7 @@ connection_limit = 3
         // domain's site_name: the rendered table contains mx_rollup=true.
         let state = TsaState::default();
         let matched = make_matched(make_rule(), MatchScope::Provider("yahoo".to_string()));
-        let record = make_record_at(Utc::now(), "one.example.com");
+        let record = make_record_at(DateTime::now(), "one.example.com");
         let config = EgressPathConfigValue {
             name: "connection_limit".to_string(),
             value: HashableTomlValue::from(toml::Value::Integer(3)),
@@ -1435,7 +1441,9 @@ connection_limit = 3
         // Back-date the record to make the override it produce expire at
         // `expiry`.
         let record = make_record_at(
-            expiry - chrono::Duration::from_std(matched.rule.duration).unwrap(),
+            expiry
+                .checked_sub_signed(chrono::Duration::from_std(matched.rule.duration).unwrap())
+                .unwrap(),
             "one.example.com",
         );
         let action_hash =
@@ -1483,8 +1491,12 @@ connection_limit = 3
         // (provider SetConfig) override shares one mx_rollup flag, which comes
         // out true whichever override's expiry sorts first in the export. The
         // two renderings differ only in the order of the two options.
-        let early = Utc::now() + chrono::Duration::minutes(10);
-        let late = Utc::now() + chrono::Duration::minutes(20);
+        let early = DateTime::now()
+            .checked_add_signed(chrono::Duration::minutes(10))
+            .unwrap();
+        let late = DateTime::now()
+            .checked_add_signed(chrono::Duration::minutes(20))
+            .unwrap();
 
         // Pinned override expires first and sorts ahead of the rolled-up one.
         k9::snapshot!(

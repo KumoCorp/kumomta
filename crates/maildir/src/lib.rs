@@ -1,4 +1,5 @@
-use chrono::{DateTime, FixedOffset};
+use chrono::FixedOffset;
+use kumo_chrono_helper::DateTime;
 use mailparsing::{Header, HeaderMap, HeaderParseResult, MailParsingError, MimePart};
 use std::io::prelude::*;
 use std::io::ErrorKind;

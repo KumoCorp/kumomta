@@ -6,7 +6,8 @@ use crate::rfc5965::{
 use crate::{JsonLogRecord, RecordType};
 use anyhow::{anyhow, Context};
 use bstr::{BStr, BString, ByteSlice};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 use mailparsing::{format_rfc2822_date, BStringUtf8, MimePart};
 use rfc5321::parser::EnvelopeAddress;
 use serde::{Deserialize, Serialize};
@@ -1541,7 +1542,10 @@ Report {
         // Generating the report must not panic. The date renders with all of
         // its digits in both the Arrival-Date header and the prose.
         let mut log = make_bounce();
-        log.created = chrono::Utc.with_ymd_and_hms(60123, 1, 1, 0, 0, 0).unwrap();
+        log.created = chrono::Utc
+            .with_ymd_and_hms(60123, 1, 1, 0, 0, 0)
+            .unwrap()
+            .into();
 
         let report_msg = Report::generate(&params, None, &log).unwrap().unwrap();
         let report_eml = BString::from(report_msg.to_message_bytes().unwrap());

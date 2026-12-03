@@ -115,7 +115,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     crypto.set(
         "aes_encrypt_block",
         lua.create_async_function(
-            |lua, (algorithm, data, config): (Value, mlua::String, Value)| async move {
+            |lua, (algorithm, data, config): (Value, mlua::LuaString, Value)| async move {
                 let algorithm: AesAlgo = from_lua_value(&lua, algorithm)?;
 
                 let config: KeyConfig = from_lua_value(&lua, config)?;
@@ -132,7 +132,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     crypto.set(
         "aes_decrypt_block",
         lua.create_async_function(
-            |lua, (algorithm, data, config): (Value, mlua::String, Value)| async move {
+            |lua, (algorithm, data, config): (Value, mlua::LuaString, Value)| async move {
                 let algorithm: AesAlgo = from_lua_value(&lua, algorithm)?;
 
                 let config: KeyConfig = from_lua_value(&lua, config)?;

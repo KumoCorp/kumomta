@@ -7,6 +7,7 @@ edition = "2021"
 anyhow = {workspace=true}
 data-encoding = {workspace=true}
 filenamegen = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-prometheus = {path="../kumo-prometheus"}
 linkme.workspace = true
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"]}

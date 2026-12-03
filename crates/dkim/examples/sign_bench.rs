@@ -1,7 +1,7 @@
 use chrono::TimeZone;
+use kumo_chrono_helper::Instant;
 use kumo_dkim::canonicalization::Type;
 use kumo_dkim::{DkimPrivateKey, ParsedEmail, SignerBuilder};
-use std::time::Instant;
 
 fn email_text() -> String {
     r#"Subject: subject
@@ -67,7 +67,7 @@ fn main() {
             .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey))
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time)
+            .with_time(time.into())
             .build()
             .unwrap();
 
@@ -78,7 +78,7 @@ fn main() {
         }
         println!(
             "openssl {canon:?}: Did {num_iters} iters in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 }

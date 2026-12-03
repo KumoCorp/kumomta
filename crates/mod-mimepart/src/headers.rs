@@ -24,7 +24,7 @@ impl HeaderMapRef {
 struct HeaderIterInner {
     part: PartRef,
     idx: usize,
-    name: Option<mlua::String>,
+    name: Option<mlua::LuaString>,
 }
 
 impl UserData for HeaderMapRef {
@@ -41,7 +41,7 @@ impl UserData for HeaderMapRef {
 
         methods.add_method(
             "append",
-            |_lua, this, (name, value): (String, mlua::String)| {
+            |_lua, this, (name, value): (String, mlua::LuaString)| {
                 this.0
                     .mutate(|part| {
                         part.headers_mut()
@@ -54,7 +54,7 @@ impl UserData for HeaderMapRef {
 
         methods.add_method(
             "prepend",
-            |_lua, this, (name, value): (String, mlua::String)| {
+            |_lua, this, (name, value): (String, mlua::LuaString)| {
                 this.0
                     .mutate(|part| {
                         part.headers_mut()
@@ -82,7 +82,7 @@ impl UserData for HeaderMapRef {
                 .map(|hdr| HeaderWrap(hdr.to_owned())))
         });
 
-        methods.add_method("iter", |lua, this, name: Option<mlua::String>| {
+        methods.add_method("iter", |lua, this, name: Option<mlua::LuaString>| {
             let mut iter = HeaderIterInner {
                 part: this.0.clone(),
                 idx: 0,
@@ -137,11 +137,11 @@ impl UserData for HeaderMapRef {
 
         fn setter_unstructured<APPLY>(
             apply: APPLY,
-        ) -> impl Fn(&Lua, &HeaderMapRef, mlua::String) -> mlua::Result<()>
+        ) -> impl Fn(&Lua, &HeaderMapRef, mlua::LuaString) -> mlua::Result<()>
         where
             APPLY: Fn(&mut HeaderMap, &[u8]) -> Result<(), MailParsingError>,
         {
-            move |_lua, this, value: mlua::String| {
+            move |_lua, this, value: mlua::LuaString| {
                 this.0
                     .mutate(|part| Ok(apply(part.headers_mut(), &value.as_bytes())?))
                     .map_err(any_err)

@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use kumo_api_types::shaping::{
     Action, EgressPathConfigValueUnchecked, MatchScope, MatchedRule, Regex, Rule, Shaping, Trigger,
 };
@@ -18,6 +18,7 @@ use kumo_api_types::tsa::{
     ReadyQSuspension, SchedQBounce, SchedQSuspension, SubscriptionItem, SuspensionEntry,
     Suspensions,
 };
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_log_types::*;
 use kumo_server_common::http_server::{AppError, RouterAndDocs};
 use kumo_server_common::router_with_docs;
@@ -28,7 +29,6 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 use tokio::sync::broadcast::{channel, Receiver, Sender};
 use utoipa::OpenApi;
 
@@ -132,7 +132,7 @@ async fn create_bounce(
     if let Some(campaign) = &campaign {
         reason.push_str(&format!(" campaign={campaign}"));
     }
-    let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+    let expires = record.timestamp.saturating_add(rule.duration);
 
     TSA_STATE
         .get()
@@ -185,7 +185,7 @@ async fn create_tenant_suspension(
     } else {
         None
     };
-    let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+    let expires = record.timestamp.saturating_add(rule.duration);
     let mut reason = format!(
         "automation rule: {} tenant={tenant} domain={}",
         regex_list_to_string(&rule.regex),
@@ -235,7 +235,7 @@ async fn create_ready_q_suspension(
     source: &str,
     events: &mut Vec<SubscriptionItem>,
 ) -> anyhow::Result<()> {
-    let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+    let expires = record.timestamp.saturating_add(rule.duration);
     let reason = format!("automation rule: {}", regex_list_to_string(&rule.regex));
 
     {
@@ -273,7 +273,7 @@ pub async fn publish_log_batch(records: &mut Vec<JsonLogRecord>) -> anyhow::Resu
 
     tracing::trace!("publish_log_batch with {} records", records.len());
 
-    let now = Utc::now();
+    let now = DateTime::now();
 
     for record in records.drain(..) {
         if let Err(err) = publish_log_v1_impl(&now, &shaping, record, &mut events).await {
@@ -318,7 +318,7 @@ async fn publish_log_v1_impl(
 
         for m in &matches {
             let rule = &m.rule;
-            let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+            let expires = record.timestamp.saturating_add(rule.duration);
             if expires <= *now {
                 // Record was perhaps delayed and is already expired, no sense recording it now
                 continue;
@@ -889,7 +889,7 @@ async fn process_event_subscription_inner(
              {num_sched_q_sus} schedq suspensions, \
              {num_bounces} bounces). \
             waiting for data to pass on",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
