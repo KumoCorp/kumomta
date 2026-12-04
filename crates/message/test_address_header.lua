@@ -144,7 +144,12 @@ utils.assert_eq(mixed_list[3].email, 'carol@example.com')
 
 -- RFC 2047: adjacent encoded-words in display name omit separating whitespace
 local msg8 =
-  new_msg 'From: =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>\r\nTo: someone@example.com\r\n\r\nBody'
+  new_msg 'From: =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>\r\nTo: alice@example.com, =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>\r\n\r\nBody'
 local from8 = msg8:from_header()
 utils.assert_eq(from8.name, 'Петрик')
 utils.assert_eq(from8.email, 'user@example.com')
+
+local to8_list = msg8:to_header().list
+utils.assert_eq(#to8_list, 2)
+utils.assert_eq(to8_list[2].name, 'Петрик')
+utils.assert_eq(to8_list[2].email, 'user@example.com')

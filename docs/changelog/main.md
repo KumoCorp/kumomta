@@ -431,3 +431,7 @@
  * `mailparsing`: adjacent RFC 2047 encoded-words in address display names and
    other phrases no longer have a spurious ASCII space inserted between them
    when separated only by linear whitespace, matching RFC 2047 section 6.2.
+
+ * `mailparsing`: RFC 2047 encoded-words preceded by whitespace at the start of
+   a phrase (such as display names on subsequent mailboxes in an address list)
+   are now decoded instead of being parsed as literal plain text.

@@ -383,7 +383,10 @@ fn phrase(input: Span) -> IResult<Span, String> {
     ) = context(
         "phrase",
         (
-            alt((map(encoded_word, |s| (s, true)), map(word, |s| (s, false)))),
+            preceded(
+                opt(cfws),
+                alt((map(encoded_word, |s| (s, true)), map(word, |s| (s, false)))),
+            ),
             many0(alt((
                 map(cfws_with_comment, |_| PhraseToken::Comment),
                 map(fws, |_| PhraseToken::Fws),
@@ -3713,6 +3716,23 @@ Subject: Hello If you can read this you understand the example.\r
             }
             other => panic!("expected group, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rfc2047_leading_cfws_in_phrase() {
+        // Multi-mailbox list with leading whitespace before an encoded-word
+        let list = Parser::parse_mailbox_list_header(
+            b"alice@example.com, =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(list.0.len(), 2);
+        k9::assert_equal!(list.0[1].name.as_deref(), Some("Петрик"));
+
+        // Single mailbox with leading whitespace before an encoded-word
+        let mbox =
+            Parser::parse_mailbox_header(b" =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= <user@example.com>")
+                .unwrap();
+        k9::assert_equal!(mbox.name.as_deref(), Some("Пет"));
     }
 
     #[test]
