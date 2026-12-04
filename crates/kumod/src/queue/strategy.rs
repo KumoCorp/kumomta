@@ -150,12 +150,12 @@ impl QueueStructure {
                 let mut wheel = SINGLETON_WHEEL_V2.lock();
                 let mut q = q.lock();
                 let mut msgs: Vec<Message> = q.drain().collect();
-                // run_singleton_wheel_v2 does not guarantee that it
+                // run_singleton_wheel does not guarantee that it
                 // will atomically remove a msg from the wheel and q.
                 // It removes from the wheel first, then subsequently
                 // resolves q to fix it up for ready messages.
                 // If the wheel.cancel call fails, the message we are
-                // considering is in-flight over in the run_singleton_wheel_v2
+                // considering is in-flight over in the run_singleton_wheel
                 // and we must not include it here, and need to put it
                 // back into q so that things can process correctly.
                 msgs.retain(|msg| {
@@ -163,7 +163,7 @@ impl QueueStructure {
                         true
                     } else {
                         // Put it back in the queue so that
-                        // run_singleton_wheel_v2 can find it
+                        // run_singleton_wheel can find it
                         // and process it.
                         q.insert(msg.clone());
                         false
