@@ -1,4 +1,4 @@
-use crate::queue::maintainer::{start_singleton_wheel_v1, start_singleton_wheel_v2};
+use crate::queue::maintainer::start_singleton_wheel;
 use crate::queue::queue::QueueHandle;
 use crate::queue::Queue;
 use chrono::Utc;
@@ -45,6 +45,13 @@ pub struct WheelV1Entry {
 }
 
 impl WheelV1Entry {
+    pub fn new(message: &Message, queue: &QueueHandle) -> Self {
+        Self {
+            weak: message.weak(),
+            queue: Arc::downgrade(queue),
+        }
+    }
+
     pub fn upgrade(self) -> Option<(Message, QueueHandle)> {
         let message = self.weak.upgrade()?;
         let queue = self.queue.upgrade()?;
@@ -227,14 +234,11 @@ impl QueueStructure {
             }
             Self::SingletonTimerWheel(q) => {
                 let mut wheel = SINGLETON_WHEEL.lock();
-                match wheel.insert(WheelV1Entry {
-                    weak: msg.weak(),
-                    queue: Arc::downgrade(queue),
-                }) {
+                match wheel.insert(WheelV1Entry::new(&msg, queue)) {
                     Ok(()) => {
                         q.lock().insert(msg);
                         drop(wheel);
-                        start_singleton_wheel_v1();
+                        start_singleton_wheel(QueueStrategy::SingletonTimerWheel);
 
                         QueueInsertResult::Inserted {
                             // We never notify for TimerWheel because we always tick
@@ -255,7 +259,7 @@ impl QueueStructure {
                     Ok(()) => {
                         q.lock().insert(msg);
                         drop(wheel);
-                        start_singleton_wheel_v2();
+                        start_singleton_wheel(QueueStrategy::SingletonTimerWheelV2);
 
                         QueueInsertResult::Inserted {
                             // We never notify for TimerWheel because we always tick
