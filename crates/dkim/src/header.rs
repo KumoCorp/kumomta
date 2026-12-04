@@ -172,12 +172,15 @@ impl TaggedHeader {
 
     /// Check things common to DKIM-Signature and ARC-Message-Signature
     fn check_common_tags(&self) -> Result<(), DKIMError> {
-        // Check that "h=" tag includes the From header
-        if !self
-            .get_required_tag("h")
-            .split(':')
-            .any(|h| h.eq_ignore_ascii_case("from"))
-        {
+        const MAX_SIGNED_HEADERS: usize = 1000;
+        let mut includes_from = false;
+        for (index, name) in self.get_required_tag("h").split(':').enumerate() {
+            if index == MAX_SIGNED_HEADERS {
+                return Err(DKIMError::UnacceptableSignatureHeader);
+            }
+            includes_from |= name.eq_ignore_ascii_case("from");
+        }
+        if !includes_from {
             return Err(DKIMError::FromFieldNotSigned);
         }
 
@@ -509,6 +512,33 @@ v=2;\r
             .unwrap()
             .build();
         k9::snapshot!(header.raw(), "t=1609459201; x=1609470001;");
+    }
+
+    #[test]
+    fn signed_header_entry_limit() {
+        for (size, expected) in [
+            (999, Ok(())),
+            (1000, Ok(())),
+            (1001, Err(DKIMError::UnacceptableSignatureHeader)),
+        ] {
+            // Count entries, not distinct names. From may occur at either end.
+            for from_index in [0, size - 1] {
+                let mut names = vec!["Received"; size];
+                names[from_index] = "From";
+                let tags = format!(
+                    "a=rsa-sha256; d=example.net; s=test; h={}; b=test; bh=test",
+                    names.join(":")
+                );
+                assert_eq!(
+                    DKIMHeader::parse(&format!("v=1; {tags}")).map(|_| ()),
+                    expected
+                );
+                assert_eq!(
+                    ARCMessageSignatureHeader::parse(&format!("i=1; {tags}")).map(|_| ()),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]
