@@ -369,26 +369,65 @@ fn display_name(input: Span) -> IResult<Span, String> {
 // phrase = { (encoded_word | word)+ | obs_phrase }
 // obs_phrase = { (encoded_word | word) ~ (encoded_word | word | dot | cfws)* }
 fn phrase(input: Span) -> IResult<Span, String> {
-    let (loc, (a, b)): (Span, (BString, Vec<Option<BString>>)) = context(
+    enum PhraseToken {
+        EncodedWord(BString),
+        Word(BString),
+        Dot,
+        Fws,
+        Comment,
+    }
+
+    let (loc, ((mut result, mut prev_was_encoded), rest)): (
+        Span,
+        ((BString, bool), Vec<PhraseToken>),
+    ) = context(
         "phrase",
         (
-            alt((encoded_word, word)),
+            preceded(
+                opt(cfws),
+                alt((map(encoded_word, |s| (s, true)), map(word, |s| (s, false)))),
+            ),
             many0(alt((
-                map(cfws, |_| None),
-                map(encoded_word, Option::Some),
-                map(word, Option::Some),
-                map(tag("."), |_dot| Some(BString::from("."))),
+                map(cfws_with_comment, |_| PhraseToken::Comment),
+                map(fws, |_| PhraseToken::Fws),
+                map(encoded_word, PhraseToken::EncodedWord),
+                map(word, PhraseToken::Word),
+                map(tag("."), |_| PhraseToken::Dot),
             ))),
         ),
     )
     .parse(input)?;
-    let mut result = a;
-    for item in b {
-        if let Some(item) = item {
-            result.push(b' ');
-            result.push_str(item);
+
+    for item in rest {
+        match item {
+            PhraseToken::Fws => {}
+            PhraseToken::Comment => {
+                // RFC 2047 section 6.2 only ignores linear-white-space between
+                // adjacent encoded-words, not comments.
+                prev_was_encoded = false;
+            }
+            PhraseToken::EncodedWord(s) => {
+                // RFC 2047 section 6.2: linear-white-space separating adjacent
+                // encoded-words is ignored.
+                if !prev_was_encoded {
+                    result.push(b' ');
+                }
+                result.push_str(s);
+                prev_was_encoded = true;
+            }
+            PhraseToken::Word(s) => {
+                result.push(b' ');
+                result.push_str(s);
+                prev_was_encoded = false;
+            }
+            PhraseToken::Dot => {
+                result.push(b' ');
+                result.push(b'.');
+                prev_was_encoded = false;
+            }
         }
     }
+
     // SAFETY: all sub-parsers (word, encoded_word) produce only
     // validated UTF-8 via utf8_non_ascii or charset decoding.
     Ok((
@@ -704,10 +743,7 @@ fn test_encode_folds_non_ascii_mailbox_display_name() {
     // multiple encoded-words joined by "\r\n\t". The addr-spec fold decision
     // must measure only the last physical line of the encoded phrase, not the
     // total length of the phrase, or it would spuriously trigger another fold
-    // before <addr> regardless of how short the last line actually is. No
-    // round-trip assertion: decoding a qp_encode fold that lands mid-word
-    // reconstructs a space at the boundary, a separate, pre-existing lossy
-    // round-trip in the phrase parser.
+    // before <addr> regardless of how short the last line actually is.
     let mailbox = Mailbox {
         name: Some("日本語の非常に長い表示名前です本当に長いですよ".repeat(3)),
         address: AddrSpec::new("alex", "example.com"),
@@ -734,7 +770,10 @@ fn test_encode_folds_non_ascii_mailbox_display_name() {
 \t=?UTF-8?q?=E3=81=A7=E3=81=99=E3=82=88?= <alex@example.com>
 "#
     );
-    Parser::parse_mailbox_header(encoded.as_bytes()).unwrap();
+    k9::assert_equal!(
+        Parser::parse_mailbox_header(encoded.as_bytes()).unwrap(),
+        mailbox
+    );
 }
 
 #[cfg(test)]
@@ -1067,16 +1106,18 @@ Ok(
     );
 }
 
-// cfws = { ( (fws? ~ comment)+ ~ fws?) | fws }
-fn cfws(input: Span) -> IResult<Span, Span> {
+// cfws_with_comment = { (fws? ~ comment)+ ~ fws? }
+fn cfws_with_comment(input: Span) -> IResult<Span, Span> {
     context(
-        "cfws",
-        recognize(alt((
-            recognize((many1((opt(fws), comment)), opt(fws))),
-            fws,
-        ))),
+        "cfws_with_comment",
+        recognize((many1((opt(fws), comment)), opt(fws))),
     )
     .parse(input)
+}
+
+// cfws = { ( (fws? ~ comment)+ ~ fws?) | fws }
+fn cfws(input: Span) -> IResult<Span, Span> {
+    context("cfws", recognize(alt((cfws_with_comment, fws)))).parse(input)
 }
 
 // comment = { "(" ~ (fws? ~ (ccontent_atom | comment))* ~ fws? ~ ")" }
@@ -3583,6 +3624,115 @@ Subject: Hello If you can read this you understand the example.\r
 
 "#
         );
+    }
+
+    #[test]
+    fn rfc2047_adjacent_encoded_words_in_phrase() {
+        // Adjacent encoded-words separated by a single space
+        let message = concat!(
+            "From: =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>\r\n",
+            "\r\n"
+        );
+        let msg = MimePart::parse(message).unwrap();
+        let from = msg.headers().from().unwrap().unwrap();
+        k9::assert_equal!(from.0[0].name.as_deref(), Some("Петрик"));
+
+        // Folded separators: CRLF + space, CRLF + tab, LF + spaces
+        for sep in [" ", "\r\n ", "\r\n\t", "\n  "] {
+            let hdr = format!(
+                "=?UTF-8?Q?=D0=9F=D0=B5=D1=82?={sep}=?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>"
+            );
+            let mbox = Parser::parse_mailbox_header(hdr.as_bytes()).unwrap();
+            k9::assert_equal!(mbox.name.as_deref(), Some("Петрик"));
+        }
+
+        // Base64 adjacent encoded-words and three consecutive encoded-words
+        let b64 = Parser::parse_mailbox_header(
+            b"=?UTF-8?B?0J/QtdGC?= =?UTF-8?B?0YDQuNC6?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(b64.name.as_deref(), Some("Петрик"));
+
+        let triple = Parser::parse_mailbox_header(
+            b"=?UTF-8?Q?A?= =?UTF-8?Q?B?=\r\n\t=?UTF-8?Q?C?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(triple.name.as_deref(), Some("ABC"));
+
+        // Spaces carried inside decoded encoded-words are preserved
+        let trailing_space = Parser::parse_mailbox_header(
+            b"=?UTF-8?Q?Hello_?= =?UTF-8?Q?World?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(trailing_space.name.as_deref(), Some("Hello World"));
+
+        let leading_space = Parser::parse_mailbox_header(
+            b"=?UTF-8?Q?Hello?= =?UTF-8?Q?_World?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(leading_space.name.as_deref(), Some("Hello World"));
+
+        let both_spaces = Parser::parse_mailbox_header(
+            b"=?UTF-8?Q?Hello_?= =?UTF-8?Q?_World?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(both_spaces.name.as_deref(), Some("Hello  World"));
+
+        // Plain words, mixed plain + encoded words, dots, and comments preserve spacing
+        let plain = Parser::parse_mailbox_header(b"John Smith <user@example.com>").unwrap();
+        k9::assert_equal!(plain.name.as_deref(), Some("John Smith"));
+
+        let mixed = Parser::parse_mailbox_header(
+            b"Mr =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= Jr <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(mixed.name.as_deref(), Some("Mr Петрик Jr"));
+
+        let plain_then_encoded =
+            Parser::parse_mailbox_header(b"Pirard =?ISO-8859-1?Q?Andr=E9?= <PIRARD@vm1.ulg.ac.be>")
+                .unwrap();
+        k9::assert_equal!(plain_then_encoded.name.as_deref(), Some("Pirard André"));
+
+        let dotted = Parser::parse_mailbox_header(
+            b"=?UTF-8?Q?John?= . =?UTF-8?Q?Smith?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(dotted.name.as_deref(), Some("John . Smith"));
+
+        let commented = Parser::parse_mailbox_header(
+            b"=?UTF-8?Q?John?= (comment) =?UTF-8?Q?Smith?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(commented.name.as_deref(), Some("John Smith"));
+
+        // Group display name with adjacent encoded-words
+        let group_list = Parser::parse_address_list_header(
+            b"=?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?=: user@example.com;",
+        )
+        .unwrap();
+        match &group_list.0[0] {
+            Address::Group { name, .. } => {
+                k9::assert_equal!(name, "Петрик");
+            }
+            other => panic!("expected group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rfc2047_leading_cfws_in_phrase() {
+        // Multi-mailbox list with leading whitespace before an encoded-word
+        let list = Parser::parse_mailbox_list_header(
+            b"alice@example.com, =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= =?UTF-8?Q?=D1=80=D0=B8=D0=BA?= <user@example.com>",
+        )
+        .unwrap();
+        k9::assert_equal!(list.0.len(), 2);
+        k9::assert_equal!(list.0[1].name.as_deref(), Some("Петрик"));
+
+        // Single mailbox with leading whitespace before an encoded-word
+        let mbox =
+            Parser::parse_mailbox_header(b" =?UTF-8?Q?=D0=9F=D0=B5=D1=82?= <user@example.com>")
+                .unwrap();
+        k9::assert_equal!(mbox.name.as_deref(), Some("Пет"));
     }
 
     #[test]
