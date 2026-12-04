@@ -209,6 +209,22 @@
    resolving the configuration for a new scheduled queue from roughly 240us
    to roughly 10us.
 
+ * RocksDB spools now offload `store()` and `remove()` writes from async
+   Tokio worker threads to a dedicated OS writer thread per spool with
+   zero-linger micro-batching and `remove()` coalescing, preserving
+   cancel-safe deadlines, `force_sync` isolation, and load-shedding health
+   checks. New [rocks_params](../reference/kumo/define_spool/rocks_params.md)
+   tuning options
+   [write_batch_max_bytes](../reference/kumo/define_spool/rocks_params.md#write_batch_max_bytes),
+   [write_batch_max_ops](../reference/kumo/define_spool/rocks_params.md#write_batch_max_ops),
+   and
+   [write_queue_capacity](../reference/kumo/define_spool/rocks_params.md#write_queue_capacity)
+   and new metrics
+   [rocks_spool_write_batch_ops](../reference/metrics/kumod/rocks_spool_write_batch_ops.md)
+   and
+   [rocks_spool_write_queue_depth](../reference/metrics/kumod/rocks_spool_write_queue_depth.md)
+   are available.
+
 ## Fixes
 
  * When

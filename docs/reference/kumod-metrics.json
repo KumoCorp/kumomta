@@ -1215,6 +1215,38 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "rocks_spool_write_batch_ops",
+    "help": "Number of operations (`store` and `remove`) coalesced into each\nRocksDB `WriteBatch` committed by the dedicated writer thread.",
+    "doc": "{{since('dev')}}\n\nUnder low traffic most batches contain 1 operation (zero-linger\nsubmission).  Under concurrent load, queued operations coalesce up to\n`write_batch_max_ops` and `write_batch_max_bytes`, keeping `force_sync`\nbatches isolated from non-sync batches.",
+    "metric_type": "Histogram",
+    "label_names": [
+      "path"
+    ],
+    "buckets": [
+      1.0,
+      2.0,
+      4.0,
+      8.0,
+      16.0,
+      32.0,
+      64.0,
+      128.0,
+      256.0
+    ],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "rocks_spool_write_queue_depth",
+    "help": "Number of write operations (`store` and `remove`) currently queued for\nthe dedicated RocksDB writer thread.",
+    "doc": "{{since('dev')}}\n\nPersistent non-zero depth indicates that foreground writes are arriving\nfaster than RocksDB can absorb batches or that RocksDB is applying write\nbackpressure.",
+    "metric_type": "Gauge",
+    "label_names": [
+      "path"
+    ],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "rocks_spool_write_stopped",
     "help": "Set to 1 when the rocksdb instance is currently refusing writes\nat the WriteController layer (memtable count or L0 file count\nreached the stop threshold), 0 otherwise.",
     "doc": "{{since('2026.09.22-a276d4a8')}}\n\nThis reflects rocksdb's own `is-write-stopped` property and\nindicates backpressure rather than a fatal background error.\nHealthy databases under bursty load may briefly report 1 here.\nFor the \"the database is wedged due to a background error\"\nsignal, see `rocks_spool_load_shed_active` instead.",
