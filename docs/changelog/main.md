@@ -73,6 +73,19 @@
 
 ## Other Changes and Enhancements
 
+ * New HTTP injection stage-latency histograms:
+   [httpinject_request_duration](../reference/metrics/kumod/httpinject_request_duration.md),
+   [httpinject_read_body_duration](../reference/metrics/kumod/httpinject_read_body_duration.md),
+   [httpinject_parse_duration](../reference/metrics/kumod/httpinject_parse_duration.md),
+   [httpinject_dispatch_wait_duration](../reference/metrics/kumod/httpinject_dispatch_wait_duration.md),
+   [httpinject_compile_duration](../reference/metrics/kumod/httpinject_compile_duration.md),
+   [httpinject_render_duration](../reference/metrics/kumod/httpinject_render_duration.md),
+   and
+   [httpinject_mime_build_duration](../reference/metrics/kumod/httpinject_mime_build_duration.md)
+   break down `/api/inject/v1` latency across body reading, JSON parsing,
+   thread-pool dispatch wait, template compilation, per-recipient rendering,
+   and MIME assembly.
+
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new
    [selection_strategy](../reference/kumo/make_egress_pool/selection_strategy.md)

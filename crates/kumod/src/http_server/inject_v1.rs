@@ -7,12 +7,17 @@ use crate::spool::SpoolManager;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use axum::extract::{Json, State};
+use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Json, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::HeaderMap;
 use axum_client_ip::ClientIp;
 use config::{any_err, get_or_create_sub_module, load_config, LuaConfig, SerdeWrappedValue};
 use kumo_api_types::InjectV1Response;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_log_types::ResolvedAddress;
+use kumo_prometheus::prometheus::{Histogram, HistogramTimer, DEFAULT_BUCKETS};
 use kumo_prometheus::{declare_metric, AtomicCounter};
 use kumo_server_common::authn_authz::AuthInfo;
 use kumo_server_common::http_server::{AppError, AppState};
@@ -79,6 +84,226 @@ declare_metric! {
 ///
 /// {{since('dev')}}
 static HTTPINJECT_REJECTED: IntCounter("httpinject_requests_rejected_total");
+}
+
+fn stage_duration_buckets() -> Vec<f64> {
+    vec![
+        0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+        10.0,
+    ]
+}
+
+fn request_duration_buckets() -> Vec<f64> {
+    let mut buckets = DEFAULT_BUCKETS.to_vec();
+    buckets.extend([30.0, 60.0]);
+    buckets
+}
+
+declare_metric! {
+/// Total time, in seconds, to handle an incoming HTTP injection request.
+///
+/// Covers body reading (including any HTTP decompression), JSON parsing,
+/// rate-limit and thread-pool dispatch wait, template compilation,
+/// per-recipient message generation, Lua hook execution, spooling, and
+/// enqueuing.
+///
+/// {{since('dev')}}
+static HTTPINJECT_REQUEST_DURATION: Histogram(
+    "httpinject_request_duration",
+    request_duration_buckets()
+);
+}
+
+declare_metric! {
+/// How long, in seconds, it takes to read an HTTP injection request body.
+///
+/// Includes reading bytes from the HTTP connection, any streaming request
+/// decompression applied by the HTTP listener middleware, and body-limit
+/// enforcement.
+///
+/// {{since('dev')}}
+static HTTPINJECT_READ_BODY_DURATION: Histogram(
+    "httpinject_read_body_duration",
+    stage_duration_buckets()
+);
+}
+
+declare_metric! {
+/// How long, in seconds, it takes to deserialize an HTTP injection request
+/// JSON body.
+///
+/// {{since('dev')}}
+static HTTPINJECT_PARSE_DURATION: Histogram(
+    "httpinject_parse_duration",
+    stage_duration_buckets()
+);
+}
+
+declare_metric! {
+/// How long, in seconds, an HTTP injection request waits in the worker
+/// thread pool queue before execution begins.
+///
+/// High values indicate saturation of the `httpinject` (or main runtime, for
+/// `deferred_generation`) thread pool.
+///
+/// {{since('dev')}}
+static HTTPINJECT_DISPATCH_WAIT_DURATION: Histogram(
+    "httpinject_dispatch_wait_duration",
+    stage_duration_buckets()
+);
+}
+
+declare_metric! {
+/// How long, in seconds, it takes to compile templates, attachments, and
+/// static headers for an HTTP injection request.
+///
+/// Labeled by `dialect` (`jinja`, `handlebars`, or `static`). Includes
+/// lookups into the `compiled_templates` cache.
+///
+/// {{since('dev')}}
+static HTTPINJECT_COMPILE_DURATION: HistogramVec(
+    "httpinject_compile_duration",
+    &["dialect"],
+    stage_duration_buckets()
+);
+}
+
+declare_metric! {
+/// How long, in seconds, it takes to prepare substitution context and render
+/// templates for a single HTTP injection recipient.
+///
+/// Labeled by `dialect` (`jinja`, `handlebars`, or `static`).
+///
+/// {{since('dev')}}
+static HTTPINJECT_RENDER_DURATION: HistogramVec(
+    "httpinject_render_duration",
+    &["dialect"],
+    stage_duration_buckets()
+);
+}
+
+declare_metric! {
+/// How long, in seconds, it takes to build, normalize, and initialize the
+/// MIME message for a single HTTP injection recipient after template
+/// rendering.
+///
+/// {{since('dev')}}
+static HTTPINJECT_MIME_BUILD_DURATION: Histogram(
+    "httpinject_mime_build_duration",
+    stage_duration_buckets()
+);
+}
+
+fn compile_histogram(dialect: TemplateDialect) -> &'static Histogram {
+    static JINJA: LazyLock<Histogram> =
+        LazyLock::new(|| HTTPINJECT_COMPILE_DURATION.with_label_values(&["jinja"]));
+    static HANDLEBARS: LazyLock<Histogram> =
+        LazyLock::new(|| HTTPINJECT_COMPILE_DURATION.with_label_values(&["handlebars"]));
+    static STATIC: LazyLock<Histogram> =
+        LazyLock::new(|| HTTPINJECT_COMPILE_DURATION.with_label_values(&["static"]));
+    match dialect {
+        TemplateDialect::Jinja => &JINJA,
+        TemplateDialect::Handlebars => &HANDLEBARS,
+        TemplateDialect::Static => &STATIC,
+    }
+}
+
+fn render_histogram(dialect: TemplateDialect) -> &'static Histogram {
+    static JINJA: LazyLock<Histogram> =
+        LazyLock::new(|| HTTPINJECT_RENDER_DURATION.with_label_values(&["jinja"]));
+    static HANDLEBARS: LazyLock<Histogram> =
+        LazyLock::new(|| HTTPINJECT_RENDER_DURATION.with_label_values(&["handlebars"]));
+    static STATIC: LazyLock<Histogram> =
+        LazyLock::new(|| HTTPINJECT_RENDER_DURATION.with_label_values(&["static"]));
+    match dialect {
+        TemplateDialect::Jinja => &JINJA,
+        TemplateDialect::Handlebars => &HANDLEBARS,
+        TemplateDialect::Static => &STATIC,
+    }
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                )
+        })
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    if !is_http_token(ty) || !is_http_token(sub) {
+        return false;
+    }
+    ty.eq_ignore_ascii_case("application")
+        && (sub.eq_ignore_ascii_case("json")
+            || sub
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
+}
+
+/// Extracts a JSON request body while timing body reading (including any
+/// middleware decompression), JSON deserialization, and total request latency.
+pub(crate) struct TimedJson<T> {
+    pub value: T,
+    pub request_timer: HistogramTimer,
+}
+
+impl<T, S> FromRequest<S> for TimedJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = JsonRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let request_timer = HTTPINJECT_REQUEST_DURATION.start_timer();
+
+        if !is_json_content_type(req.headers()) {
+            // Delegate to Axum's Json extractor so MissingJsonContentType
+            // preserves the exact status code and error body without reading the body.
+            let Json(value) = Json::<T>::from_request(req, state).await?;
+            return Ok(Self {
+                value,
+                request_timer,
+            });
+        }
+
+        let read_timer = HTTPINJECT_READ_BODY_DURATION.start_timer();
+        let bytes = Bytes::from_request(req, state).await?;
+        read_timer.stop_and_record();
+
+        let parse_timer = HTTPINJECT_PARSE_DURATION.start_timer();
+        let Json(value) = Json::<T>::from_bytes(&bytes)?;
+        parse_timer.stop_and_record();
+
+        Ok(Self {
+            value,
+            request_timer,
+        })
+    }
 }
 
 pub fn set_httpinject_recipient_rate_limit(spec: Option<ThrottleSpec>) {
@@ -614,12 +839,30 @@ struct Compiled<'a> {
     headers: Vec<CompiledHeader>,
 }
 
+enum RenderedBody {
+    Rfc822(String),
+    Builder {
+        text_body: Option<String>,
+        html_body: Option<String>,
+        amp_html_body: Option<String>,
+        /// Expanded values for each `CompiledHeader::Dynamic`, in request order.
+        dynamic_headers: Vec<String>,
+    },
+}
+
+struct RenderedMessage {
+    to_mailbox: Address,
+    body: RenderedBody,
+}
+
 impl<'a> Compiled<'a> {
-    pub fn expand_for_recip(
+    fn render_for_recip(
         &self,
         recip: &Recipient,
         global_subst: &HashMap<String, Value>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<RenderedMessage> {
+        let _render_timer = render_histogram(self.engine.dialect()).start_timer();
+
         let mut subst = serde_json::Map::new();
         for (k, v) in global_subst {
             subst.insert(k.clone(), v.clone());
@@ -645,9 +888,50 @@ impl<'a> Compiled<'a> {
         let subst = serde_json::Value::Object(subst);
         let prepared = self.engine.prepare_context(&subst)?;
 
-        match &self.body {
+        let body = match &self.body {
             CompiledBody::Rfc822(template) => {
-                let content = template.render_prepared(&prepared)?;
+                RenderedBody::Rfc822(template.render_prepared(&prepared)?)
+            }
+            CompiledBody::Builder {
+                text_body,
+                html_body,
+                amp_html_body,
+            } => {
+                let text_body = text_body
+                    .as_ref()
+                    .map(|template| template.render_prepared(&prepared))
+                    .transpose()?;
+                let html_body = html_body
+                    .as_ref()
+                    .map(|template| template.render_prepared(&prepared))
+                    .transpose()?;
+                let amp_html_body = amp_html_body
+                    .as_ref()
+                    .map(|template| template.render_prepared(&prepared))
+                    .transpose()?;
+
+                let mut dynamic_headers = Vec::new();
+                for entry in &self.headers {
+                    if let CompiledHeader::Dynamic { template, .. } = entry {
+                        dynamic_headers.push(template.render_prepared(&prepared)?);
+                    }
+                }
+
+                RenderedBody::Builder {
+                    text_body,
+                    html_body,
+                    amp_html_body,
+                    dynamic_headers,
+                }
+            }
+        };
+
+        Ok(RenderedMessage { to_mailbox, body })
+    }
+
+    fn build_mime(&self, rendered: RenderedMessage) -> anyhow::Result<String> {
+        match rendered.body {
+            RenderedBody::Rfc822(content) => {
                 let mut msg = MimePart::parse(&*content)
                     .with_context(|| format!("failed to parse content: {content}"))?
                     .rebuild(None)
@@ -659,24 +943,26 @@ impl<'a> Compiled<'a> {
 
                 Ok(String::from_utf8(msg.to_message_bytes()?)?)
             }
-            CompiledBody::Builder {
+            RenderedBody::Builder {
                 text_body,
                 html_body,
                 amp_html_body,
+                dynamic_headers,
             } => {
                 let mut builder = MessageBuilder::new();
 
-                if let Some(template) = text_body {
-                    builder.text_plain(&template.render_prepared(&prepared)?);
+                if let Some(text) = text_body {
+                    builder.text_plain(&text);
                 }
-                if let Some(template) = html_body {
-                    builder.text_html(&template.render_prepared(&prepared)?);
+                if let Some(html) = html_body {
+                    builder.text_html(&html);
                 }
-                if let Some(template) = amp_html_body {
-                    builder.text_amp_html(&template.render_prepared(&prepared)?);
+                if let Some(amp_html) = amp_html_body {
+                    builder.text_amp_html(&amp_html);
                 }
 
                 let mut need_to = true;
+                let mut dynamic_headers = dynamic_headers.into_iter();
 
                 for entry in &self.headers {
                     match entry {
@@ -686,11 +972,13 @@ impl<'a> Compiled<'a> {
                             }
                             builder.push(header.clone());
                         }
-                        CompiledHeader::Dynamic { name, template } => {
+                        CompiledHeader::Dynamic { name, .. } => {
                             if need_to && name.eq_ignore_ascii_case("to") {
                                 need_to = false;
                             }
-                            let expanded = template.render_prepared(&prepared)?;
+                            let expanded = dynamic_headers
+                                .next()
+                                .expect("dynamic_headers matches CompiledHeader::Dynamic entries");
                             let header = make_header(name, &expanded, &self.constructed_addresses)?;
                             builder.push(header);
                         }
@@ -698,7 +986,7 @@ impl<'a> Compiled<'a> {
                 }
 
                 if need_to {
-                    builder.set_to(to_mailbox)?;
+                    builder.set_to(rendered.to_mailbox)?;
                 }
 
                 for part in &self.attached {
@@ -708,6 +996,17 @@ impl<'a> Compiled<'a> {
                 Ok(String::from_utf8(builder.build()?.to_message_bytes()?)?)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn expand_for_recip(
+        &self,
+        recip: &Recipient,
+        global_subst: &HashMap<String, Value>,
+    ) -> anyhow::Result<String> {
+        let rendered = self.render_for_recip(recip, global_subst)?;
+        let _mime_build_timer = HTTPINJECT_MIME_BUILD_DURATION.start_timer();
+        self.build_mime(rendered)
     }
 }
 
@@ -749,7 +1048,9 @@ impl InjectV1Request {
     }
 
     async fn compile(&'_ self) -> anyhow::Result<Compiled<'_>> {
-        let engine = TemplateEngine::with_dialect(self.template_dialect.into());
+        let dialect: TemplateDialect = self.template_dialect.into();
+        let _compile_timer = compile_histogram(dialect).start_timer();
+        let engine = TemplateEngine::with_dialect(dialect);
 
         let body = match &self.content {
             Content::Rfc822(text) => CompiledBody::Rfc822(
@@ -891,7 +1192,10 @@ async fn make_message<'a>(
     let recip_addr = EnvelopeAddress::parse(&recip.email)
         .with_context(|| format!("recipient email {}", recip.email))?;
 
-    let generated = compiled.expand_for_recip(recip, &request.substitutions)?;
+    let rendered = compiled.render_for_recip(recip, &request.substitutions)?;
+
+    let _mime_build_timer = HTTPINJECT_MIME_BUILD_DURATION.start_timer();
+    let generated = compiled.build_mime(rendered)?;
 
     // build into a Message
     let id = SpoolId::new();
@@ -1385,8 +1689,11 @@ pub async fn inject_v1(
     auth: AuthInfo,
     ClientIp(peer_address): ClientIp,
     State(app_state): State<AppState>,
-    // Note: Json<> must be last in the param list
-    Json(request): Json<InjectV1Request>,
+    // Note: TimedJson<> must be last in the param list
+    TimedJson {
+        value: request,
+        request_timer: _request_timer,
+    }: TimedJson<InjectV1Request>,
 ) -> Result<Json<InjectV1Response>, AppError> {
     let activity = activity_for_peer("inject_v1", peer_address)?;
 
@@ -1428,7 +1735,9 @@ pub async fn inject_v1(
     let via_address = Some(app_state.local_addr().ip());
     let hostname = Some(app_state.params().hostname.to_string());
 
+    let spawned_at = Instant::now();
     pool.spawn(format!("http inject_v1 for {peer_address:?}"), async move {
+        HTTPINJECT_DISPATCH_WAIT_DURATION.observe(spawned_at.saturating_elapsed().as_secs_f64());
         let result =
             inject_v1_impl(auth, sender, peer_address, request, via_address, hostname).await;
         drop(activity);
@@ -2884,5 +3193,157 @@ Some(
         k9::assert_equal!(cc_mb.name.as_deref(), Some("Static CC"));
         k9::assert_equal!(cc_mb.address.local_part, "static.cc".to_string());
         k9::assert_equal!(cc_mb.address.domain, "example.com".to_string());
+    }
+
+    #[test]
+    fn test_is_json_content_type() {
+        let check = |value: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(CONTENT_TYPE, v.parse().unwrap());
+            }
+            is_json_content_type(&headers)
+        };
+
+        assert!(check(Some("application/json")));
+        assert!(check(Some("application/json; charset=utf-8")));
+        assert!(check(Some("Application/JSON; charset=UTF-8")));
+        assert!(check(Some("application/problem+json")));
+        assert!(check(Some("application/vnd.api+json; charset=utf-8")));
+
+        assert!(!check(None));
+        assert!(!check(Some("text/plain")));
+        assert!(!check(Some("application/cbor")));
+        assert!(!check(Some("application/json+xml")));
+        assert!(!check(Some("application / json")));
+        assert!(!check(Some("application/foo bar+json")));
+    }
+
+    #[tokio::test]
+    async fn test_timed_json_preserves_rejections() {
+        use axum::body::Body;
+        use axum::response::IntoResponse;
+
+        // Valid JSON with charset succeeds.
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(Body::from(r#"{"a": 1}"#))
+            .unwrap();
+        let extracted = TimedJson::<serde_json::Value>::from_request(req, &())
+            .await
+            .unwrap();
+        k9::assert_equal!(extracted.value, serde_json::json!({"a": 1}));
+        drop(extracted.request_timer);
+
+        // Wrong Content-Type returns 415 Unsupported Media Type.
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "text/plain")
+            .body(Body::from(r#"{"a": 1}"#))
+            .unwrap();
+        let err = TimedJson::<serde_json::Value>::from_request(req, &())
+            .await
+            .err()
+            .expect("should reject text/plain");
+        k9::assert_equal!(
+            err.into_response().status(),
+            axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        // Malformed JSON returns 400 Bad Request.
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{not json"))
+            .unwrap();
+        let err = TimedJson::<serde_json::Value>::from_request(req, &())
+            .await
+            .err()
+            .expect("should reject malformed json");
+        k9::assert_equal!(
+            err.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn test_stage_metrics_metadata() {
+        let metadata = kumo_prometheus::export_metadata();
+        let find = |name: &str| {
+            metadata
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("metric {name} missing from metadata"))
+        };
+
+        let req = find("httpinject_request_duration");
+        k9::assert_equal!(req.label_names, Vec::<String>::new());
+        k9::assert_equal!(req.buckets, request_duration_buckets());
+
+        for name in [
+            "httpinject_read_body_duration",
+            "httpinject_parse_duration",
+            "httpinject_dispatch_wait_duration",
+            "httpinject_mime_build_duration",
+        ] {
+            let m = find(name);
+            k9::assert_equal!(m.label_names, Vec::<String>::new());
+            k9::assert_equal!(m.buckets, stage_duration_buckets());
+        }
+
+        for name in ["httpinject_compile_duration", "httpinject_render_duration"] {
+            let m = find(name);
+            k9::assert_equal!(m.label_names, vec!["dialect".to_string()]);
+            k9::assert_equal!(m.buckets, stage_duration_buckets());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stage_metrics_observed_by_dialect() {
+        for (schema_dialect, dialect) in [
+            (TemplateDialectWithSchema::Jinja, TemplateDialect::Jinja),
+            (
+                TemplateDialectWithSchema::Handlebars,
+                TemplateDialect::Handlebars,
+            ),
+            (TemplateDialectWithSchema::Static, TemplateDialect::Static),
+        ] {
+            let compile_before = compile_histogram(dialect).get_sample_count();
+            let render_before = render_histogram(dialect).get_sample_count();
+            let mime_before = HTTPINJECT_MIME_BUILD_DURATION.get_sample_count();
+
+            let mut request = InjectV1Request {
+                envelope_sender: "noreply@example.com".to_string(),
+                recipients: vec![Recipient {
+                    email: "user@example.com".to_string(),
+                    name: Some("Tester".to_string()),
+                    substitutions: HashMap::new(),
+                    metadata: HashMap::new(),
+                }],
+                substitutions: HashMap::new(),
+                content: Content::Builder {
+                    text_body: Some("Hello {{ name }}".to_string()),
+                    amp_html_body: None,
+                    html_body: None,
+                    subject: Some("Hi {{ name }}".to_string()),
+                    from: None,
+                    reply_to: None,
+                    headers: Default::default(),
+                    attachments: vec![],
+                },
+                deferred_spool: true,
+                deferred_generation: false,
+                trace_headers: Default::default(),
+                template_dialect: schema_dialect,
+            };
+
+            request.normalize().unwrap();
+            let compiled = request.compile().await.unwrap();
+            let _ = compiled
+                .expand_for_recip(&request.recipients[0], &request.substitutions)
+                .unwrap();
+
+            assert!(compile_histogram(dialect).get_sample_count() > compile_before);
+            assert!(render_histogram(dialect).get_sample_count() > render_before);
+            assert!(HTTPINJECT_MIME_BUILD_DURATION.get_sample_count() > mime_before);
+        }
     }
 }
