@@ -17,7 +17,8 @@ use parking_lot::FairMutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once};
-use std::time::{Duration, Instant};
+use std::time::{Duration};
+use chrono::TimeDelta;
 use timeq::{PopResult, TimerError};
 use tracing::instrument;
 
@@ -211,7 +212,7 @@ async fn claim_ready(msg: &Message, queue: &QueueHandle) -> anyhow::Result<bool>
     loop {
         let tardiness = {
             let mut members = members.lock();
-            let now = Utc::now();
+            let now = DateTime::now();
             let due = msg.get_due().unwrap_or(now);
 
             // A same-queue rebind can complete after preparation or while
@@ -220,7 +221,7 @@ async fn claim_ready(msg: &Message, queue: &QueueHandle) -> anyhow::Result<bool>
             if recheck_due && due > now {
                 None
             } else if members.remove(msg) {
-                Some((now - due).to_std().unwrap_or(Duration::ZERO))
+                Some(now.signed_duration_since(due).to_std().unwrap_or(Duration::ZERO))
             } else {
                 return Ok(false);
             }
@@ -473,7 +474,7 @@ fn prepare_messages<T>(
     message_and_queue: impl Fn(&T) -> (&Message, Option<&QueueHandle>),
 ) -> (Vec<T>, Instant) {
     let started = Instant::now();
-    let now = Utc::now();
+    let now = DateTime::now();
     let mut wait = Duration::ZERO;
     let mut messages = vec![];
 
@@ -491,7 +492,7 @@ fn prepare_messages<T>(
         };
 
         if let Some(queue) = queue {
-            let delay = (due - now).to_std().unwrap_or(Duration::ZERO);
+            let delay = due.signed_duration_since(now).to_std().unwrap_or(Duration::ZERO);
 
             if delay > SINGLETON_TICK_INTERVAL {
                 if reschedule_v1(msg, queue) {
@@ -502,11 +503,11 @@ fn prepare_messages<T>(
             }
         }
 
-        POP_TARDY.observe((now - due).to_std().unwrap_or(Duration::ZERO).as_secs_f64());
+        POP_TARDY.observe(now.signed_duration_since(due).to_std().unwrap_or(Duration::ZERO).as_secs_f64());
         messages.push(entry);
     }
 
-    (messages, started + wait)
+    (messages, started.saturating_add(wait))
 }
 
 /// This is primarily where separation of implementation occurs.
