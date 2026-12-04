@@ -1,7 +1,10 @@
 use crate::hash::LimitHasher;
+use crate::DKIMError;
 use bstr::ByteSlice;
 use memchr::memmem::Finder;
 use std::sync::LazyLock;
+
+const RELAXED_HASH_BUF_SIZE: usize = 8192;
 
 #[derive(PartialEq, Clone, Debug, Copy)]
 pub enum Type {
@@ -17,7 +20,11 @@ impl Type {
         }
     }
 
-    pub(crate) fn canon_body(&self, body: &[u8], hasher: &mut LimitHasher) {
+    pub(crate) fn canon_body(
+        &self,
+        body: &[u8],
+        hasher: &mut LimitHasher,
+    ) -> Result<(), DKIMError> {
         match self {
             Self::Simple => body_simple(body, hasher),
             Self::Relaxed => body_relaxed(body, hasher),
@@ -45,9 +52,62 @@ fn do_body_simple(mut body: &[u8]) -> &[u8] {
 }
 
 /// Canonicalize body using the simple canonicalization algorithm.
-fn body_simple(body: &[u8], hasher: &mut LimitHasher) {
+fn body_simple(body: &[u8], hasher: &mut LimitHasher) -> Result<(), DKIMError> {
     let body = do_body_simple(body);
-    hasher.hash(body);
+    hasher.hash(body)
+}
+
+/// Stack-buffered adapter over [`LimitHasher`] to avoid invoking the
+/// underlying digest update per word/space during relaxed canonicalization.
+struct BufferedLimitHasher<'a> {
+    hasher: &'a mut LimitHasher,
+    buf: [u8; RELAXED_HASH_BUF_SIZE],
+    pos: usize,
+}
+
+impl<'a> BufferedLimitHasher<'a> {
+    fn new(hasher: &'a mut LimitHasher) -> Self {
+        Self {
+            hasher,
+            buf: [0u8; RELAXED_HASH_BUF_SIZE],
+            pos: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.hasher.is_full()
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), DKIMError> {
+        if bytes.is_empty() || self.hasher.is_full() {
+            return Ok(());
+        }
+        if bytes.len() <= RELAXED_HASH_BUF_SIZE - self.pos {
+            self.buf[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
+            self.pos += bytes.len();
+            return Ok(());
+        }
+        self.flush()?;
+        if self.hasher.is_full() {
+            return Ok(());
+        }
+        if bytes.len() >= RELAXED_HASH_BUF_SIZE {
+            self.hasher.hash(bytes)?;
+        } else {
+            self.buf[..bytes.len()].copy_from_slice(bytes);
+            self.pos = bytes.len();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DKIMError> {
+        if self.pos > 0 {
+            let n = self.pos;
+            self.pos = 0;
+            self.hasher.hash(&self.buf[..n])?;
+        }
+        Ok(())
+    }
 }
 
 /// Helper for iterating lines using memmem
@@ -98,10 +158,15 @@ fn iter_lines(haystack: &'_ [u8]) -> IterLines<'_> {
 /// Canonicalize a body using the relaxed canonicalization algorithm from
 /// RFC 6376 section 3.4.4.
 /// https://datatracker.ietf.org/doc/html/rfc6376#section-3.4.4
-fn body_relaxed(body: &[u8], hasher: &mut LimitHasher) {
+fn body_relaxed(body: &[u8], hasher: &mut LimitHasher) -> Result<(), DKIMError> {
+    let mut buf = BufferedLimitHasher::new(hasher);
     let mut pending_empty_lines = 0usize;
 
     for mut line in iter_lines(body) {
+        if buf.is_full() {
+            break;
+        }
+
         // Ignore all whitespace at the end of the line
         line = trim_ws_end(line);
 
@@ -114,33 +179,51 @@ fn body_relaxed(body: &[u8], hasher: &mut LimitHasher) {
         }
 
         for _ in 0..pending_empty_lines {
-            hasher.hash(b"\r\n");
+            buf.push(b"\r\n")?;
+            if buf.is_full() {
+                break;
+            }
         }
         pending_empty_lines = 0;
 
-        let mut prior = 0;
         // Reduce all sequences of WSP within a line to a single SP character.
-        for idx in memchr::memchr2_iter(b' ', b'\t', line) {
-            if prior > 0 && idx == prior {
-                // Part of a run; ignore this one
-                prior = idx + 1;
+        // Single SP characters not adjacent to another SP/HTAB are already
+        // canonical, so keep extending the current slice instead of splitting
+        // on every word boundary.
+        let mut emit_start = 0;
+        let mut scan = 0;
+        while let Some(rel) = memchr::memchr2(b' ', b'\t', &line[scan..]) {
+            let idx = scan + rel;
+            let b = line[idx];
+            let next = idx + 1;
+            if b == b' ' && (next >= line.len() || (line[next] != b' ' && line[next] != b'\t')) {
+                scan = next;
                 continue;
             }
 
-            // Found a new run of space(s).
-            // Emit the bytes ahead of this one
-            hasher.hash(&line[prior..idx]);
-            // and emit the canonical space
-            hasher.hash(b" ");
+            if b == b' ' {
+                // Include this single SP in the slice and drop the rest of the run.
+                buf.push(&line[emit_start..=idx])?;
+            } else {
+                // Tab: emit bytes before it, then canonical SP.
+                buf.push(&line[emit_start..idx])?;
+                buf.push(b" ")?;
+            }
 
-            prior = idx + 1;
+            let mut run_end = next;
+            while run_end < line.len() && (line[run_end] == b' ' || line[run_end] == b'\t') {
+                run_end += 1;
+            }
+            emit_start = run_end;
+            scan = run_end;
         }
-        // and emit the remainder
-        hasher.hash(&line[prior..]);
 
-        // and canonical newline
-        hasher.hash(b"\r\n");
+        // Emit the remainder of the line and canonical CRLF
+        buf.push(&line[emit_start..])?;
+        buf.push(b"\r\n")?;
     }
+
+    buf.flush()
 }
 
 // https://datatracker.ietf.org/doc/html/rfc6376#section-3.4.1
@@ -236,8 +319,8 @@ mod tests {
             limit,
             hashed: 0,
         };
-        super::body_relaxed(data, &mut hasher);
-        hasher.finalize_bytes()
+        super::body_relaxed(data, &mut hasher).unwrap();
+        hasher.finalize_bytes().unwrap()
     }
 
     /// A deliberately non-streaming implementation of RFC 6376 section
@@ -302,8 +385,8 @@ mod tests {
             limit: usize::MAX,
             hashed: 0,
         };
-        super::body_simple(data, &mut hasher);
-        hasher.finalize_bytes()
+        super::body_simple(data, &mut hasher).unwrap();
+        hasher.finalize_bytes().unwrap()
     }
 
     #[test]
@@ -374,6 +457,46 @@ mod tests {
             assert_eq!(
                 body_relaxed_with_limit(body, limit),
                 &canonical[..limit.min(canonical.len())],
+                "limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonicalize_body_relaxed_buffer_boundaries_and_long_lines() {
+        // Exercise stack buffer flush boundaries (8 KiB) with single spaces,
+        // tabs, multi-WSP runs, blank lines, and lines longer than the buffer.
+        let mut body = Vec::new();
+        let long_line = format!(
+            "{}   \t  {}  \r\n",
+            "x".repeat(RELAXED_HASH_BUF_SIZE + 123),
+            "y".repeat(200)
+        );
+        body.extend_from_slice(long_line.as_bytes());
+        for i in 0..300 {
+            if i % 17 == 0 {
+                body.extend_from_slice(b" \t \r\n");
+            }
+            let line = format!("row {i}  \t  single space ok\ttrailing  \r\n");
+            body.extend_from_slice(line.as_bytes());
+        }
+        body.extend_from_slice(b"\r\n \t\r\n");
+
+        let expected = reference_body_relaxed(&body);
+        assert_eq!(body_relaxed(&body), expected);
+
+        for limit in [
+            0,
+            1,
+            RELAXED_HASH_BUF_SIZE - 1,
+            RELAXED_HASH_BUF_SIZE,
+            RELAXED_HASH_BUF_SIZE + 1,
+            expected.len().saturating_sub(1),
+            expected.len(),
+        ] {
+            assert_eq!(
+                body_relaxed_with_limit(&body, limit),
+                &expected[..limit.min(expected.len())],
                 "limit={limit}"
             );
         }

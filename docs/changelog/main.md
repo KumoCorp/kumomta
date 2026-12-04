@@ -73,6 +73,12 @@
 
 ## Other Changes and Enhancements
 
+ * DKIM body and header hashing now uses OpenSSL's hardware-accelerated
+   SHA-256/SHA-1 digest implementation (already linked for RSA signing)
+   and stack-buffered relaxed body canonicalization, significantly reducing
+   DKIM signing CPU overhead—especially on ARM64 where the pure-Rust `sha2`
+   crate previously fell back to software SHA-256.
+
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new
    [selection_strategy](../reference/kumo/make_egress_pool/selection_strategy.md)
