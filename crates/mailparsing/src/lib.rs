@@ -7,6 +7,7 @@ mod headermap;
 mod mimepart;
 mod normalize;
 mod parsed_header;
+mod qp;
 mod rfc5322_parser;
 mod strings;
 mod zone_offsets;

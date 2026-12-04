@@ -4781,6 +4781,7 @@ dependencies = [
  "bstr",
  "charset-normalizer-rs",
  "chrono",
+ "criterion",
  "data-encoding",
  "data-encoding-macro",
  "k9",
