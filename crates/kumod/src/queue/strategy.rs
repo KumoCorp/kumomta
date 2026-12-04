@@ -369,7 +369,7 @@ mod test {
                     .into_boxed_slice(),
             ),
         )
-            .unwrap();
+        .unwrap();
 
         let due = msg
             .delay_by(kumo_chrono_helper::seconds(-30).unwrap())

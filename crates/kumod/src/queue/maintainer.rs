@@ -482,7 +482,7 @@ async fn reinsert_messages(messages: impl IntoIterator<Item = (Message, Option<Q
 
             Ok(())
         }
-            .await;
+        .await;
 
         if dispatch_by_queue {
             result.expect("impossible queue strategy");
