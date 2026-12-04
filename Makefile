@@ -51,7 +51,7 @@ macro-kumod:
 	RUSTFLAGS="-Z macro-backtrace --cfg tokio_unstable" cargo +nightly check -p kumod
 
 clippy:
-	cargo clippy
+	cargo clippy --workspace --all-targets
 
 fmt:
 	cargo +nightly fmt
