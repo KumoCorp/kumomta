@@ -7,7 +7,7 @@ async fn http_liveness_kumod() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .get(&format!(
+        .get(format!(
             "http://{}/api/check-liveness/v1",
             daemon.sink.listener("http")
         ))
@@ -34,10 +34,7 @@ async fn http_liveness_tsa() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .get(&format!(
-            "http://{}/tsa/status",
-            daemon.tsa.listener("http")
-        ))
+        .get(format!("http://{}/tsa/status", daemon.tsa.listener("http")))
         .send()
         .await?;
 

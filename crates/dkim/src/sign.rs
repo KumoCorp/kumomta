@@ -341,7 +341,6 @@ impl Signer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use std::fs;
 
     #[test]
@@ -355,7 +354,9 @@ Hello Alice
         let email = ParsedEmail::parse(raw_email).unwrap();
 
         let private_key = DkimPrivateKey::rsa_key_file("./test/keys/2022.private").unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
@@ -363,7 +364,7 @@ Hello Alice
             .with_private_key(private_key)
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time.into())
+            .with_time(time)
             .with_over_signing(true)
             .build()
             .unwrap();
@@ -395,7 +396,9 @@ Hello Alice
         let email = ParsedEmail::parse(raw_email).unwrap();
 
         let private_key = DkimPrivateKey::rsa_key_file("./test/keys/2022.private").unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
@@ -403,7 +406,7 @@ Hello Alice
             .with_private_key(private_key)
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time.into())
+            .with_time(time)
             .build()
             .unwrap();
         let header = signer.sign(&email).unwrap();
@@ -436,7 +439,9 @@ Hello Alice
         let data = std::fs::read("./test/keys/2022.private").unwrap();
         let pkey = openssl::rsa::Rsa::private_key_from_pem(&data).unwrap();
 
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers([
@@ -450,7 +455,7 @@ Hello Alice
             .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey))
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time.into())
+            .with_time(time)
             .build()
             .unwrap();
         let header = signer.sign(&email).unwrap();
@@ -493,9 +498,9 @@ Joe."#
         key_bytes.copy_from_slice(&file_decoded);
         let secret_key = ed25519_dalek::SigningKey::from_bytes(&key_bytes);
 
-        let time = chrono::Utc
-            .with_ymd_and_hms(2018, 6, 10, 13, 38, 29)
-            .unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2018, 6, 10, 13, 38, 29)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers([
@@ -514,7 +519,7 @@ Joe."#
             .with_header_canonicalization(canonicalization::Type::Relaxed)
             .with_selector("brisbane")
             .with_signing_domain("football.example.com")
-            .with_time(time.into())
+            .with_time(time)
             .build()
             .unwrap();
         let header = signer.sign(&email).unwrap();

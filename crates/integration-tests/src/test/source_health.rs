@@ -28,7 +28,7 @@ async fn source_health_unplumbed_suspends() -> anyhow::Result<()> {
                 m.name().as_str() == "egress_source_health_suspended"
                     && m.label_is("reason", "Unplumbed")
             },
-            |values| values.iter().any(|v| *v == 1.0),
+            |values| values.contains(&1.0),
         )
         .await
         .context("egress_source_health_suspended{reason=Unplumbed} should reach 1")?;
@@ -72,7 +72,7 @@ async fn source_health_proxy_suspends() -> anyhow::Result<()> {
                 m.name().as_str() == "egress_source_health_suspended"
                     && m.label_is("reason", "ProxyUnhealthy")
             },
-            |values| values.iter().any(|v| *v == 1.0),
+            |values| values.contains(&1.0),
         )
         .await
         .context("egress_source_health_suspended{reason=ProxyUnhealthy} should reach 1")?;
@@ -116,7 +116,7 @@ async fn source_health_other_pool_member_still_delivers() -> anyhow::Result<()> 
             |m| {
                 m.name().as_str() == "egress_source_health_suspended" && m.label_is("source", "bad")
             },
-            |values| values.iter().any(|v| *v == 1.0),
+            |values| values.contains(&1.0),
         )
         .await
         .context("bad source should be auto-suspended")?;

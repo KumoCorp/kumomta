@@ -318,12 +318,12 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn datetime_rfc2822_obsolete_utc_zone() {
         // Amazon SES emits dates with the non-standard alphabetic zone "UTC".
-        let expected: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 7, 2, 18, 55, 38).unwrap().into();
+        let expected: DateTime<Utc> =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&Utc, 2026, 7, 2, 18, 55, 38).unwrap();
 
         let parsed: DateTime<Utc> = "Thu, 02 Jul 26 18:55:38 UTC"
             .parse::<DateTimeRfc2822>()

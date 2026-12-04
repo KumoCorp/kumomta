@@ -16,7 +16,7 @@ async fn mx_list_lookup_error_keeps_healthy_alternatives() -> anyhow::Result<()>
         .policy_file("source-mxlist.lua")
         .env(
             "KUMOD_TEST_DNS_TIMEOUT_SERVER",
-            &dns_server.local_addr()?.to_string(),
+            dns_server.local_addr()?.to_string(),
         )
         .start()
         .await?;

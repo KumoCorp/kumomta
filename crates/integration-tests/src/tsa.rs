@@ -75,7 +75,7 @@ impl TsaDaemon {
             }
         }
 
-        let stdout_prefix = format!("{} stdout", &args.policy_file);
+        let stdout_prefix = format!("{} stdout", args.policy_file);
         tokio::spawn(async move {
             copy_stream_with_line_prefix(&stdout_prefix, &mut stdout, &mut tokio::io::stderr())
                 .await
@@ -109,7 +109,7 @@ impl TsaDaemon {
         }
 
         // Now just pipe the output through to the test harness
-        let stderr_prefix = format!("{} stderr", &args.policy_file);
+        let stderr_prefix = format!("{} stderr", args.policy_file);
         tokio::spawn(async move {
             copy_stream_with_line_prefix(&stderr_prefix, &mut stderr, &mut tokio::io::stderr())
                 .await

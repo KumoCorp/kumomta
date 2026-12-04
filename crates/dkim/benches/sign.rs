@@ -1,4 +1,3 @@
-use chrono::TimeZone;
 use criterion::{criterion_group, criterion_main, Criterion, SamplingMode, Throughput};
 use kumo_dkim::canonicalization::Type;
 use kumo_dkim::{DkimPrivateKey, ParsedEmail, SignerBuilder};
@@ -57,7 +56,9 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     for canon in [Type::Simple, Type::Relaxed] {
         let data = std::fs::read("./test/keys/2022.private").unwrap();
         let pkey = openssl::rsa::Rsa::private_key_from_pem(&data).unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
@@ -67,7 +68,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
             .with_private_key(DkimPrivateKey::OpenSSLRsa(pkey))
             .with_selector("s20")
             .with_signing_domain("example.com")
-            .with_time(time.into())
+            .with_time(time)
             .build()
             .unwrap();
 

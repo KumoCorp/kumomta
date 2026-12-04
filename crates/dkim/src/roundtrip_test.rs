@@ -1,7 +1,6 @@
 #![cfg(test)]
 
 use crate::{verify_email_with_resolver, DkimPrivateKey, ParsedEmail, SignerBuilder};
-use chrono::TimeZone;
 use dns_resolver::{Resolver, TestResolver};
 use mailparsing::AuthenticationResult;
 
@@ -20,7 +19,8 @@ pub(crate) fn load_rsa_key() -> DkimPrivateKey {
 
 fn sign(domain: &str, raw_email: &str) -> String {
     let email = ParsedEmail::parse(raw_email).unwrap();
-    let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+    let time =
+        kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1).unwrap();
 
     let signer = SignerBuilder::new()
         .with_signed_headers(["From", "Subject"])
@@ -28,7 +28,7 @@ fn sign(domain: &str, raw_email: &str) -> String {
         .with_private_key(load_rsa_key())
         .with_selector("2022")
         .with_signing_domain(domain)
-        .with_time(time.into())
+        .with_time(time)
         .build()
         .unwrap();
     let header = signer.sign(&email).unwrap();
@@ -39,7 +39,7 @@ fn sign(domain: &str, raw_email: &str) -> String {
         .with_private_key(load_rsa_key())
         .with_selector("2022")
         .with_signing_domain(format!("not.{domain}"))
-        .with_time(time.into())
+        .with_time(time)
         .build()
         .unwrap();
     let header2 = signer.sign(&email).unwrap();
@@ -50,7 +50,7 @@ fn sign(domain: &str, raw_email: &str) -> String {
         .with_private_key(load_rsa_key())
         .with_selector("bogus-selector")
         .with_signing_domain(domain)
-        .with_time(time.into())
+        .with_time(time)
         .build()
         .unwrap();
     let header3 = signer.sign(&email).unwrap();

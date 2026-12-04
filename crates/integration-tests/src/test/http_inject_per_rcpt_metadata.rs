@@ -199,7 +199,7 @@ async fn absent_metadata_is_not_in_logs() -> anyhow::Result<()> {
         .context("no Delivery log record found")?;
 
     assert!(
-        delivery.meta.get("extra").is_none(),
+        !delivery.meta.contains_key("extra"),
         "`extra` must be absent when no metadata was supplied"
     );
 

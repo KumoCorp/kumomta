@@ -43,7 +43,7 @@ async fn http_inject_compression_gzip() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .post(&format!(
+        .post(format!(
             "http://{}/api/inject/v1",
             daemon.source.listener("http")
         ))
@@ -129,7 +129,7 @@ async fn http_inject_compression_deflate() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .post(&format!(
+        .post(format!(
             "http://{}/api/inject/v1",
             daemon.source.listener("http")
         ))
@@ -173,7 +173,7 @@ async fn http_inject_uncompressed_backward_compatibility() -> anyhow::Result<()>
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .post(&format!(
+        .post(format!(
             "http://{}/api/inject/v1",
             daemon.source.listener("http")
         ))
@@ -211,7 +211,7 @@ async fn http_inject_unsupported_compression() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .post(&format!(
+        .post(format!(
             "http://{}/api/inject/v1",
             daemon.source.listener("http")
         ))

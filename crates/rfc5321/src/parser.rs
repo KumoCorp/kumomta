@@ -3786,7 +3786,7 @@ Ok(
             domain: Domain::DomainName("example.com".parse().unwrap()),
         };
         let path: MailPath = original.clone().into();
-        let mailbox: Mailbox = path.mailbox.into();
+        let mailbox: Mailbox = path.mailbox;
         k9::assert_equal!(original.local_part(), mailbox.local_part());
         k9::assert_equal!(original.domain, mailbox.domain);
     }

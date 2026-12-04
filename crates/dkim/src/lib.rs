@@ -465,20 +465,20 @@ b=dzdVyOfAKCdLXdJOc9G2q8LoXSlEniSbav+yuU4zGeeruD00lszZ
 
     #[test]
     fn test_validate_header_expired_in_drift() {
-        let mut now = kumo_chrono_helper::DateTime::now().naive_utc();
-        now -= chrono::Duration::try_seconds(1).expect("1 second to be valid");
+        let now =
+            kumo_chrono_helper::DateTime::now().saturating_sub(std::time::Duration::from_secs(1));
 
-        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.and_utc().timestamp());
+        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.timestamp());
 
         assert!(DKIMHeader::parse(&header).is_ok());
     }
 
     #[test]
     fn test_validate_header_expired() {
-        let mut now = kumo_chrono_helper::DateTime::now().naive_utc();
-        now -= chrono::Duration::try_hours(3).expect("3 hours to be legit");
+        let now = kumo_chrono_helper::DateTime::now()
+            .saturating_sub(std::time::Duration::from_secs(3 * 60 * 60));
 
-        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.and_utc().timestamp());
+        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.timestamp());
 
         assert_eq!(
             DKIMHeader::parse(&header).unwrap_err(),
@@ -613,7 +613,7 @@ b=dzdVyOfAKCdLXdJOc9G2q8LoXSlEniSbav+yuU4zGeeruD00lszZ
             result.props.get("header.x").unwrap().to_str().unwrap(),
             x_value
         );
-        assert!(result.props.get("header.b").is_none());
+        assert!(!result.props.contains_key("header.b"));
     }
 
     #[tokio::test]

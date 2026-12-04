@@ -94,36 +94,36 @@ mod tests {
     #[test]
     fn suffix_is_known_known() {
         let n = normalize_domain("www.example.com");
-        assert_eq!(suffix_is_known(&n), true);
+        assert!(suffix_is_known(&n));
     }
 
     #[test]
     fn suffix_is_known_unknown_fallback() {
         let n = normalize_domain("domain.invalid");
-        assert_eq!(suffix_is_known(&n), false);
+        assert!(!suffix_is_known(&n));
     }
 
     #[test]
     fn suffix_is_known_empty() {
         let n = normalize_domain("");
-        assert_eq!(suffix_is_known(&n), false);
+        assert!(!suffix_is_known(&n));
     }
 
     #[test]
     fn domain_is_known_known() {
         let n = normalize_domain("www.example.com");
-        assert_eq!(domain_is_known(&n), true);
+        assert!(domain_is_known(&n));
     }
 
     #[test]
     fn domain_is_known_unknown_fallback() {
         let n = normalize_domain("domain.invalid");
-        assert_eq!(domain_is_known(&n), false);
+        assert!(!domain_is_known(&n));
     }
 
     #[test]
     fn domain_is_known_empty() {
         let n = normalize_domain("");
-        assert_eq!(domain_is_known(&n), false);
+        assert!(!domain_is_known(&n));
     }
 }

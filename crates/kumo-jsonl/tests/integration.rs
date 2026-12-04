@@ -1134,17 +1134,15 @@ async fn test_filtered_consumer_advances_checkpoint() {
     // new records.
     let timeout = tokio::time::sleep(Duration::from_millis(500));
     tokio::pin!(timeout);
-    loop {
-        tokio::select! {
-            b = tailer.next() => match b {
-                Some(Ok(batches)) => {
-                    panic!("unexpected batch from filter-all consumer: {} batches", batches.len())
-                }
-                Some(Err(e)) => panic!("unexpected error: {e}"),
-                None => break,
-            },
-            _ = &mut timeout => break,
-        }
+    tokio::select! {
+        b = tailer.next() => match b {
+            Some(Ok(batches)) => {
+                panic!("unexpected batch from filter-all consumer: {} batches", batches.len())
+            }
+            Some(Err(e)) => panic!("unexpected error: {e}"),
+            None => {}
+        },
+        _ = &mut timeout => {}
     }
     tailer.as_mut().close();
 
@@ -1336,15 +1334,13 @@ async fn test_filtered_flush_does_not_regress_ahead_consumer() {
     // Let the tailer scan to the end of the open segment and flush.
     let timeout = tokio::time::sleep(Duration::from_millis(500));
     tokio::pin!(timeout);
-    loop {
-        tokio::select! {
-            b = tailer.next() => match b {
-                Some(Ok(batches)) => panic!("unexpected batch: {} batches", batches.len()),
-                Some(Err(e)) => panic!("unexpected error: {e}"),
-                None => break,
-            },
-            _ = &mut timeout => break,
-        }
+    tokio::select! {
+        b = tailer.next() => match b {
+            Some(Ok(batches)) => panic!("unexpected batch: {} batches", batches.len()),
+            Some(Err(e)) => panic!("unexpected error: {e}"),
+            None => {}
+        },
+        _ = &mut timeout => {}
     }
     tailer.as_mut().close();
 
