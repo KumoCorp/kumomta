@@ -151,7 +151,6 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use anyhow::Result;
-    use hex;
 
     mod ecb_tests {
         use super::*;

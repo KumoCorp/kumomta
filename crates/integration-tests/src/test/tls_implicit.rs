@@ -59,7 +59,7 @@ async fn tls_implicit() -> anyhow::Result<()> {
         .unwrap()
         .as_unstructured()
         .unwrap();
-    assert!(trace.contains_str(&format!(
+    assert!(trace.contains_str(format!(
         "with ESMTPS ({}:{})",
         reception.tls_protocol_version.as_ref().unwrap(),
         reception.tls_cipher.as_ref().unwrap()

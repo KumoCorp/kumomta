@@ -216,7 +216,7 @@ mod test {
         let derived = id.derive_new_with_cloned_timestamp();
         assert_ne!(id, derived);
 
-        let delta = derived.created().signed_duration_since(&id.created()).abs();
+        let delta = derived.created().signed_duration_since(id.created()).abs();
         assert!(
             delta < Duration::seconds(1),
             "derived timestamp {} should be close to source {}, delta {delta:?}",

@@ -1525,8 +1525,6 @@ Report {
 
     #[test]
     fn generate_bounce_far_future_created() {
-        use chrono::TimeZone;
-
         let params = ReportGenerationParams {
             reporting_mta: RemoteMta {
                 mta_type: "dns".to_string(),
@@ -1542,10 +1540,9 @@ Report {
         // Generating the report must not panic. The date renders with all of
         // its digits in both the Arrival-Date header and the prose.
         let mut log = make_bounce();
-        log.created = chrono::Utc
-            .with_ymd_and_hms(60123, 1, 1, 0, 0, 0)
-            .unwrap()
-            .into();
+        log.created =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 60123, 1, 1, 0, 0, 0)
+                .unwrap();
 
         let report_msg = Report::generate(&params, None, &log).unwrap().unwrap();
         let report_eml = BString::from(report_msg.to_message_bytes().unwrap());

@@ -2733,13 +2733,13 @@ Body\r
         assert_eq!(ct(&root), "multipart/mixed");
 
         // Structure check: root should have 1 part (multipart/related)
-        let [related_part] = &root.child_parts()[..] else {
+        let [related_part] = root.child_parts() else {
             panic!("root must have one child")
         };
         assert_eq!(ct(related_part), "multipart/related");
 
         // multipart/related should have 2 parts (text/html and image)
-        let [html_part, image_part] = &related_part.child_parts()[..] else {
+        let [html_part, image_part] = related_part.child_parts() else {
             panic!("related part must have two children")
         };
 

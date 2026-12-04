@@ -427,11 +427,11 @@ impl DaemonWithMaildir {
     }
 
     pub async fn trace_server(&self) -> anyhow::Result<ServerTracer> {
-        return Ok(self.source.trace_server().await?);
+        return self.source.trace_server().await;
     }
 
     pub async fn trace_sink(&self) -> anyhow::Result<ServerTracer> {
-        return Ok(self.sink.trace_server().await?);
+        return self.sink.trace_server().await;
     }
 
     pub async fn kcli_json<R: for<'a> serde::Deserialize<'a>>(
@@ -662,7 +662,7 @@ impl KumoDaemon {
             }
         }
 
-        let stdout_prefix = format!("{} stdout", &args.policy_file);
+        let stdout_prefix = format!("{} stdout", args.policy_file);
         tokio::spawn(async move {
             copy_stream_with_line_prefix(&stdout_prefix, &mut stdout, &mut tokio::io::stderr())
                 .await
@@ -696,7 +696,7 @@ impl KumoDaemon {
         }
 
         // Now just pipe the output through to the test harness
-        let stderr_prefix = format!("{} stderr", &args.policy_file);
+        let stderr_prefix = format!("{} stderr", args.policy_file);
         tokio::spawn(async move {
             copy_stream_with_line_prefix(&stderr_prefix, &mut stderr, &mut tokio::io::stderr())
                 .await

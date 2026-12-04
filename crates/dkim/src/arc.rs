@@ -476,7 +476,7 @@ mod test {
     use super::*;
     use crate::roundtrip_test::{load_rsa_key, TEST_ZONE};
     use crate::SignerBuilder;
-    use chrono::{TimeZone, Utc};
+    use chrono::Utc;
     use dns_resolver::TestResolver;
     use kumo_chrono_helper::DateTime;
 
@@ -523,7 +523,7 @@ mod test {
     }
 
     fn fixed_time() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap().into()
+        kumo_chrono_helper::DateTime::with_ymd_and_hms(&Utc, 2021, 1, 1, 0, 0, 1).unwrap()
     }
 
     #[tokio::test]

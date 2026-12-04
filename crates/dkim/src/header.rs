@@ -499,12 +499,12 @@ v=2;\r
 
     #[test]
     fn test_dkim_header_builder_time() {
-        use chrono::TimeZone;
-
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let header = TaggedHeaderBuilder::new()
-            .set_time(time.into())
+            .set_time(time)
             .set_expiry(chrono::Duration::try_hours(3).expect("3 hours ok"))
             .unwrap()
             .build();

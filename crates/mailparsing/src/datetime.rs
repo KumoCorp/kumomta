@@ -184,6 +184,10 @@ mod test {
         let utc = FixedOffset::east_opt(0).unwrap();
         let east = FixedOffset::east_opt(2 * 3600).unwrap();
         let west = FixedOffset::west_opt(5 * 3600).unwrap();
+        // These samples are built with raw chrono so `to_rfc2822` below can
+        // produce the reference output to compare against. The panic-free
+        // wrapper doesn't expose it.
+        #[allow(clippy::disallowed_methods)]
         let samples = [
             east.with_ymd_and_hms(2003, 7, 1, 10, 52, 37).unwrap(),
             utc.with_ymd_and_hms(2026, 7, 2, 18, 55, 38).unwrap(),
@@ -203,18 +207,24 @@ mod test {
     fn format_far_future_year_keeps_all_digits() {
         // A year past 9999 has no four-digit RFC 2822 form. chrono panics on it;
         // ours renders every digit rather than fail.
-        let far_future = chrono::Utc.with_ymd_and_hms(60123, 1, 1, 0, 0, 0).unwrap();
+        let far_future: DateTime<FixedOffset> =
+            DateTime::with_ymd_and_hms(&chrono::Utc, 60123, 1, 1, 0, 0, 0)
+                .unwrap()
+                .into();
         k9::assert_equal!(
-            format_rfc2822_date(far_future.into()),
+            format_rfc2822_date(far_future),
             "Fri, 1 Jan 60123 00:00:00 +0000"
         );
     }
 
     #[test]
     fn format_negative_year_clamps_to_zero() {
-        let ancient = chrono::Utc.with_ymd_and_hms(-44, 3, 15, 12, 0, 0).unwrap();
+        let ancient: DateTime<FixedOffset> =
+            DateTime::with_ymd_and_hms(&chrono::Utc, -44, 3, 15, 12, 0, 0)
+                .unwrap()
+                .into();
         k9::assert_equal!(
-            format_rfc2822_date(ancient.into()),
+            format_rfc2822_date(ancient),
             "Thu, 15 Mar 0000 12:00:00 +0000"
         );
     }
