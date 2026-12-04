@@ -427,3 +427,7 @@
    compiled `queues.toml` domain map from such a cache for every received
    message. In practical terms, that meant that the maximum ingress rate
    possible would fall as the size of `queues.toml` increased.
+
+ * `mailparsing`: adjacent RFC 2047 encoded-words in address display names and
+   other phrases no longer have a spurious ASCII space inserted between them
+   when separated only by linear whitespace, matching RFC 2047 section 6.2.
