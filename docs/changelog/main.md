@@ -209,6 +209,10 @@
    resolving the configuration for a new scheduled queue from roughly 240us
    to roughly 10us.
 
+ * New [kumo.get_scheduled_queue_size](../reference/kumo/get_scheduled_queue_size.md)
+   returns the number of messages in a scheduled queue, so that policy can
+   defer reception when the destination queue is already deep.
+
 ## Fixes
 
  * When

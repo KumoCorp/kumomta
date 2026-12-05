@@ -420,6 +420,15 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     )?;
 
     kumo_mod.set(
+        "get_scheduled_queue_size",
+        lua.create_function(|_lua, queue_name: String| {
+            // Use get_opt rather than resolve: asking about a queue must not
+            // create it (and run get_queue_config) as a side effect.
+            Ok(QueueManager::get_opt(&queue_name).map(|queue| queue.queue_len()))
+        })?,
+    )?;
+
+    kumo_mod.set(
         "apply_supplemental_trace_header",
         lua.create_async_function(
             |lua, (message, params): (Message, Option<mlua::Value>)| async move {
