@@ -823,7 +823,7 @@ MailboxList(
     [
         Mailbox {
             name: Some(
-                "انتشارات جم ال",
+                "انتشارات جمال",
             ),
             address: AddrSpec {
                 local_part: "noreply",
