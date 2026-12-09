@@ -73,6 +73,11 @@
 
 ## Other Changes and Enhancements
 
+ * Improved `MimePart::new_text` / `new_html` performance in `mailparsing` by
+   replacing the byte-by-byte quoted-printable encoder with a single-pass
+   SWAR-accelerated encoder that tracks modification, ASCII status, and base64
+   size thresholds in one pass without redundant UTF-8 re-validation.
+
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new
    [selection_strategy](../reference/kumo/make_egress_pool/selection_strategy.md)

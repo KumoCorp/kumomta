@@ -792,42 +792,48 @@ impl<'a> MimePart<'a> {
     /// unless it is smaller to represent the text in base64
     pub fn new_text(content_type: impl AsRef<[u8]>, content: impl AsRef<BStr>) -> Result<Self> {
         let content = content.as_ref();
-        // We'll probably use qp, so speculatively do the work
-        let qp_encoded = quoted_printable::encode(content);
+        let base64_len = BASE64_RFC2045.encode_len(content.len());
 
-        let (mut encoded, encoding) = if qp_encoded == content {
-            (qp_encoded, None)
-        } else if qp_encoded.len() <= BASE64_RFC2045.encode_len(content.len()) {
-            (qp_encoded, Some("quoted-printable"))
-        } else {
-            // Turns out base64 will be smaller; perhaps the content
-            // is dominated by non-ASCII text?
-            (BASE64_RFC2045.encode(content).into_bytes(), Some("base64"))
-        };
+        let (mut bytes, encoding, is_ascii) =
+            match crate::qp::encode_quoted_printable(content, Some(base64_len)) {
+                crate::qp::QpEncodeResult::Encoded {
+                    encoded,
+                    modified,
+                    is_ascii,
+                } => (
+                    encoded,
+                    if modified {
+                        Some("quoted-printable")
+                    } else {
+                        None
+                    },
+                    is_ascii,
+                ),
+                crate::qp::QpEncodeResult::ExceedsMaxLen { is_ascii } => {
+                    // Turns out base64 will be smaller; perhaps the content
+                    // is dominated by non-ASCII text?
+                    (
+                        BASE64_RFC2045.encode(content).into_bytes(),
+                        Some("base64"),
+                        is_ascii,
+                    )
+                }
+            };
 
-        if !encoded.ends_with(b"\r\n") {
-            encoded.extend_from_slice(b"\r\n");
+        if !bytes.ends_with(b"\r\n") {
+            bytes.extend_from_slice(b"\r\n");
         }
         let mut headers = HeaderMap::default();
 
         let mut ct = MimeParameters::new(content_type);
-        ct.set(
-            "charset",
-            if content.is_ascii() {
-                "us-ascii"
-            } else {
-                "utf-8"
-            },
-        );
+        ct.set("charset", if is_ascii { "us-ascii" } else { "utf-8" });
         headers.set_content_type(ct)?;
 
         if let Some(encoding) = encoding {
             headers.set_content_transfer_encoding(MimeParameters::new(encoding))?;
         }
 
-        let body_len = encoded.len();
-        let bytes =
-            String::from_utf8(encoded).expect("transfer encoder to produce valid ASCII output");
+        let body_len = bytes.len();
 
         Ok(Self {
             bytes: bytes.into(),
