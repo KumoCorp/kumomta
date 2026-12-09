@@ -15,6 +15,6 @@ pub use decompress::DEFAULT_MAX_LINE_SIZE;
 pub use registry::{active_writer_locations, WriterLocation};
 pub use tailer::{
     CloseHandle, ConsumerConfig, LogTailer, LogTailerConfig, MultiConsumerTailer,
-    MultiConsumerTailerConfig,
+    MultiConsumerTailerConfig, RecordFilter,
 };
 pub use writer::{LogWriter, LogWriterConfig};

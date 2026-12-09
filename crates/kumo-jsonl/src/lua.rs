@@ -1,9 +1,9 @@
 use crate::{
     CloseHandle, ConsumerConfig, LogBatch, LogTailerConfig, LogWriterConfig,
-    MultiConsumerTailerConfig,
+    MultiConsumerTailerConfig, RecordFilter,
 };
 use config::{any_err, from_lua_value, get_or_create_sub_module, SerdeWrappedValue};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use mlua::{Lua, LuaSerdeExt, MetaMethod, UserData, UserDataMethods, UserDataRef, UserDataRefMut};
 use serde::Deserialize;
 use std::pin::Pin;
@@ -233,17 +233,14 @@ fn default_max_line_size() -> usize {
     crate::decompress::DEFAULT_MAX_LINE_SIZE
 }
 
-/// Helper to build a Rust filter closure from a lua function.
-fn make_rust_filter(
-    lua: &Lua,
-    func: mlua::Function,
-) -> Box<dyn Fn(&serde_json::Value) -> anyhow::Result<bool> + Send> {
+/// Builds a tailer filter from a lua function that decides whether to keep
+/// each record.
+fn make_rust_filter(lua: &Lua, func: mlua::Function) -> RecordFilter {
     let lua = lua.clone();
-    Box::new(move |value: &serde_json::Value| -> anyhow::Result<bool> {
-        let options = config::serialize_options();
-        let lua_value = lua.to_value_with(value, options)?;
-        let result: bool = func.call(lua_value.clone())?;
-        Ok(result)
+    Box::new(move |value: &serde_json::Value| {
+        let lua_value = lua.to_value_with(value, config::serialize_options());
+        let func = func.clone();
+        async move { Ok(func.call_async(lua_value?).await?) }.boxed()
     })
 }
 

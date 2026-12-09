@@ -1,5 +1,5 @@
 use camino::Utf8PathBuf;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use kumo_chrono_helper::Instant;
 use kumo_jsonl::{
     ConsumerConfig, LogBatch, LogTailer, LogTailerConfig, LogWriter, LogWriterConfig,
@@ -1122,7 +1122,7 @@ async fn test_filtered_consumer_advances_checkpoint() {
 
     let sink = ConsumerConfig::new("sink")
         .checkpoint_name("filter-cp")
-        .filter(|_record| Ok(false));
+        .filter(|_record| async move { Ok(false) }.boxed());
 
     let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![sink])
         .build()
@@ -1169,7 +1169,7 @@ async fn test_filtered_flush_preserves_uncommitted_records() {
         let selective = ConsumerConfig::new("selective")
             .max_batch_size(1)
             .checkpoint_name("select-cp")
-            .filter(|record| Ok(record["keep"].as_bool().unwrap_or(false)));
+            .filter(|record| async move { Ok(record["keep"].as_bool().unwrap_or(false)) }.boxed());
 
         let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![selective])
             .build()
@@ -1206,7 +1206,7 @@ async fn test_filtered_flush_preserves_uncommitted_records() {
     let all = ConsumerConfig::new("all")
         .max_batch_size(10)
         .checkpoint_name("select-cp")
-        .filter(|_record| Ok(true));
+        .filter(|_record| async move { Ok(true) }.boxed());
     let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![all])
         .build()
         .await
@@ -1266,7 +1266,7 @@ async fn test_filtered_flush_resumes_after_dropped_batch() {
             .max_batch_size(1)
             .max_batch_latency(Duration::from_millis(50))
             .checkpoint_name("resume-cp")
-            .filter(|record| Ok(record["keep"].as_bool().unwrap_or(false)));
+            .filter(|record| async move { Ok(record["keep"].as_bool().unwrap_or(false)) }.boxed());
         let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![selective])
             .build()
             .await
@@ -1320,10 +1320,10 @@ async fn test_filtered_flush_does_not_regress_ahead_consumer() {
 
     let ahead = ConsumerConfig::new("ahead")
         .checkpoint_name("ahead-cp")
-        .filter(|_r| Ok(false));
+        .filter(|_r| async move { Ok(false) }.boxed());
     let behind = ConsumerConfig::new("behind")
         .checkpoint_name("behind-cp")
-        .filter(|_r| Ok(false));
+        .filter(|_r| async move { Ok(false) }.boxed());
 
     let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![ahead, behind])
         .build()

@@ -433,4 +433,14 @@
    compiled `queues.toml` domain map from such a cache for every received
    message. In practical terms, that meant that the maximum ingress rate
    possible would fall as the size of `queues.toml` increased.
+
+ * A filter function passed to
+   [kumo.jsonl.new_tailer](../reference/kumo.jsonl/new_tailer.md) or
+   [kumo.jsonl.new_multi_tailer](../reference/kumo.jsonl/new_multi_tailer.md)
+   failed with `attempt to yield across a C-call boundary` if it called an
+   async function, such as a [kumo.memoize](../reference/kumo/memoize.md)
+   cached function that needed to populate its value, or `kumo.time.sleep`.
+   Filters are now invoked asynchronously, and calling these functions from a
+   filter now works.
+
  * `SingletonWheel V1` now checks that a `Message` from an older scheduled queue that exceed a set time are returned to the timer wheel in order to prevent head-of-line blocking.  
