@@ -13,7 +13,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, timeout_at, Duration};
 
@@ -57,9 +57,9 @@ impl<
         // to aggressively close the semaphore and wake them all up
         // before we remove those entries.
         self.cache.retain(|_k, item| {
-            if let ItemState::Pending(sema) = &item.item {
+            if let ItemState::Pending(in_flight) = &item.item {
                 // Force everyone to wakeup and error out
-                sema.close();
+                in_flight.sema.close();
             }
             false
         });
@@ -477,6 +477,54 @@ async fn purge_caches_on_memory_shortage() {
     }
 }
 
+/// The value and the instant it expires, or the error the populate failed
+/// with.
+type PopulateOutcome<V> = Result<(V, Instant), Arc<anyhow::Error>>;
+
+/// One populate of an entry, shared by the caller running it and the callers
+/// waiting on it.
+///
+/// Waiters take the outcome from here rather than from the map: in a cache
+/// that is over capacity, eviction can remove the entry between the populate
+/// storing its result and a waiter waking up to read it.
+#[derive(Debug)]
+struct InFlight<V> {
+    /// Single-flight semaphore. The populating caller holds its only permit
+    /// and closes it when the populate ends, whether or not it recorded an
+    /// outcome.
+    sema: Arc<Semaphore>,
+    /// Set at most once, before `sema` closes.
+    outcome: OnceLock<PopulateOutcome<V>>,
+}
+
+impl<V: Clone + Debug> InFlight<V> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sema: Arc::new(Semaphore::new(1)),
+            outcome: OnceLock::new(),
+        })
+    }
+
+    /// Records the outcome of the populate. The caller must hold the permit
+    /// of `sema` and must call this only once.
+    fn record(&self, outcome: PopulateOutcome<V>) {
+        let _ = self.outcome.set(outcome);
+    }
+
+    /// Returns the recorded outcome as a lookup result, or `None` if the
+    /// populate has not recorded one.
+    fn lookup(&self) -> Option<Result<ItemLookup<V>, Arc<anyhow::Error>>> {
+        self.outcome.get().map(|outcome| match outcome {
+            Ok((item, expiration)) => Ok(ItemLookup {
+                item: item.clone(),
+                expiration: *expiration,
+                is_fresh: false,
+            }),
+            Err(err) => Err(err.clone()),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ItemState<V>
 where
@@ -484,11 +532,11 @@ where
     V: Sync,
 {
     Present(V),
-    Pending(Arc<Semaphore>),
+    Pending(Arc<InFlight<V>>),
     Failed(Arc<anyhow::Error>),
     Refreshing {
         stale_value: V,
-        pending: Arc<Semaphore>,
+        pending: Arc<InFlight<V>>,
     },
 }
 
@@ -541,14 +589,33 @@ enum Acquisition<V: Debug> {
     /// Another caller already satisfied the lookup, or it timed out or failed:
     /// the value to hand straight back to the caller.
     Resolved(Result<ItemLookup<V>, Arc<anyhow::Error>>),
-    /// This caller won the race and must run the populate. It holds the
-    /// single-flight permit and is responsible for closing its semaphore once
-    /// the entry is inserted.
-    Owner(OwnedSemaphorePermit),
+    /// This caller won the race and must run the populate.
+    Owner {
+        /// The single-flight permit of `in_flight`. The owner closes the
+        /// semaphore of `in_flight` once it has recorded the outcome and
+        /// updated the entry.
+        permit: OwnedSemaphorePermit,
+        in_flight: Arc<InFlight<V>>,
+        /// The expired value and its expiration, present when the entry is
+        /// being refreshed with stale reads allowed.
+        stale_value: Option<(V, Instant)>,
+    },
 }
 
-/// A detached populate call that exited without recording a result
-/// for its entry.
+/// How a wait on an [`InFlight`] populate ended.
+enum InFlightWait<V: Debug> {
+    /// The populate recorded an outcome, or the wait timed out.
+    Resolved(Result<ItemLookup<V>, Arc<anyhow::Error>>),
+    /// The semaphore closed without an outcome: the populate was cancelled,
+    /// panicked, or a cache purge woke its waiters.
+    Closed,
+    /// The permit was unheld, and this caller now holds it.
+    Permit(OwnedSemaphorePermit),
+}
+
+/// A detached populate ended without a result reaching the caller: its task
+/// exited without recording a result, or a cache purge woke the caller
+/// before the task recorded one.
 #[derive(Debug)]
 pub struct PopulateAbandoned {
     pub cache: String,
@@ -777,16 +844,16 @@ impl<
         let mut entry = self.inner.cache.entry(name.clone()).or_insert_with(|| {
             is_new = true;
             Item {
-                item: ItemState::Pending(Arc::new(Semaphore::new(1))),
+                item: ItemState::Pending(InFlight::new()),
                 expiration: deadline,
                 last_tick: self.inc_tick().into(),
             }
         });
 
         match &entry.value().item {
-            ItemState::Pending(sema) => {
-                if sema.is_closed() {
-                    entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
+            ItemState::Pending(in_flight) => {
+                if in_flight.sema.is_closed() {
+                    entry.value_mut().item = ItemState::Pending(InFlight::new());
                 } else {
                     let now = Instant::now();
                     if now >= entry.expiration {
@@ -802,7 +869,7 @@ impl<
                             this entry",
                             self.inner.name
                         );
-                        entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
+                        entry.value_mut().item = ItemState::Pending(InFlight::new());
                         entry.value_mut().expiration = now.saturating_add(timeout_duration);
                     }
                 }
@@ -811,10 +878,10 @@ impl<
                 stale_value,
                 pending,
             } => {
-                if pending.is_closed() {
+                if pending.sema.is_closed() {
                     entry.value_mut().item = ItemState::Refreshing {
                         stale_value: stale_value.clone(),
-                        pending: Arc::new(Semaphore::new(1)),
+                        pending: InFlight::new(),
                     };
                 }
             }
@@ -822,7 +889,7 @@ impl<
                 let now = Instant::now();
                 if now >= entry.expiration {
                     // Expired; we will need to fetch it
-                    let pending = Arc::new(Semaphore::new(1));
+                    let pending = InFlight::new();
                     if self.allow_stale_reads() {
                         entry.value_mut().item = ItemState::Refreshing {
                             stale_value: item.clone(),
@@ -837,7 +904,7 @@ impl<
                 let now = Instant::now();
                 if now >= entry.expiration {
                     // Expired; we will need to fetch it
-                    entry.value_mut().item = ItemState::Pending(Arc::new(Semaphore::new(1)));
+                    entry.value_mut().item = ItemState::Pending(InFlight::new());
                     entry.value_mut().expiration = now.saturating_add(timeout_duration);
                 }
             }
@@ -866,75 +933,58 @@ impl<
         timeout_duration: Duration,
     ) -> Acquisition<V> {
         // Retry without an attempt cap: the caller's deadline bounds the wait,
-        // enforced by the timeout_at below.
+        // enforced by the timeout_at in wait_in_flight.
         loop {
-            let (stale_value, sema) = match self.clone_item_state(name, deadline, timeout_duration)
-            {
-                (ItemState::Present(item), expiration) => {
-                    return Acquisition::Resolved(Ok(ItemLookup {
-                        item,
-                        expiration,
-                        is_fresh: false,
-                    }));
-                }
-                (ItemState::Failed(error), _) => {
-                    return Acquisition::Resolved(Err(error));
-                }
-                (
-                    ItemState::Refreshing {
-                        stale_value,
-                        pending,
-                    },
-                    expiration,
-                ) => (Some((stale_value, expiration)), pending),
-                (ItemState::Pending(sema), _) => (None, sema),
-            };
-
-            let wait_result = {
-                self.inner.wait_gauge.inc();
-                defer! {
-                    self.inner.wait_gauge.dec();
-                }
-
-                // This unbounded loop does not busy-spin: acquire_owned blocks
-                // each iteration until the semaphore is released or closed, and
-                // only resolves when one of those happens.
-                match timeout_at(deadline.into(), sema.acquire_owned()).await {
-                    Err(_) => {
-                        if let Some((item, expiration)) = stale_value {
-                            tracing::debug!(
-                                "{} semaphore acquire for {name:?} timed out after \
-                                {timeout_duration:?}, allowing stale value to satisfy the lookup",
-                                self.inner.name
-                            );
-                            self.inner.stale_counter.inc();
-                            return Acquisition::Resolved(Ok(ItemLookup {
-                                item,
-                                expiration,
-                                is_fresh: false,
-                            }));
-                        }
-                        tracing::debug!(
-                            "{} semaphore acquire for {name:?} timed out after \
-                                {timeout_duration:?}, returning error",
-                            self.inner.name
-                        );
-
-                        self.inner.error_counter.inc();
-                        return Acquisition::Resolved(Err(Arc::new(anyhow::anyhow!(
-                            "{} lookup for {name:?} \
-                            timed out after {timeout_duration:?} \
-                            on semaphore acquire while waiting for cache to populate",
-                            self.inner.name
-                        ))));
+            let (stale_value, in_flight) =
+                match self.clone_item_state(name, deadline, timeout_duration) {
+                    (ItemState::Present(item), expiration) => {
+                        return Acquisition::Resolved(Ok(ItemLookup {
+                            item,
+                            expiration,
+                            is_fresh: false,
+                        }));
                     }
-                    Ok(r) => r,
+                    (ItemState::Failed(error), _) => {
+                        return Acquisition::Resolved(Err(error));
+                    }
+                    (
+                        ItemState::Refreshing {
+                            stale_value,
+                            pending,
+                        },
+                        expiration,
+                    ) => (Some((stale_value, expiration)), pending),
+                    (ItemState::Pending(in_flight), _) => (None, in_flight),
+                };
+
+            let permit = match self
+                .wait_in_flight(
+                    name,
+                    &in_flight,
+                    stale_value.as_ref(),
+                    deadline,
+                    timeout_duration,
+                )
+                .await
+            {
+                InFlightWait::Resolved(result) => return Acquisition::Resolved(result),
+                InFlightWait::Closed => {
+                    self.inner.error_counter.inc();
+
+                    tracing::debug!(
+                        "{} lookup for {name:?} woke up semaphores \
+                                but no outcome was recorded, \
+                                will restart cache lookup",
+                        self.inner.name
+                    );
+                    continue;
                 }
+                InFlightWait::Permit(permit) => permit,
             };
 
             // While we slept, someone else may have satisfied
             // the lookup; check it
-            let current_sema = match self.clone_item_state(name, deadline, timeout_duration) {
+            let current = match self.clone_item_state(name, deadline, timeout_duration) {
                 (ItemState::Present(item), expiration) => {
                     return Acquisition::Resolved(Ok(ItemLookup {
                         item,
@@ -953,44 +1003,86 @@ impl<
                     },
                     _,
                 ) => pending,
-                (ItemState::Pending(current_sema), _) => current_sema,
+                (ItemState::Pending(current), _) => current,
             };
 
             // It's still outstanding
-            match wait_result {
-                Ok(permit) => {
-                    if !Arc::ptr_eq(&current_sema, permit.semaphore()) {
-                        self.inner.error_counter.inc();
-                        tracing::warn!(
-                            "{} mismatched semaphores for {name:?}, \
-                                    will restart cache resolve.",
-                            self.inner.name
-                        );
-                        // This permit is for a semaphore the entry no longer
-                        // references. Close it to release any callers still
-                        // waiting on it.
-                        permit.semaphore().close();
-                        // Restart against the current semaphore of the entry.
-                        continue;
-                    }
+            if !Arc::ptr_eq(&current, &in_flight) {
+                self.inner.error_counter.inc();
+                tracing::warn!(
+                    "{} mismatched semaphores for {name:?}, \
+                            will restart cache resolve.",
+                    self.inner.name
+                );
+                // This permit is for a semaphore no longer referenced by the
+                // entry. Close it to release any callers still waiting on it.
+                permit.semaphore().close();
+                // Restart against the current semaphore of the entry.
+                continue;
+            }
 
-                    // The caller closes this permit's semaphore, once it has
-                    // inserted a value (see the defer! in get_or_try_insert).
-                    return Acquisition::Owner(permit);
-                }
-                Err(_) => {
-                    self.inner.error_counter.inc();
+            return Acquisition::Owner {
+                permit,
+                in_flight,
+                stale_value,
+            };
+        }
+    }
 
-                    // semaphore was closed, but the status is
-                    // still somehow pending
+    /// Blocks until the populate tracked by `in_flight` ends or `deadline`
+    /// passes. Returns the outcome it recorded, or `Closed` if the populate
+    /// ended without recording one. If the deadline passes first, returns
+    /// `stale_value` if one is available, otherwise a timeout error. If nothing
+    /// was holding the permit, returns it.
+    async fn wait_in_flight(
+        &self,
+        name: &K,
+        in_flight: &InFlight<V>,
+        stale_value: Option<&(V, Instant)>,
+        deadline: Instant,
+        timeout_duration: Duration,
+    ) -> InFlightWait<V> {
+        let acquired = {
+            self.inner.wait_gauge.inc();
+            defer! {
+                self.inner.wait_gauge.dec();
+            }
+            timeout_at(deadline.into(), in_flight.sema.clone().acquire_owned()).await
+        };
+
+        match acquired {
+            Ok(Ok(permit)) => InFlightWait::Permit(permit),
+            Ok(Err(_closed)) => match in_flight.lookup() {
+                Some(result) => InFlightWait::Resolved(result),
+                None => InFlightWait::Closed,
+            },
+            Err(_elapsed) => {
+                if let Some((item, expiration)) = stale_value {
                     tracing::debug!(
-                        "{} lookup for {name:?} woke up semaphores \
-                                but is still marked pending, \
-                                will restart cache lookup",
+                        "{} semaphore acquire for {name:?} timed out after \
+                        {timeout_duration:?}, allowing stale value to satisfy the lookup",
                         self.inner.name
                     );
-                    continue;
+                    self.inner.stale_counter.inc();
+                    return InFlightWait::Resolved(Ok(ItemLookup {
+                        item: item.clone(),
+                        expiration: *expiration,
+                        is_fresh: false,
+                    }));
                 }
+                tracing::debug!(
+                    "{} semaphore acquire for {name:?} timed out after \
+                        {timeout_duration:?}, returning error",
+                    self.inner.name
+                );
+
+                self.inner.error_counter.inc();
+                InFlightWait::Resolved(Err(Arc::new(anyhow::anyhow!(
+                    "{} lookup for {name:?} \
+                    timed out after {timeout_duration:?} \
+                    on semaphore acquire while waiting for cache to populate",
+                    self.inner.name
+                ))))
             }
         }
     }
@@ -1018,9 +1110,11 @@ impl<
         );
         let deadline = Instant::now().saturating_add(timeout_duration);
 
-        let permit = match self.acquire(name, deadline, timeout_duration).await {
+        let (permit, in_flight) = match self.acquire(name, deadline, timeout_duration).await {
             Acquisition::Resolved(result) => return result,
-            Acquisition::Owner(permit) => permit,
+            Acquisition::Owner {
+                permit, in_flight, ..
+            } => (permit, in_flight),
         };
 
         // defer! closes the semaphore when this function returns by any path,
@@ -1039,6 +1133,7 @@ impl<
             Ok(item) => {
                 let ttl = ttl_func(&item);
                 let expiration = now.saturating_add(ttl);
+                in_flight.record(Ok((item.clone(), expiration)));
                 (
                     ItemState::Present(item.clone()),
                     Ok(ItemLookup {
@@ -1054,6 +1149,7 @@ impl<
                 let err = Arc::new(err.into());
                 // A failed populate is cached briefly under a fixed TTL.
                 let expiration = now.saturating_add(Duration::from_secs(60));
+                in_flight.record(Err(err.clone()));
                 (ItemState::Failed(err.clone()), Err(err), expiration)
             }
         };
@@ -1102,11 +1198,16 @@ impl<
         );
         let deadline = Instant::now().saturating_add(timeout_duration);
 
-        {
-            let permit = match self.acquire(name, deadline, timeout_duration).await {
-                Acquisition::Resolved(result) => return result,
-                Acquisition::Owner(permit) => permit,
-            };
+        let (in_flight, stale_value) = {
+            let (permit, in_flight, stale_value) =
+                match self.acquire(name, deadline, timeout_duration).await {
+                    Acquisition::Resolved(result) => return result,
+                    Acquisition::Owner {
+                        permit,
+                        in_flight,
+                        stale_value,
+                    } => (permit, in_flight, stale_value),
+                };
 
             let this = self.clone();
             let key = name.clone();
@@ -1114,6 +1215,7 @@ impl<
             // permit moves into the spawned task below. This clone is the only
             // handle left to close the semaphore if the spawn itself fails.
             let sema = permit.semaphore().clone();
+            let task_in_flight = in_flight.clone();
 
             // Extend the entry's expiration to populate_timeout. Without this,
             // it keeps the wait deadline of the calling task, which can be
@@ -1129,34 +1231,26 @@ impl<
                     permit.semaphore().close();
                 }
 
-                // The semaphore this populate was spawned for, compared below
-                // against the current semaphore of the entry to detect a
-                // stuck-entry swap (see is_current).
-                let our_sema = permit.semaphore();
-
                 this.inner.populate_counter.inc();
                 let populate_timer = this.inner.populate_histogram.start_timer();
                 let populate_result = timeout(populate_timeout, fut).await;
                 populate_timer.observe_duration();
-                let (item, ttl) = match populate_result {
+                let (outcome, ttl) = match populate_result {
                     Ok(Ok(value)) => {
                         let ttl = ttl_func(&value);
-                        (ItemState::Present(value), ttl)
+                        (Ok(value), ttl)
                     }
                     Ok(Err(err)) => {
                         this.inner.error_counter.inc();
                         // A failed populate bypasses ttl_func. This uses the
                         // same 60-second fallback TTL that the failure case of
                         // get_or_try_insert uses.
-                        (
-                            ItemState::Failed(Arc::new(err.into())),
-                            Duration::from_secs(60),
-                        )
+                        (Err(Arc::new(err.into())), Duration::from_secs(60))
                     }
                     Err(_) => {
                         this.inner.error_counter.inc();
                         (
-                            ItemState::Failed(Arc::new(anyhow::anyhow!(
+                            Err(Arc::new(anyhow::anyhow!(
                                 "{} populate for {key:?} timed out after {populate_timeout:?}",
                                 this.inner.name
                             ))),
@@ -1164,21 +1258,34 @@ impl<
                         )
                     }
                 };
+                let expiration = Instant::now().saturating_add(ttl);
 
-                // Insert the result into the entry before our_sema closes:
-                // a waiter unblocked by that close reads the entry right away
-                // and must not find it still pending.
+                // Record the outcome before the semaphore closes: a waiter
+                // unblocked by that close reads it from task_in_flight.
+                task_in_flight.record(
+                    outcome
+                        .as_ref()
+                        .map(|value| (value.clone(), expiration))
+                        .map_err(Arc::clone),
+                );
+
+                // Only store the outcome in the entry if the entry still tracks
+                // this populate. It may have been replaced by a stuck-entry
+                // swap in clone_item_state.
                 if let Some(mut entry) = this.inner.cache.get_mut(&key) {
                     let is_current = match &entry.item {
                         ItemState::Pending(current)
                         | ItemState::Refreshing {
                             pending: current, ..
-                        } => Arc::ptr_eq(current, our_sema),
+                        } => Arc::ptr_eq(current, &task_in_flight),
                         ItemState::Present(_) | ItemState::Failed(_) => false,
                     };
                     if is_current {
-                        entry.item = item;
-                        entry.expiration = Instant::now().saturating_add(ttl);
+                        entry.item = match outcome {
+                            Ok(value) => ItemState::Present(value),
+                            Err(err) => ItemState::Failed(err),
+                        };
+                        entry.expiration = expiration;
                         entry.last_tick = this.inc_tick().into();
                     }
                 }
@@ -1194,23 +1301,38 @@ impl<
                     self.inner.name
                 ))
             })?;
-        }
 
-        match self.acquire(name, deadline, timeout_duration).await {
-            Acquisition::Resolved(result) => result,
-            // A second Owner here means the populate task spawned above exited
-            // without ever writing a result for this key.
-            Acquisition::Owner(permit) => {
-                // This function does not retry internally. It reports the
-                // abandonment and leaves retrying to the caller.
-                permit.semaphore().close();
-                self.inner.error_counter.inc();
-                Err(Arc::new(anyhow::Error::new(PopulateAbandoned {
-                    cache: self.inner.name.clone(),
-                    key: format!("{name:?}"),
-                })))
-            }
+            (in_flight, stale_value)
+        };
+
+        // Wait on in_flight rather than re-reading the entry: eviction can
+        // remove the entry after the populate task stores the outcome in it.
+        let abandoned = match self
+            .wait_in_flight(
+                name,
+                &in_flight,
+                stale_value.as_ref(),
+                deadline,
+                timeout_duration,
+            )
+            .await
+        {
+            InFlightWait::Resolved(result) => return result,
+            InFlightWait::Closed => None,
+            // The populate task released its permit without closing the
+            // semaphore, which means the runtime dropped the task before
+            // polling it and the populate never ran.
+            InFlightWait::Permit(permit) => Some(permit),
+        };
+        // Reports the abandonment and leaves retrying to the caller.
+        if let Some(permit) = abandoned {
+            permit.semaphore().close();
         }
+        self.inner.error_counter.inc();
+        Err(Arc::new(anyhow::Error::new(PopulateAbandoned {
+            cache: self.inner.name.clone(),
+            key: format!("{name:?}"),
+        })))
     }
 
     /// Push the expiration of the in-flight entry out to `expiration`, but only
@@ -1454,6 +1576,546 @@ mod test {
             1,
             "the two callers must share one populate"
         );
+    }
+
+    /// The result of a detached populate must reach the waiting caller even
+    /// when the entry is evicted right after being written.
+    #[test(tokio::test)]
+    async fn detached_result_survives_eviction_when_over_capacity() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "detached_result_survives_eviction",
+            1,
+        ));
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let make_caller = |key: &str, gate: Arc<Notify>, value: u64| {
+            let cache = cache.clone();
+            let key = key.to_string();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert_detached(
+                        &key,
+                        |_| Duration::from_secs(86400),
+                        move || async move {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            gate.notified().await;
+                            Ok::<_, anyhow::Error>(value)
+                        },
+                        Duration::from_secs(300),
+                    )
+                    .await
+            })
+        };
+
+        let a = make_caller("a", gate_a.clone(), 1);
+        let b = make_caller("b", gate_b.clone(), 2);
+
+        while runs.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        gate_a.notify_one();
+        let a = a.await.unwrap();
+        gate_b.notify_one();
+        let b = b.await.unwrap();
+
+        assert_eq!(a.unwrap().item, 1);
+        assert_eq!(b.unwrap().item, 2);
+    }
+
+    /// A caller waiting on a populate started by another caller must receive
+    /// that result even when eviction removes the entry before the waiter
+    /// wakes.
+    #[test(tokio::test)]
+    async fn waiter_shares_populate_evicted_when_over_capacity() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "waiter_shares_evicted_populate",
+            1,
+        ));
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let runs_a = Arc::new(AtomicUsize::new(0));
+
+        // Eviction skips an entry while a populate for it is running. Holding
+        // the populate of "b" open leaves "a" as the only entry eviction can
+        // pick in this capacity-1 cache once the populate of "a" stores it.
+        let b = {
+            let cache = cache.clone();
+            let gate_b = gate_b.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&"b".to_string(), |_| Duration::from_secs(86400), async {
+                        gate_b.notified().await;
+                        Ok::<_, anyhow::Error>(2u64)
+                    })
+                    .await
+            })
+        };
+        let owner = {
+            let cache = cache.clone();
+            let gate_a = gate_a.clone();
+            let runs_a = runs_a.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&"a".to_string(), |_| Duration::from_secs(86400), async {
+                        runs_a.fetch_add(1, Ordering::SeqCst);
+                        gate_a.notified().await;
+                        Ok::<_, anyhow::Error>(1u64)
+                    })
+                    .await
+            })
+        };
+        while runs_a.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let waiter = {
+            let cache = cache.clone();
+            let runs_a = runs_a.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&"a".to_string(), |_| Duration::from_secs(86400), async {
+                        runs_a.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, anyhow::Error>(100u64)
+                    })
+                    .await
+            })
+        };
+        while cache.inner.wait_gauge.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        gate_a.notify_one();
+        assert_eq!(owner.await.unwrap().unwrap().item, 1);
+        assert_eq!(waiter.await.unwrap().unwrap().item, 1);
+        assert_eq!(runs_a.load(Ordering::SeqCst), 1);
+
+        gate_b.notify_one();
+        assert_eq!(b.await.unwrap().unwrap().item, 2);
+    }
+
+    /// A failed populate is shared with its waiters like a successful one,
+    /// even when eviction removes the Failed entry before a waiter wakes.
+    #[test(tokio::test)]
+    async fn waiter_shares_failed_populate_evicted_when_over_capacity() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "waiter_shares_failed_populate",
+            1,
+        ));
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let runs_a = Arc::new(AtomicUsize::new(0));
+
+        // Eviction skips an entry while a populate for it is running. Holding
+        // the populate of "b" open leaves "a" as the only entry eviction can
+        // pick in this capacity-1 cache once the populate of "a" stores it.
+        let b = {
+            let cache = cache.clone();
+            let gate_b = gate_b.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&"b".to_string(), |_| Duration::from_secs(86400), async {
+                        gate_b.notified().await;
+                        Ok::<_, anyhow::Error>(2u64)
+                    })
+                    .await
+            })
+        };
+        let owner = {
+            let cache = cache.clone();
+            let gate_a = gate_a.clone();
+            let runs_a = runs_a.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&"a".to_string(), |_| Duration::from_secs(86400), async {
+                        runs_a.fetch_add(1, Ordering::SeqCst);
+                        gate_a.notified().await;
+                        Err::<u64, _>(anyhow::anyhow!("populate failed"))
+                    })
+                    .await
+            })
+        };
+        while runs_a.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let waiter = {
+            let cache = cache.clone();
+            let runs_a = runs_a.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&"a".to_string(), |_| Duration::from_secs(86400), async {
+                        runs_a.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, anyhow::Error>(100u64)
+                    })
+                    .await
+            })
+        };
+        while cache.inner.wait_gauge.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        gate_a.notify_one();
+        assert_eq!(
+            owner.await.unwrap().unwrap_err().to_string(),
+            "populate failed"
+        );
+        assert_eq!(
+            waiter.await.unwrap().unwrap_err().to_string(),
+            "populate failed"
+        );
+        assert_eq!(runs_a.load(Ordering::SeqCst), 1);
+
+        gate_b.notify_one();
+        assert_eq!(b.await.unwrap().unwrap().item, 2);
+    }
+
+    /// With stale reads allowed, a caller that arrives while an expired entry
+    /// is being refreshed waits for the refresh and receives the new value.
+    #[test(tokio::test)]
+    async fn stale_reads_waiter_receives_refreshed_value() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "stale_reads_waiter_refreshed",
+            16,
+        ));
+        cache.set_allow_stale_reads(true);
+        let key = "k".to_string();
+
+        // A zero TTL makes the entry expire as soon as it is stored.
+        let first = cache
+            .get_or_try_insert(&key, |_| Duration::ZERO, async {
+                Ok::<_, anyhow::Error>(1u64)
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.item, 1);
+
+        let gate = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let refresher = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let gate = gate.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        gate.notified().await;
+                        Ok::<_, anyhow::Error>(2u64)
+                    })
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let waiter = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, anyhow::Error>(3u64)
+                    })
+                    .await
+            })
+        };
+        while cache.inner.wait_gauge.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        gate.notify_one();
+        assert_eq!(refresher.await.unwrap().unwrap().item, 2);
+        assert_eq!(waiter.await.unwrap().unwrap().item, 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// With stale reads allowed, a caller receives the expired value when its
+    /// deadline passes while an expired entry is being refreshed.
+    #[test(tokio::test)]
+    async fn stale_reads_waiter_times_out_to_stale_value() {
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "stale_reads_waiter_timeout",
+            16,
+        ));
+        cache.set_allow_stale_reads(true);
+        cache.set_sema_timeout(Duration::from_millis(50));
+        let key = "k".to_string();
+
+        // A zero TTL makes the entry expire as soon as it is stored.
+        cache
+            .get_or_try_insert(&key, |_| Duration::ZERO, async {
+                Ok::<_, anyhow::Error>(1u64)
+            })
+            .await
+            .unwrap();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let refresher = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        Ok::<_, anyhow::Error>(2u64)
+                    })
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let stale = cache
+            .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                Ok::<_, anyhow::Error>(3u64)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale.item, 1);
+        assert_eq!(cache.inner.stale_counter.get(), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        refresher.abort();
+    }
+
+    /// Verifies that a cache purge during a populate wakes its waiters, which
+    /// then start a populate of their own rather than waiting on the purged
+    /// one.
+    #[test(tokio::test)]
+    async fn purge_during_populate_restarts_waiter() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "purge_restarts_waiter",
+            16,
+        ));
+        let key = "k".to_string();
+        let gate = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let owner = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let gate = gate.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        gate.notified().await;
+                        Ok::<_, anyhow::Error>(1u64)
+                    })
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let waiter = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, anyhow::Error>(100u64)
+                    })
+                    .await
+            })
+        };
+        while cache.inner.wait_gauge.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        cache.clear();
+        assert_eq!(waiter.await.unwrap().unwrap().item, 100);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        gate.notify_one();
+        assert_eq!(owner.await.unwrap().unwrap().item, 1);
+    }
+
+    /// A cache purge during a detached populate wakes the caller before the
+    /// populate records a result. The caller reports this as PopulateAbandoned.
+    #[test(tokio::test)]
+    async fn purge_during_detached_populate_reports_abandoned() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "purge_detached_abandoned",
+            16,
+        ));
+        let key = "k".to_string();
+        let gate = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let caller = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let gate = gate.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert_detached(
+                        &key,
+                        |_| Duration::from_secs(86400),
+                        move || async move {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            gate.notified().await;
+                            Ok::<_, anyhow::Error>(1u64)
+                        },
+                        Duration::from_secs(300),
+                    )
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 || cache.inner.wait_gauge.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        cache.clear();
+        let err = caller.await.unwrap().unwrap_err();
+        assert!(
+            err.downcast_ref::<PopulateAbandoned>().is_some(),
+            "unexpected error: {err:#}"
+        );
+
+        gate.notify_one();
+    }
+
+    /// When a populate overruns its deadline, the next caller replaces it
+    /// and populates the entry itself. A caller already waiting on the
+    /// overrunning populate gives up at its own deadline.
+    #[test(tokio::test)]
+    async fn stuck_populate_is_replaced_and_waiter_times_out() {
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "stuck_populate_replaced",
+            16,
+        ));
+        cache.set_sema_timeout(Duration::from_millis(100));
+        let key = "k".to_string();
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let stuck = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        Ok::<_, anyhow::Error>(1u64)
+                    })
+                    .await
+            })
+        };
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let waiter = {
+            let cache = cache.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        Ok::<_, anyhow::Error>(100u64)
+                    })
+                    .await
+            })
+        };
+        while cache.inner.wait_gauge.get() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let err = waiter.await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("timed out after"),
+            "unexpected error: {err}"
+        );
+
+        let replacement = cache
+            .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                Ok::<_, anyhow::Error>(2u64)
+            })
+            .await
+            .unwrap();
+        assert_eq!(replacement.item, 2);
+
+        stuck.abort();
+    }
+
+    /// Many concurrent callers over more keys than the cache holds each
+    /// receive the value for their own key, through both populate paths.
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+    async fn high_cardinality_lookups_all_resolve() {
+        const KEYS: u64 = 64;
+        const TASKS: u64 = 32;
+        const LOOKUPS: u64 = 200;
+
+        let cache = Arc::new(LruCacheWithTtl::<u64, u64>::new(
+            "high_cardinality_lookups",
+            4,
+        ));
+
+        let mut tasks = vec![];
+        for task in 0..TASKS {
+            let cache = cache.clone();
+            tasks.push(tokio::spawn(async move {
+                for i in 0..LOOKUPS {
+                    let key = (task * 7 + i * 13) % KEYS;
+                    let populate = async move {
+                        tokio::task::yield_now().await;
+                        Ok::<_, anyhow::Error>(key * 10)
+                    };
+                    let lookup = if task % 2 == 0 {
+                        cache
+                            .get_or_try_insert(&key, |_| Duration::from_secs(60), populate)
+                            .await
+                    } else {
+                        cache
+                            .get_or_try_insert_detached(
+                                &key,
+                                |_| Duration::from_secs(60),
+                                move || populate,
+                                Duration::from_secs(60),
+                            )
+                            .await
+                    };
+                    match lookup {
+                        Ok(lookup) => assert_eq!(lookup.item, key * 10),
+                        Err(err) => panic!("task {task} lookup {i} of key {key}: {err:#}"),
+                    }
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
     }
 
     #[test(tokio::test)]
