@@ -96,10 +96,11 @@ end
 
 mod.is_queue_config_option = is_queue_config_option
 
-local Bool, List, Map, Option, Record, String, Variant =
+local Bool, List, Map, Number, Option, Record, String, Variant =
   typing.boolean,
   typing.list,
   typing.map,
+  typing.number,
   typing.option,
   typing.record,
   typing.string,
@@ -152,6 +153,9 @@ local QueueHelperSetup = Record('QueueHelperSetup', {
 
   -- This passed through to the queue_helper_data memoize cache setup
   invalidate_with_epoch = Option(Bool),
+
+  resolve_provider_cache_capacity = Option(Number),
+  resolve_provider_cache_ttl = Option(String),
 })
 
 local function parse_tenant_with_campaign(data)
@@ -460,18 +464,33 @@ local function resolve_provider(domain, routing_domain)
   return nil
 end
 
-local cached_resolve_provider = kumo.memoize(resolve_provider, {
-  name = 'queue.lua_resolve_provider',
-  ttl = '1 minute',
-  invalidate_with_epoch = true,
-  capacity = 128,
-})
+local function make_cached_resolve_provider(capacity, ttl)
+  return kumo.memoize(resolve_provider, {
+    name = 'queue.lua_resolve_provider',
+    ttl = ttl or '1 minute',
+    invalidate_with_epoch = true,
+    capacity = capacity or 128,
+  })
+end
+
+-- kumo.memoize discards and rebuilds a cache when its name is registered
+-- again with different parameters. Each time a Lua state loads this file,
+-- building the cache here with the default capacity and ttl would discard
+-- whatever setup_with_options had already registered with the configured
+-- values on a previous load. Leaving cached_resolve_provider nil until
+-- setup_with_options or mod:resolve_provider first needs it avoids that
+-- repeated reset, and lets mod:resolve_provider build it with the
+-- defaults when it runs before setup_with_options.
+local cached_resolve_provider = nil
 
 -- Given a domain and optional routing_domain (set to nil if you have
 -- no explicit routing domain), determine the provider_name that would
 -- be set by the shaping layer by speculatively evaluating the egress
 -- path configuration for an unspecified source.
 function mod:resolve_provider(domain, routing_domain)
+  if not cached_resolve_provider then
+    cached_resolve_provider = make_cached_resolve_provider()
+  end
   return cached_resolve_provider(domain, routing_domain)
 end
 
@@ -488,6 +507,11 @@ function mod:setup_with_options(options)
     capacity = 10,
     invalidate_with_epoch = options.invalidate_with_epoch,
   })
+
+  cached_resolve_provider = make_cached_resolve_provider(
+    options.resolve_provider_cache_capacity,
+    options.resolve_provider_cache_ttl
+  )
 
   local helper = {
     file_names = options.file_names,
@@ -829,6 +853,44 @@ egress_pool = "bar"
   apply_impl(msg, data)
   utils.assert_eq(msg:get_meta 'tenant', 'mytenant')
   utils.assert_eq(msg:get_meta 'routing_domain', '[10.0.0.1]')
+
+  -- Existing policies call mod:resolve_provider without ever calling
+  -- setup_with_options, so it must still return a usable result in that
+  -- case, falling back to the default cache capacity (128) and ttl
+  -- ('1 minute') from make_cached_resolve_provider.
+  utils.assert_eq(mod:resolve_provider('[127.0.0.1]', nil), nil)
+
+  -- Invalid cache parameters are reported by setup itself, rather than
+  -- by the first get_queue_config event that resolves a provider.
+  local status, err = pcall(mod.setup_with_options, mod, {
+    file_names = { {} },
+    resolve_provider_cache_ttl = 'bogus',
+  })
+  assert(not status)
+  utils.assert_matches(tostring(err), 'bogus')
+  utils.assert_eq(mod.CONFIGURED, nil)
+
+  local status, err = pcall(mod.setup_with_options, mod, {
+    file_names = { {} },
+    resolve_provider_cache_capacity = 'lots',
+  })
+  assert(not status)
+  utils.assert_matches(err, 'resolve_provider_cache_capacity')
+  utils.assert_eq(mod.CONFIGURED, nil)
+
+  mod:setup_with_options {
+    file_names = { {} },
+    resolve_provider_cache_capacity = 4096,
+    resolve_provider_cache_ttl = '5 minutes',
+  }
+  utils.assert_eq(
+    mod.CONFIGURED.options.resolve_provider_cache_capacity,
+    4096
+  )
+  utils.assert_eq(
+    mod.CONFIGURED.options.resolve_provider_cache_ttl,
+    '5 minutes'
+  )
 end
 
 return mod

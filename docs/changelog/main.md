@@ -73,6 +73,13 @@
 
 ## Other Changes and Enhancements
 
+ * Queue Helper: `queue_module:setup_with_options` accepts new optional
+   `resolve_provider_cache_capacity` (default `128`) and
+   `resolve_provider_cache_ttl` (default `"1 minute"`) parameters that size
+   the cache used to infer the `provider_name` for each destination domain.
+   See
+   [Setup Options](../userguide/configuration/queuemanagement.md#setup-options).
+
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new
    [selection_strategy](../reference/kumo/make_egress_pool/selection_strategy.md)
