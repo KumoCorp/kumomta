@@ -266,7 +266,9 @@
    another of those domains established, if the domain that message is
    addressed to publishes an MTA-STS enforce policy. Such a message is now
    deferred and logs a TransientFailure record with additional information,
-   rather than being sent without TLS.
+   rather than being sent without TLS. An unexpired cached policy also now
+   stays in force when the domain's MX or policy lookups fail. Thanks to
+   @terrorobe! #674
 
  * DANE: new
    [kumo.dns.set_dane_enabled](../reference/kumo.dns/set_dane_enabled.md)

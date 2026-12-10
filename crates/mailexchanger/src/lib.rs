@@ -38,6 +38,32 @@ pub fn is_mta_sts_enabled() -> bool {
     MTA_STS_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Returns the MTA-STS policy mode for `domain_name`, performing DNS via
+/// `resolver` when one is supplied.
+///
+/// The mode normally comes from the domain's MX resolution. When that
+/// resolution fails, the mode comes from the domain's MTA-STS policy, which
+/// stays cached for its max_age even while DNS is failing. Returns
+/// [`PolicyMode::None`] when no policy is known or MTA-STS is disabled.
+pub async fn mta_sts_mode_for_domain(
+    domain_name: &str,
+    resolver: Option<&dyn Resolver>,
+) -> PolicyMode {
+    match MailExchanger::resolve_via(domain_name, resolver).await {
+        Ok(mx) => mx.mta_sts,
+        Err(_) if is_mta_sts_enabled() => {
+            // As in MX resolution, the policy belongs to the domain without any
+            // `:port` suffix.
+            let policy_domain =
+                has_colon_port(domain_name).map_or(domain_name, |(domain, _)| domain);
+            mta_sts::get_policy_for_domain(policy_domain, resolver)
+                .await
+                .map_or(PolicyMode::None, |policy| policy.mode)
+        }
+        Err(_) => PolicyMode::None,
+    }
+}
+
 /// Whether MX resolution probes TLSA records to detect the `dane_insecure`
 /// condition in `resolve_uncached`. Defaults to false, toggled via
 /// `kumo.dns.set_dane_enabled`, since the per-egress-path `enable_dane` is not
@@ -54,11 +80,6 @@ pub fn set_dane_enabled(enabled: bool) {
 pub fn is_dane_enabled() -> bool {
     DANE_ENABLED.load(Ordering::Relaxed)
 }
-
-/// When a policy fetch fails transiently we don't want to pin a "no policy"
-/// result for the full DNS TTL, so we cap the cached entry to this interval
-/// to re-attempt the policy fetch sooner.
-const MTA_STS_FETCH_RETRY: Duration = Duration::from_secs(300);
 
 /// Maximum number of concurrent mx resolves permitted
 static MX_MAX_CONCURRENCY: AtomicUsize = AtomicUsize::new(128);
@@ -551,7 +572,7 @@ async fn apply_mta_sts(
             // A transient fetch failure must not be treated as "impossible";
             // proceed as no-policy but re-attempt sooner than the full DNS TTL.
             tracing::debug!("MTA-STS policy fetch for {policy_domain} failed: {err:#}");
-            *expires = (*expires).min(Instant::now().saturating_add(MTA_STS_FETCH_RETRY));
+            *expires = (*expires).min(Instant::now().saturating_add(mta_sts::DISCOVERY_RETRY));
             return Ok(PolicyMode::None);
         }
     };
@@ -1474,6 +1495,33 @@ $ORIGIN xn--bb-eka.at.
 $ORIGIN example.com.
 @ 86400 MX 10 mx.example.com.
 "#;
+
+    #[tokio::test]
+    async fn mta_sts_mode_survives_mx_lookup_failure() {
+        let resolver = TestResolver::default()
+            .with_servfail("example.com")
+            .unwrap();
+        k9::assert_equal!(
+            mta_sts_mode_for_domain("example.com", Some(&resolver)).await,
+            PolicyMode::None
+        );
+
+        mta_sts::set_test_policies(BTreeMap::from([(
+            "example.com".to_string(),
+            MtaStsPolicy::parse(
+                "version: STSv1\nmode: enforce\nmx: mx.example.com\nmax_age: 86400",
+            )
+            .unwrap(),
+        )]));
+        k9::assert_equal!(
+            mta_sts_mode_for_domain("example.com", Some(&resolver)).await,
+            PolicyMode::Enforce
+        );
+        k9::assert_equal!(
+            mta_sts_mode_for_domain("example.com:2525", Some(&resolver)).await,
+            PolicyMode::Enforce
+        );
+    }
 
     #[tokio::test]
     async fn servfail_mx_is_indeterminate_not_implicit_mx() {

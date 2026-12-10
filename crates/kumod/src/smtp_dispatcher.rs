@@ -20,7 +20,7 @@ use kumo_log_types::{MaybeProxiedSourceAddress, ResolvedAddress};
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::{ShutdownSubcription, ShuttingDownError};
 use kumo_server_runtime::spawn;
-use mailexchanger::{is_dane_enabled, MailExchanger, PolicyMode, ResolvedMxAddresses};
+use mailexchanger::{is_dane_enabled, mta_sts_mode_for_domain, PolicyMode, ResolvedMxAddresses};
 use message::message::QueueNameComponents;
 use message::Message;
 use rfc5321::parser::{EnvelopeAddress, ForwardPath, ReversePath};
@@ -1181,11 +1181,7 @@ impl SmtpDispatcher {
         });
         let mta_sts = match pinned {
             Some(mx) => mx.mta_sts,
-            None => match MailExchanger::resolve(routing_domain).await {
-                Ok(mx) => mx.mta_sts,
-                // Without a definitive policy we do not synthesize a veto.
-                Err(_) => return Ok(None),
-            },
+            None => mta_sts_mode_for_domain(routing_domain, None).await,
         };
 
         if mta_sts != PolicyMode::Enforce {
