@@ -171,7 +171,7 @@ async fn tls_implicit_proxy_header_and_client_hello_in_one_write() -> anyhow::Re
     let mut banner = vec![0u8; 512];
     let len = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut banner)).await??;
     let banner = String::from_utf8_lossy(&banner[..len]);
-    assert!(banner.starts_with("220 "), "{banner}");
+    assert_equal!(banner.get(..4), Some("220 "), "banner: {banner}");
 
     daemon.stop_both().await?;
     Ok(())
@@ -193,7 +193,7 @@ async fn tls_implicit_proxy_header_and_whole_tls_record_in_one_write() -> anyhow
     let mut reply = [0u8; 1];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut reply)).await??;
     // 0x15: a TLS alert record.
-    assert_eq!(reply[0], 0x15);
+    assert_equal!(reply[0], 0x15);
 
     daemon.stop_both().await?;
     Ok(())

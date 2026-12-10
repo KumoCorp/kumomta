@@ -1713,7 +1713,7 @@ impl SmtpServerSession {
             }
             // Bytes read together with the PROXY header are the start of the
             // client's TLS handshake.
-            let already_read = std::mem::take(&mut *self.read_buffer);
+            let already_read: Vec<u8> = self.read_buffer.drain(..).collect();
             // The peer speaks only TLS and cannot read a cleartext 421. Treat
             // an acceptor-build failure (bad cert or key) the same as a failed
             // handshake: drop the connection silently instead of replying.
@@ -2348,20 +2348,43 @@ impl SmtpServerSession {
         self.perform_tls_handshake_after(Vec::new()).await
     }
 
-    /// Like `perform_tls_handshake`, for a client whose first TLS bytes,
-    /// `already_read`, have already been read from the socket: the TLS
-    /// session gets them before it reads from the socket.
+    /// Performs the TLS handshake, first feeding it `already_read`: handshake
+    /// bytes already pulled off the socket by an earlier read.
+    ///
+    /// Returns whether the handshake succeeded, with the same socket ownership
+    /// rules as `perform_tls_handshake`.
     #[instrument(skip(self, already_read))]
     async fn perform_tls_handshake_after(&mut self, already_read: Vec<u8>) -> anyhow::Result<bool> {
         let acceptor = self.params.build_tls_acceptor().await?;
+        let mut feed_error = None;
         let accept = acceptor.accept_with(self.socket.take().unwrap(), |conn| {
             let mut bytes = already_read.as_slice();
-            while !bytes.is_empty() && conn.read_tls(&mut bytes).is_ok() {}
+            while !bytes.is_empty() {
+                match conn.read_tls(&mut bytes) {
+                    Ok(0) => {
+                        feed_error = Some(std::io::Error::other(
+                            "TLS session accepted no buffered handshake bytes",
+                        ));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        feed_error = Some(err);
+                        return;
+                    }
+                }
+            }
             // The bytes may hold the whole ClientHello: process them now, or
             // the handshake would wait for more from the socket. An error
             // stays in the session and fails the handshake below.
             let _ = conn.process_new_packets();
         });
+        if let Some(err) = feed_error {
+            // The handshake is missing some of its bytes and cannot succeed.
+            // Fail it.
+            tracing::debug!("TLS handshake failed: buffered handshake bytes: {err:#}");
+            return Ok(false);
+        }
         match accept.await {
             Ok(stream) => {
                 let (_io, conn) = stream.get_ref();
