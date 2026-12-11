@@ -115,6 +115,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
         lua.create_function(move |_, _v: bool| {
             // This was a short-lived function that is no longer needed
             tracing::warn!(
+                target: config::DEPRECATION_TARGET,
                 "set_timeq_spawn_reinsertion is deprecated and has no effect; \
                 remove it from your configuration"
             );
