@@ -98,7 +98,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             digest_mod.set(
                 concat!("hmac_", $func_name),
                 lua.create_async_function(
-                    |lua, (key, msg): (mlua::Value, mlua::String)| async move {
+                    |lua, (key, msg): (mlua::Value, mlua::LuaString)| async move {
                         let key: KeySource = from_lua_value(&lua, key)?;
                         let key_bytes = key.get().await.map_err(any_err)?;
 

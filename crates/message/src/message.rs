@@ -7,12 +7,12 @@ pub use crate::queue_name::QueueNameComponents;
 use crate::scheduling::Scheduling;
 use anyhow::Context;
 use bstr::{BString, ByteSlice, ByteVec};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 #[cfg(feature = "impl")]
 use config::{any_err, from_lua_value, serialize_options, SerdeWrappedValue};
 use futures::{FutureExt, TryFutureExt};
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListAtomicLink};
-use kumo_chrono_helper::*;
+use kumo_chrono_helper::{DateTime, *};
 #[cfg(feature = "impl")]
 use kumo_dkim::arc::ARC;
 use kumo_log_types::rfc3464::Report;
@@ -35,8 +35,9 @@ use serde_with::{serde_as, OneOrMany};
 use spool::{get_data_spool, get_meta_spool, Spool, SpoolId};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use timeq::TimerEntryWithDelay;
 
 bitflags::bitflags! {
@@ -124,13 +125,166 @@ declare_metric! {
 static LOAD_META_HIST: Histogram("message_meta_load_latency");
 }
 
+/// Keeps MESSAGE_COUNT incremented for the lifetime of a `MessageInner`.
+///
+/// Binding the count to construction and `Drop` makes it impossible to
+/// create or destroy a message without the gauge tracking it. The guard is
+/// zero-sized and costs no storage.
+#[derive(Debug)]
+struct MessageGuard;
+
+impl MessageGuard {
+    fn new() -> Self {
+        MESSAGE_COUNT.inc();
+        Self
+    }
+}
+
+impl Drop for MessageGuard {
+    fn drop(&mut self) {
+        MESSAGE_COUNT.dec();
+    }
+}
+
+/// Keeps META_COUNT incremented while resident metadata is held. See
+/// [`MessageGuard`] for the zero-sized guard pattern.
+#[derive(Debug)]
+struct MetaGuard;
+
+impl MetaGuard {
+    fn new() -> Self {
+        META_COUNT.inc();
+        Self
+    }
+}
+
+impl Drop for MetaGuard {
+    fn drop(&mut self) {
+        META_COUNT.dec();
+    }
+}
+
+/// Keeps DATA_COUNT incremented while resident body data is held. See
+/// [`MessageGuard`] for the zero-sized guard pattern.
+#[derive(Debug)]
+struct DataGuard;
+
+impl DataGuard {
+    fn new() -> Self {
+        DATA_COUNT.inc();
+        Self
+    }
+}
+
+impl Drop for DataGuard {
+    fn drop(&mut self) {
+        DATA_COUNT.dec();
+    }
+}
+
+/// Message metadata resident in memory. Holding one keeps META_COUNT
+/// incremented. Dropping it releases the count.
+#[derive(Debug)]
+struct ResidentMeta {
+    value: Box<MetaData>,
+    _guard: MetaGuard,
+}
+
+impl ResidentMeta {
+    fn new(value: Box<MetaData>) -> Self {
+        Self {
+            value,
+            _guard: MetaGuard::new(),
+        }
+    }
+}
+
+impl Deref for ResidentMeta {
+    type Target = MetaData;
+    fn deref(&self) -> &MetaData {
+        &self.value
+    }
+}
+
+impl DerefMut for ResidentMeta {
+    fn deref_mut(&mut self) -> &mut MetaData {
+        &mut self.value
+    }
+}
+
+/// Message body data resident in memory, counted in DATA_COUNT while held. A
+/// resident body is always non-empty. An empty body is the absence of a
+/// `ResidentData` (`None`).
+#[derive(Debug)]
+struct ResidentData {
+    value: Arc<Box<[u8]>>,
+    _guard: DataGuard,
+}
+
+impl ResidentData {
+    fn new(value: Arc<Box<[u8]>>) -> Self {
+        Self {
+            value,
+            _guard: DataGuard::new(),
+        }
+    }
+
+    /// Wraps `value` as a resident body, or yields `None` when it is empty.
+    fn maybe(value: Arc<Box<[u8]>>) -> Option<Self> {
+        if value.is_empty() {
+            None
+        } else {
+            Some(Self::new(value))
+        }
+    }
+}
+
 #[derive(Debug)]
 struct MessageInner {
-    metadata: Option<Box<MetaData>>,
-    data: Arc<Box<[u8]>>,
+    metadata: Option<ResidentMeta>,
+    data: Option<ResidentData>,
     flags: MessageFlags,
     num_attempts: u16,
     due: Option<DateTime<Utc>>,
+    _live: MessageGuard,
+}
+
+impl MessageInner {
+    /// Returns the resident body, or the shared empty buffer when the body is
+    /// not resident. The returned `Arc` is a handle to the bytes and does not
+    /// affect DATA_COUNT.
+    fn data_arc(&self) -> Arc<Box<[u8]>> {
+        match &self.data {
+            Some(resident) => resident.value.clone(),
+            None => NO_DATA.clone(),
+        }
+    }
+
+    /// Installs `data` as the resident body, or clears it when `data` is empty.
+    fn set_data(&mut self, data: Arc<Box<[u8]>>) {
+        if data.is_empty() {
+            self.data = None;
+        } else if let Some(resident) = &mut self.data {
+            // Reuse the existing DATA_COUNT guard instead of dropping and
+            // recreating it. A resident-to-resident update never touches the
+            // gauge.
+            resident.value = data;
+        } else {
+            self.data = Some(ResidentData::new(data));
+        }
+    }
+
+    /// Installs `metadata` as the resident metadata.
+    fn set_metadata(&mut self, metadata: Box<MetaData>) {
+        if let Some(resident) = &mut self.metadata {
+            // Reuse the existing META_COUNT guard instead of dropping and
+            // recreating it. A resident-to-resident update never touches the
+            // gauge.
+            resident.value = metadata;
+        } else {
+            self.metadata = Some(ResidentMeta::new(metadata));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -298,18 +452,6 @@ pub(crate) struct MetaData {
     pub schedule: Option<Scheduling>,
 }
 
-impl Drop for MessageInner {
-    fn drop(&mut self) {
-        if self.metadata.is_some() {
-            META_COUNT.dec();
-        }
-        if !self.data.is_empty() {
-            DATA_COUNT.dec();
-        }
-        MESSAGE_COUNT.dec();
-    }
-}
-
 impl Message {
     /// Create a new message with the supplied data.
     /// The message meta and data are marked as dirty
@@ -321,23 +463,21 @@ impl Message {
         data: Arc<Box<[u8]>>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(meta.is_object(), "metadata must be a json object");
-        MESSAGE_COUNT.inc();
-        DATA_COUNT.inc();
-        META_COUNT.inc();
         Ok(Self {
             msg_and_id: Arc::new(MessageWithId {
                 id,
                 inner: Mutex::new(MessageInner {
-                    metadata: Some(Box::new(MetaData {
+                    metadata: Some(ResidentMeta::new(Box::new(MetaData {
                         sender,
                         recipient,
                         meta,
                         schedule: None,
-                    })),
-                    data,
+                    }))),
+                    data: ResidentData::maybe(data),
                     flags: MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
+                    _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
             }),
@@ -355,8 +495,6 @@ impl Message {
     /// a message holding the deserialized version of that metadata.
     pub fn new_from_spool(id: SpoolId, metadata: Vec<u8>) -> anyhow::Result<Self> {
         let metadata: MetaData = serde_json::from_slice(&metadata)?;
-        MESSAGE_COUNT.inc();
-        META_COUNT.inc();
 
         let flags = if metadata.schedule.is_some() {
             MessageFlags::SCHEDULED
@@ -368,11 +506,12 @@ impl Message {
             msg_and_id: Arc::new(MessageWithId {
                 id,
                 inner: Mutex::new(MessageInner {
-                    metadata: Some(Box::new(metadata)),
-                    data: NO_DATA.clone(),
+                    metadata: Some(ResidentMeta::new(Box::new(metadata))),
+                    data: None,
                     flags,
                     num_attempts: 0,
                     due: None,
+                    _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
             }),
@@ -380,9 +519,6 @@ impl Message {
     }
 
     pub(crate) fn new_from_parts(id: SpoolId, metadata: MetaData, data: Arc<Box<[u8]>>) -> Self {
-        MESSAGE_COUNT.inc();
-        META_COUNT.inc();
-
         let flags = if metadata.schedule.is_some() {
             MessageFlags::SCHEDULED
         } else {
@@ -393,11 +529,12 @@ impl Message {
             msg_and_id: Arc::new(MessageWithId {
                 id,
                 inner: Mutex::new(MessageInner {
-                    metadata: Some(Box::new(metadata)),
-                    data,
+                    metadata: Some(ResidentMeta::new(Box::new(metadata))),
+                    data: ResidentData::maybe(data),
                     flags: flags | MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
+                    _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
             }),
@@ -435,11 +572,12 @@ impl Message {
             None => anyhow::bail!("set_scheduling: metadata must be loaded first"),
             Some(meta) => {
                 meta.schedule = scheduling;
+                inner.flags.set(MessageFlags::META_DIRTY, true);
                 inner
                     .flags
                     .set(MessageFlags::SCHEDULED, scheduling.is_some());
                 if let Some(sched) = scheduling {
-                    let due = inner.due.unwrap_or_else(Utc::now);
+                    let due = inner.due.unwrap_or_else(DateTime::now);
                     inner.due = Some(sched.adjust_for_schedule(due));
                 }
                 Ok(scheduling)
@@ -468,7 +606,9 @@ impl Message {
         &self,
         duration: chrono::Duration,
     ) -> anyhow::Result<Option<DateTime<Utc>>> {
-        let due = Utc::now() + duration;
+        let due = DateTime::now()
+            .checked_add_signed(duration)
+            .ok_or_else(|| anyhow::anyhow!("due time out of range: now + {duration}"))?;
         self.set_due(Some(due)).await
     }
 
@@ -479,7 +619,12 @@ impl Message {
     ) -> anyhow::Result<Option<DateTime<Utc>>> {
         let scale = rand::random::<f32>();
         let value = (scale * 60.) as i64;
-        let due = Utc::now() + duration + seconds(value)?;
+        let duration = duration
+            .checked_add(&seconds(value)?)
+            .ok_or_else(|| anyhow::anyhow!("due time out of range: duration + jitter"))?;
+        let due = DateTime::now()
+            .checked_add_signed(duration)
+            .ok_or_else(|| anyhow::anyhow!("due time out of range: now + {duration}"))?;
         self.set_due(Some(due)).await
     }
 
@@ -496,7 +641,7 @@ impl Message {
                 return Ok(inner.due);
             }
 
-            let due = due.unwrap_or_else(Utc::now);
+            let due = due.unwrap_or_else(DateTime::now);
 
             if let Some(meta) = &inner.metadata {
                 inner.due = match &meta.schedule {
@@ -531,7 +676,7 @@ impl Message {
     fn get_data_if_dirty(&self) -> Option<Arc<Box<[u8]>>> {
         let inner = self.msg_and_id.inner.lock();
         if inner.flags.contains(MessageFlags::DATA_DIRTY) {
-            Some(Arc::clone(&inner.data))
+            Some(inner.data_arc())
         } else {
             None
         }
@@ -691,12 +836,7 @@ impl Message {
         if inner.flags.contains(MessageFlags::DATA_DIRTY) {
             anyhow::bail!("Cannot shrink message: DATA_DIRTY");
         }
-        if !inner.data.is_empty() {
-            DATA_COUNT.dec();
-            did_shrink = true;
-        }
-        if !inner.data.is_empty() {
-            inner.data = NO_DATA.clone();
+        if inner.data.take().is_some() {
             did_shrink = true;
         }
         Ok(did_shrink)
@@ -712,15 +852,9 @@ impl Message {
             anyhow::bail!("Cannot shrink message: META_DIRTY");
         }
         if inner.metadata.take().is_some() {
-            META_COUNT.dec();
             did_shrink = true;
         }
-        if !inner.data.is_empty() {
-            DATA_COUNT.dec();
-            did_shrink = true;
-        }
-        if !inner.data.is_empty() {
-            inner.data = NO_DATA.clone();
+        if inner.data.take().is_some() {
             did_shrink = true;
         }
         Ok(did_shrink)
@@ -741,7 +875,7 @@ impl Message {
         match &mut inner.metadata {
             Some(meta) => {
                 meta.sender = sender;
-                inner.flags.set(MessageFlags::DATA_DIRTY, true);
+                inner.flags.set(MessageFlags::META_DIRTY, true);
                 Ok(())
             }
             None => anyhow::bail!("Message::set_sender: metadata is not loaded"),
@@ -795,7 +929,7 @@ impl Message {
         match &mut inner.metadata {
             Some(meta) => {
                 meta.recipient = recipient;
-                inner.flags.set(MessageFlags::DATA_DIRTY, true);
+                inner.flags.set(MessageFlags::META_DIRTY, true);
                 Ok(())
             }
             None => anyhow::bail!("Message::set_recipient_list: metadata is not loaded"),
@@ -807,7 +941,7 @@ impl Message {
     }
 
     pub fn is_data_loaded(&self) -> bool {
-        !self.msg_and_id.inner.lock().data.is_empty()
+        self.msg_and_id.inner.lock().data.is_some()
     }
 
     pub async fn load_meta_if_needed(&self) -> anyhow::Result<()> {
@@ -837,12 +971,8 @@ impl Message {
         let id = self.id();
         let data = meta_spool.load(*id).await?;
         let mut inner = self.msg_and_id.inner.lock();
-        let was_not_loaded = inner.metadata.is_none();
         let metadata: MetaData = serde_json::from_slice(&data)?;
-        inner.metadata.replace(Box::new(metadata));
-        if was_not_loaded {
-            META_COUNT.inc();
-        }
+        inner.set_metadata(Box::new(metadata));
         Ok(())
     }
 
@@ -855,29 +985,21 @@ impl Message {
         &self,
         data_spool: &(dyn Spool + Send + Sync),
     ) -> anyhow::Result<Arc<Box<[u8]>>> {
-        let data = data_spool.load(*self.id()).await?;
+        let data = Arc::new(data_spool.load(*self.id()).await?.into_boxed_slice());
         let mut inner = self.msg_and_id.inner.lock();
-        let was_empty = inner.data.is_empty();
-        inner.data = Arc::new(data.into_boxed_slice());
-        if was_empty {
-            DATA_COUNT.inc();
-        }
-        Ok(inner.data.clone())
+        inner.set_data(data.clone());
+        Ok(data)
     }
 
     pub fn assign_data(&self, data: Vec<u8>) {
         let mut inner = self.msg_and_id.inner.lock();
-        let was_empty = inner.data.is_empty();
-        inner.data = Arc::new(data.into_boxed_slice());
+        inner.set_data(Arc::new(data.into_boxed_slice()));
         inner.flags.set(MessageFlags::DATA_DIRTY, true);
-        if was_empty {
-            DATA_COUNT.inc();
-        }
     }
 
     pub fn get_data_maybe_not_loaded(&self) -> Arc<Box<[u8]>> {
         let inner = self.msg_and_id.inner.lock();
-        inner.data.clone()
+        inner.data_arc()
     }
 
     pub async fn set_meta<S: AsRef<str>, V: Into<serde_json::Value>>(
@@ -995,7 +1117,7 @@ impl Message {
     ) -> anyhow::Result<AuthenticationResult> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::try_from(data.as_ref().as_ref())?;
+        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
 
         let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
         let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
@@ -1013,7 +1135,7 @@ impl Message {
     ) -> anyhow::Result<()> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::try_from(data.as_ref().as_ref())?;
+        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
         let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
         let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
         let arc = ARC::verify(&message, &**resolver).await;
@@ -1039,7 +1161,7 @@ impl Message {
     ) -> anyhow::Result<Vec<AuthenticationResult>> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::try_from(data.as_ref().as_ref())?;
+        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
 
         let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
         if parsed
@@ -1331,7 +1453,7 @@ impl Message {
                     text.push_str(content);
                     p.replace_text_body("text/plain", &*text)?;
 
-                    let new_data = msg.to_message_bytes();
+                    let new_data = msg.to_message_bytes()?;
                     self.assign_data(new_data);
                     Ok(true)
                 }
@@ -1367,7 +1489,7 @@ impl Message {
 
                     p.replace_text_body("text/html", &*text)?;
 
-                    let new_data = msg.to_message_bytes();
+                    let new_data = msg.to_message_bytes()?;
                     self.assign_data(new_data);
                     Ok(true)
                 }
@@ -1390,7 +1512,7 @@ impl Message {
         let data_bytes = data.as_ref().as_ref();
         let msg = MimePart::parse(data_bytes)?;
 
-        let mut settings = settings.map(Clone::clone).unwrap_or_default();
+        let mut settings = settings.cloned().unwrap_or_default();
 
         if fix.contains(MessageConformance::MISSING_MESSAGE_ID_HEADER)
             && settings.message_id.is_none()
@@ -1409,7 +1531,7 @@ impl Message {
         let opt_msg = msg.check_fix_conformance(check, fix, settings)?;
 
         if let Some(msg) = opt_msg {
-            let new_data = msg.to_message_bytes();
+            let new_data = msg.to_message_bytes()?;
             self.assign_data(new_data);
         }
 
@@ -1685,7 +1807,7 @@ impl UserData for Message {
             let data = this.data().await.map_err(any_err)?;
             lua.create_string(&*data)
         });
-        methods.add_method("set_data", move |_lua, this, data: mlua::String| {
+        methods.add_method("set_data", move |_lua, this, data: mlua::LuaString| {
             this.assign_data(data.as_bytes().to_vec());
             Ok(())
         });
@@ -1714,7 +1836,8 @@ impl UserData for Message {
             Ok(this.get_num_attempts())
         });
         methods.add_method("increment_num_attempts", move |_, this, _: ()| {
-            Ok(this.increment_num_attempts())
+            let _: () = this.increment_num_attempts();
+            Ok(())
         });
 
         methods.add_async_method("queue_name", move |_, this, _: ()| async move {
@@ -1799,7 +1922,7 @@ impl UserData for Message {
 
         methods.add_async_method(
             "add_authentication_results",
-            |lua, this, (serv_id, results): (mlua::String, mlua::Value)| async move {
+            |lua, this, (serv_id, results): (mlua::LuaString, mlua::Value)| async move {
                 let results: Vec<AuthenticationResult> = lua.from_value(results)?;
                 let results = AuthenticationResults {
                     serv_id: serv_id.as_bytes().as_ref().into(),
@@ -1834,7 +1957,7 @@ impl UserData for Message {
              this,
              (signer, serv_id, auth_res, opt_resolver_name): (
                 Signer,
-                mlua::String,
+                mlua::LuaString,
                 mlua::Value,
                 Option<String>,
             )| async move {
@@ -2047,8 +2170,8 @@ impl TimerEntryWithDelay for Message {
         let inner = self.msg_and_id.inner.lock();
         match inner.due {
             Some(time) => {
-                let now = Utc::now();
-                let delta = time - now;
+                let now = DateTime::now();
+                let delta = time.signed_duration_since(now);
                 delta.to_std().unwrap_or(Duration::from_millis(0))
             }
             None => Duration::from_millis(0),
@@ -2106,6 +2229,120 @@ pub(crate) mod test {
         lua.load("assert(msg:get_meta('test') == nil)")
             .exec()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_sender_marks_meta_dirty() {
+        let msg = new_msg_body(X_HDR_CONTENT);
+        // Simulate a message that has already been persisted by clearing
+        // the dirty flags that new_dirty() sets on construction.
+        {
+            let mut inner = msg.msg_and_id.inner.lock();
+            inner
+                .flags
+                .remove(MessageFlags::DATA_DIRTY | MessageFlags::META_DIRTY);
+        }
+
+        msg.set_sender(EnvelopeAddress::parse("new-sender@example.com").unwrap())
+            .await
+            .unwrap();
+
+        let inner = msg.msg_and_id.inner.lock();
+        assert!(
+            inner.flags.contains(MessageFlags::META_DIRTY),
+            "changing the sender must mark the metadata dirty"
+        );
+        assert!(
+            !inner.flags.contains(MessageFlags::DATA_DIRTY),
+            "changing the sender must not mark the data dirty"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_recipient_list_marks_meta_dirty() {
+        let msg = new_msg_body(X_HDR_CONTENT);
+        {
+            let mut inner = msg.msg_and_id.inner.lock();
+            inner
+                .flags
+                .remove(MessageFlags::DATA_DIRTY | MessageFlags::META_DIRTY);
+        }
+
+        msg.set_recipient_list(vec![
+            EnvelopeAddress::parse("new-recip@example.com").unwrap()
+        ])
+        .await
+        .unwrap();
+
+        let inner = msg.msg_and_id.inner.lock();
+        assert!(
+            inner.flags.contains(MessageFlags::META_DIRTY),
+            "changing the recipient list must mark the metadata dirty"
+        );
+        assert!(
+            !inner.flags.contains(MessageFlags::DATA_DIRTY),
+            "changing the recipient list must not mark the data dirty"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_sender_after_shrink_does_not_flag_empty_data() {
+        let msg = new_msg_body(X_HDR_CONTENT);
+        // Simulate a persisted-then-shrunk message: the dirty flags are cleared
+        // and the resident data buffer is empty (the body lives only on the
+        // spool).
+        {
+            let mut inner = msg.msg_and_id.inner.lock();
+            inner
+                .flags
+                .remove(MessageFlags::DATA_DIRTY | MessageFlags::META_DIRTY);
+            inner.data = None;
+        }
+
+        msg.set_sender(EnvelopeAddress::parse("new-sender@example.com").unwrap())
+            .await
+            .unwrap();
+
+        // Because an envelope change only dirties the metadata, save_to must
+        // not try to persist the empty data buffer, which would otherwise
+        // fail with "message data must not be empty".
+        assert!(
+            msg.get_data_if_dirty().is_none(),
+            "an envelope change must not flag the empty data buffer for saving"
+        );
+        assert!(
+            msg.needs_save(),
+            "the metadata change must still require a save"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_scheduling_marks_meta_dirty() {
+        let msg = new_msg_body(X_HDR_CONTENT);
+        {
+            let mut inner = msg.msg_and_id.inner.lock();
+            inner
+                .flags
+                .remove(MessageFlags::DATA_DIRTY | MessageFlags::META_DIRTY);
+        }
+
+        msg.set_scheduling(Some(Scheduling {
+            restriction: None,
+            first_attempt: None,
+            expires: None,
+        }))
+        .await
+        .unwrap();
+
+        let inner = msg.msg_and_id.inner.lock();
+        assert!(
+            inner.flags.contains(MessageFlags::META_DIRTY),
+            "changing the schedule must mark the metadata dirty"
+        );
+        assert!(
+            !inner.flags.contains(MessageFlags::DATA_DIRTY),
+            "changing the schedule must not mark the data dirty"
+        );
     }
 
     #[tokio::test]
@@ -2643,7 +2880,7 @@ X-Header: value\r
 Subject: Hello\r
 X-Header: another value\r
 From :Someone@somewhere\r
-Mime-Version: 1.0\r
+MIME-Version: 1.0\r
 \r
 Body
 "#
@@ -2667,7 +2904,7 @@ X-Header: value\r
 Subject: Hello\r
 X-Header: another value\r
 From: <Someone@somewhere>\r
-Mime-Version: 1.0\r
+MIME-Version: 1.0\r
 \r
 Body\r
 
@@ -2704,20 +2941,44 @@ Body\r
         let msg = new_msg_body(MULTI_HEADER_CONTENT);
         assert!(msg.get_due().is_none(), "due is implicitly now");
 
-        let now = Utc::now();
+        let now = DateTime::now();
         let one_day = chrono::Duration::try_days(1).expect("1 day to be valid");
 
         msg.set_scheduling(Some(Scheduling {
             restriction: None,
-            first_attempt: Some((now + one_day).into()),
+            first_attempt: Some(now.checked_add_signed(one_day).unwrap().into()),
             expires: None,
         }))
         .await?;
 
         let due = msg.get_due().expect("due to now be set");
-        assert!(due - now >= one_day, "due time is at least 1 day away");
+        assert!(
+            due.signed_duration_since(now) >= one_day,
+            "due time is at least 1 day away"
+        );
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn delay_by_out_of_range_errors() {
+        let msg = new_msg_body(MULTI_HEADER_CONTENT);
+        let max = chrono::Duration::MAX;
+        let err = msg.delay_by(max).await.unwrap_err();
+        k9::assert_equal!(
+            err.to_string(),
+            "due time out of range: now + PT9223372036854775.807S"
+        );
+        // The jitter addition must not panic either. Jitter is 0 to 59 random
+        // seconds. At 0 the duration stays at Duration::MAX and the overflow
+        // instead comes from adding it to now, giving the other message.
+        let err = msg.delay_by_and_jitter(max).await.unwrap_err().to_string();
+        assert!(
+            err == "due time out of range: duration + jitter"
+                || err == "due time out of range: now + PT9223372036854775.807S",
+            "unexpected error: {err}"
+        );
+        k9::assert_equal!(msg.get_due(), None);
     }
 
     #[cfg(all(test, target_pointer_width = "64"))]

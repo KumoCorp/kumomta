@@ -1,12 +1,14 @@
 use config::epoch::{get_current_epoch, ConfigEpoch};
-use config::{any_err, from_lua_value, get_or_create_module, serialize_options};
+use config::{any_err, from_lua_value, get_or_create_module, load_config, serialize_options};
 use dashmap::DashMap;
 use kumo_prometheus::declare_metric;
-use lruttl::LruCacheWithTtl;
+use kumo_prometheus::prometheus::Counter;
+use lruttl::{ItemLookup, LruCacheWithTtl, PopulateAbandoned};
 use mlua::{
     FromLua, Function, IntoLua, Lua, LuaSerdeExt, MetaMethod, MultiValue, UserData,
     UserDataMethods, UserDataRef,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -73,6 +75,8 @@ pub struct MemoizeParams {
     pub populate_timeout: Option<Duration>,
     #[serde(default)]
     pub allow_stale_reads: bool,
+    #[serde(default)]
+    pub detached: Option<bool>,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -366,6 +370,23 @@ static CACHE_POPULATED: CounterVec(
         &["cache_name"]);
 }
 
+/// Returns the call arguments as a JSON array with one entry per argument,
+/// preserving the argument count, unlike the collapsed JSON value that
+/// `multi_value_to_json_value` builds for the cache key.
+fn multi_value_to_json_args(lua: &Lua, multi: MultiValue) -> mlua::Result<Vec<serde_json::Value>> {
+    multi
+        .into_vec()
+        .into_iter()
+        .map(|v| from_lua_value(lua, v))
+        .collect()
+}
+
+/// Returns the name of the event handler the current call is running inside,
+/// or None when the call is running at top-level policy scope.
+fn calling_event_handler(lua: &Lua) -> Option<String> {
+    lua.globals().get::<String>("_KUMO_CURRENT_EVENT").ok()
+}
+
 fn multi_value_to_json_value(lua: &Lua, multi: MultiValue) -> mlua::Result<serde_json::Value> {
     let mut values = multi.into_vec();
     if values.is_empty() {
@@ -379,6 +400,106 @@ fn multi_value_to_json_value(lua: &Lua, multi: MultiValue) -> mlua::Result<serde
         }
         Ok(serde_json::Value::Array(jvalues))
     }
+}
+
+/// Looks up `key`, populating it on the calling task on a miss. Has no
+/// timeout of its own: a slow populate runs for as long as it takes and its
+/// result is still cached. If the caller is cancelled while the populate is
+/// running, the populate is aborted and nothing is cached.
+async fn populate_inline(
+    cache: &LruCacheWithTtl<CacheKey, CacheEntry>,
+    key: &CacheKey,
+    ttl: Duration,
+    lua: &Lua,
+    func: Function,
+    params: &MultiValue,
+    populate_counter: &Counter,
+) -> Result<ItemLookup<CacheEntry>, Arc<anyhow::Error>> {
+    cache
+        .get_or_try_insert(key, |_| ttl, async {
+            tracing::trace!("populate {key:?}");
+            populate_counter.inc();
+            let result: MultiValue = func.call_async(params.clone()).await?;
+            CacheEntry::from_multi_value(lua, result)
+        })
+        .await
+}
+
+/// Looks up `key`, populating it on a separate task on a miss. The populate
+/// outlives a cancelled caller and its result is still cached. A populate
+/// that exceeds `populate_timeout` is cancelled, cached as a failure, and
+/// reported here as an error.
+async fn populate_detached(
+    cache: &LruCacheWithTtl<CacheKey, CacheEntry>,
+    key: &CacheKey,
+    ttl: Duration,
+    cache_name: String,
+    registry_name: String,
+    args: Vec<serde_json::Value>,
+    populate_counter: Counter,
+) -> Result<ItemLookup<CacheEntry>, Arc<anyhow::Error>> {
+    if let Some(hit) = cache.lookup(key) {
+        return Ok(hit);
+    }
+
+    // We must load the config before this entry's populate permit is taken, in
+    // order to avoid a deadlock if the policy contains a file-scope lookup for
+    // the same cache entry as the one we're working to resolve here.
+    let config = load_config().await?;
+    // The populate task takes the context out of `handoff`. If the populate
+    // never runs because another caller satisfied the entry first, the context
+    // is still in `handoff` afterwards and goes back to the pool below.
+    let handoff = Arc::new(Mutex::new(Some(config)));
+
+    // populate_timeout reuses the sema timeout of the cache, set from
+    // MemoizeParams::populate_timeout. get_or_try_insert_detached hard-cancels
+    // the populate once it elapses: it caches a Failed entry with a 60-second
+    // TTL in place of a result, and the next lookup spawns a new populate.
+    let populate_timeout = cache.get_sema_timeout();
+    let make_fut = {
+        let handoff = handoff.clone();
+        move || async move {
+            let config = handoff
+                .lock()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("detached populate context already taken"))?;
+            let entry = {
+                let lua = config.lua()?;
+                // The function called here can be the newer policy's version
+                // if a reload re-ran the kumo.memoize call before this point.
+                // We still cache its result under the key built from
+                // epoch_at_start, not the newer epoch: we want a result
+                // produced under an older policy never mistaken for one that
+                // reflects the current policy, which is what tagging it with
+                // the newer epoch would do.
+                let func: Function = lua.named_registry_value(&registry_name).map_err(|_| {
+                    anyhow::anyhow!(
+                        "memoize populate function for cache {cache_name} is not registered in \
+                         a freshly loaded config context. This usually means the kumo.memoize \
+                         call does not run at top-level policy scope, where a config reload \
+                         would re-run it and re-register the function; it can also happen if a \
+                         policy reload removed the kumo.memoize call"
+                    )
+                })?;
+                let mut arg_vec = Vec::with_capacity(args.len());
+                for a in &args {
+                    arg_vec.push(lua.to_value_with(a, serialize_options())?);
+                }
+                populate_counter.inc();
+                let result: MultiValue = func.call_async(MultiValue::from_vec(arg_vec)).await?;
+                CacheEntry::from_multi_value(lua, result)?
+            };
+            config.put();
+            Ok::<_, anyhow::Error>(entry)
+        }
+    };
+    let result = cache
+        .get_or_try_insert_detached(key, move |_| ttl, make_fut, populate_timeout)
+        .await;
+    if let Some(config) = handoff.lock().take() {
+        config.put();
+    }
+    result
 }
 
 pub fn register(lua: &Lua) -> anyhow::Result<()> {
@@ -434,11 +555,34 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                 .map_err(any_err)?;
             let retry_on_populate_timeout = params.retry_on_populate_timeout;
             let allow_stale_reads = params.allow_stale_reads;
+            // The populate mode, fixed once here for the life of this wrapper.
+            let detached = match params.detached {
+                Some(true) => {
+                    if let Some(event) = calling_event_handler(lua) {
+                        return Err(mlua::Error::external(format!(
+                            "kumo.memoize cache `{cache_name}` sets `detached = true`, but is \
+                            being called from within the `{event}` event handler. A detached \
+                            populate reloads the policy to re-establish the populate function, \
+                            and reloading runs only top-level policy code, not event handlers. \
+                            Move this kumo.memoize call to top-level policy scope, or set \
+                            `detached = false` if the populate is fast enough to run inline."
+                        )));
+                    }
+                    true
+                }
+                Some(false) => false,
+                None => calling_event_handler(lua).is_none(),
+            };
+            let detached_explicit = params.detached;
+
+            let registry_name = format!("kumo-memoize-fn.{cache_name}");
+            lua.set_named_registry_value(&registry_name, func.clone())?;
 
             let func_ref = lua.create_registry_value(func)?;
 
             lua.create_async_function(move |lua, params: MultiValue| {
                 let cache_name = cache_name.clone();
+                let registry_name = registry_name.clone();
                 let func = lua.registry_value::<mlua::Function>(&func_ref);
                 let lookup_counter = lookup_counter.clone();
                 let hit_counter = hit_counter.clone();
@@ -449,6 +593,20 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                     let key = multi_value_to_json_value(&lua, params.clone())?;
 
                     let func = func?;
+
+                    let policy_loading = config::is_policy_loading();
+                    if policy_loading && detached_explicit == Some(true) {
+                        return Err(mlua::Error::external(format!(
+                            "kumo.memoize cache `{cache_name}` sets `detached = true`, but the \
+                            cached function is being called at file scope while the policy is \
+                            still loading. A detached populate reloads the policy to \
+                            re-establish the populate function, which would re-enter the \
+                            in-progress load and deadlock. Call this cached function from an \
+                            event handler instead, or set `detached = false` if the populate is \
+                            fast enough to run inline."
+                        )));
+                    }
+                    let run_detached = detached && !policy_loading;
 
                     let mut last_failure = None;
 
@@ -477,15 +635,30 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                         let key = serde_json::to_string(&key).map_err(any_err)?;
                         let key = (epoch_key, key);
 
-                        let value_result = cache
-                            .get_or_try_insert(&key, |_| ttl, async {
-                                tracing::trace!("populate {key:?}");
-                                populate_counter.inc();
-                                let result: MultiValue =
-                                    (func.clone()).call_async(params.clone()).await?;
-                                CacheEntry::from_multi_value(&lua, result.clone())
-                            })
-                            .await;
+                        let value_result = if run_detached {
+                            let args = multi_value_to_json_args(&lua, params.clone())?;
+                            populate_detached(
+                                &cache,
+                                &key,
+                                ttl,
+                                cache_name.clone(),
+                                registry_name.clone(),
+                                args,
+                                populate_counter.clone(),
+                            )
+                            .await
+                        } else {
+                            populate_inline(
+                                &cache,
+                                &key,
+                                ttl,
+                                &lua,
+                                func.clone(),
+                                &params,
+                                &populate_counter,
+                            )
+                            .await
+                        };
 
                         match value_result {
                             Ok(lookup) => {
@@ -499,7 +672,11 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
                             Err(err) => {
                                 tracing::error!("{cache_name} {key:?} failed: {err:#}");
                                 let error = format!("{err:#}");
-                                if !retry_on_populate_timeout {
+                                // Retry an abandoned populate even when
+                                // retry_on_populate_timeout is unset: the cache
+                                // is still empty for this key.
+                                let abandoned = err.downcast_ref::<PopulateAbandoned>().is_some();
+                                if !retry_on_populate_timeout && !abandoned {
                                     return Err(mlua::Error::external(error));
                                 }
                                 last_failure.replace(error);
@@ -553,6 +730,9 @@ mod test {
                 ttl = "1s",
                 capacity = 4,
                 name = "test_memoize_do_thing",
+                -- bare test Lua has no policy for load_config to reload, so
+                -- exercise the inline populate
+                detached = false,
             })
             return cached_do_thing() + cached_do_thing() + cached_do_thing()
         "#,
@@ -620,6 +800,9 @@ mod test {
                 ttl = "1s",
                 capacity = 4,
                 name = "test_memoize_make_foo",
+                -- bare test Lua has no policy for load_config to reload, so
+                -- exercise the inline populate
+                detached = false,
             })
             return cached_make_foo():get_value() +
                    cached_make_foo():get_value() +
@@ -693,6 +876,9 @@ mod test {
                 capacity = 4,
                 name = "test_memoize_do_thing",
                 populate_timeout = "2s",
+                -- bare test Lua has no policy for load_config to reload, so
+                -- exercise the inline populate
+                detached = false,
             })
         "#;
 

@@ -22,6 +22,26 @@ use spool::SpoolId;
 use std::sync::Arc;
 use throttle::ThrottleSpec;
 
+/// Registers `name` as a function returning the option names accepted by
+/// the `make_*` function that deserializes into `T`.
+fn register_field_names<T: serde::de::DeserializeOwned>(
+    lua: &Lua,
+    kumo_mod: &mlua::Table,
+    name: &str,
+) -> anyhow::Result<()> {
+    let fields = config::struct_field_names::<T>().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{name}: {} does not call deserialize_struct (e.g. #[serde(flatten)], a hand-written Deserialize impl, or a non-struct type)",
+            std::any::type_name::<T>()
+        )
+    })?;
+    kumo_mod.set(
+        name,
+        lua.create_function(move |_lua, ()| Ok(fields.to_vec()))?,
+    )?;
+    Ok(())
+}
+
 pub fn register(lua: &Lua) -> anyhow::Result<()> {
     let kumo_mod = get_or_create_module(lua, "kumo")?;
 
@@ -72,6 +92,13 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             };
             crate::http_server::inject_v1::set_httpinject_recipient_rate_limit(spec);
             Ok(())
+        })?,
+    )?;
+
+    kumo_mod.set(
+        "set_httpinject_concurrency_limit",
+        lua.create_function(move |_, limit: usize| {
+            crate::http_server::inject_v1::set_httpinject_concurrency_limit(limit).map_err(any_err)
         })?,
     )?;
 
@@ -182,6 +209,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             let source = EgressSource::resolve(&source_name, &mut config)
                 .await
                 .map_err(any_err)?;
+            config.put();
             lua.to_value(&source)
         })?,
     )?;
@@ -193,6 +221,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             let pool = EgressPool::resolve(pool_name.as_deref(), &mut config)
                 .await
                 .map_err(any_err)?;
+            config.put();
             lua.to_value(&pool)
         })?,
     )?;
@@ -284,6 +313,10 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
         })?,
     )?;
 
+    register_field_names::<QueueConfig>(lua, &kumo_mod, "queue_config_field_names")?;
+    register_field_names::<EgressSource>(lua, &kumo_mod, "egress_source_field_names")?;
+    register_field_names::<EsmtpDomain>(lua, &kumo_mod, "listener_domain_field_names")?;
+
     kumo_mod.set(
         "make_egress_pool",
         lua.create_function(move |lua, params: Value| {
@@ -329,7 +362,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             Some(report) => {
                 let recip = EnvelopeAddress::parse(&log_record.sender)
                     .context("log_record is somehow an invalid EnvelopeAddress")?;
-                let body = report.to_message_bytes();
+                let body = report.to_message_bytes()?;
 
                 let msg = Message::new_dirty(
                     SpoolId::new(),
@@ -358,7 +391,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     kumo_mod.set(
         "make_message",
         lua.create_function(
-            move |_lua, (sender, recip, body): (String, String, mlua::String)| {
+            move |_lua, (sender, recip, body): (String, String, mlua::LuaString)| {
                 Message::new_dirty(
                     SpoolId::new(),
                     EnvelopeAddress::parse(&sender).map_err(any_err)?,

@@ -1,11 +1,12 @@
 use crate::http_server::publish_log_batch;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::JsonLogRecord;
 use kumo_server_runtime::available_parallelism;
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 use tokio::sync::Notify;
 use tokio::task::LocalSet;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 const BATCH_SIZE: usize = 1024;
 const MAX_BACKLOG: usize = 128 * 1024;
@@ -47,7 +48,8 @@ impl BatchQueue {
                 .segments
                 .last()
                 .map(|seg| {
-                    seg.contents.len() == BATCH_SIZE || seg.started.elapsed() >= BATCH_DURATION
+                    seg.contents.len() == BATCH_SIZE
+                        || seg.started.saturating_elapsed() >= BATCH_DURATION
                 })
                 .unwrap_or(false);
 
@@ -57,7 +59,7 @@ impl BatchQueue {
     fn should_flush_based_on_time(&self) -> bool {
         self.segments
             .iter()
-            .any(|seg| seg.started.elapsed() >= BATCH_DURATION)
+            .any(|seg| seg.started.saturating_elapsed() >= BATCH_DURATION)
     }
 }
 
@@ -109,7 +111,9 @@ fn grab_segment() -> Option<Vec<JsonLogRecord>> {
     if queue
         .segments
         .last()
-        .map(|seg| seg.contents.len() >= BATCH_SIZE || seg.started.elapsed() >= BATCH_DURATION)
+        .map(|seg| {
+            seg.contents.len() >= BATCH_SIZE || seg.started.saturating_elapsed() >= BATCH_DURATION
+        })
         .unwrap_or(false)
     {
         let segment = queue.segments.pop()?;

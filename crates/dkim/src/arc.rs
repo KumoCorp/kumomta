@@ -93,7 +93,7 @@ impl ARC {
         AuthenticationResult {
             method: "arc".into(),
             method_version: None,
-            result: status.to_string().into(),
+            result: status.to_string(),
             reason: self
                 .issues
                 .first()
@@ -324,7 +324,7 @@ impl ARC {
         }
 
         let mut arc = ARC {
-            sets: arc_sets.into_iter().map(|(_k, set)| set).collect(),
+            sets: arc_sets.into_values().collect(),
             last_validated_instance: 0,
             issues,
         };
@@ -476,8 +476,9 @@ mod test {
     use super::*;
     use crate::roundtrip_test::{load_rsa_key, TEST_ZONE};
     use crate::SignerBuilder;
-    use chrono::{DateTime, TimeZone, Utc};
+    use chrono::Utc;
     use dns_resolver::TestResolver;
+    use kumo_chrono_helper::DateTime;
 
     const EXAMPLE_MESSAGE: &str = include_str!("../test/arc-example.eml");
     const EXAMPLE_MESSAGE_2: &str = include_str!("../test/arc-example-2.eml");
@@ -493,7 +494,9 @@ mod test {
     #[tokio::test]
     async fn test_parse_example_1() {
         let email = ParsedEmail::parse(EXAMPLE_MESSAGE.replace('\n', "\r\n")).unwrap();
-        let resolver = TestResolver::default().with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT);
+        let resolver = TestResolver::default()
+            .with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT)
+            .unwrap();
         let arc = ARC::verify(&email, &resolver).await;
         eprintln!("{:#?}", arc.issues);
         assert_eq!(arc.chain_validation_status(), ChainValidationStatus::Pass);
@@ -502,7 +505,9 @@ mod test {
     #[tokio::test]
     async fn test_parse_example_2() {
         let email = ParsedEmail::parse(EXAMPLE_MESSAGE_2.replace('\n', "\r\n")).unwrap();
-        let resolver = TestResolver::default().with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT);
+        let resolver = TestResolver::default()
+            .with_txt(FM3_ZONE_NAME, FM3_ZONE_TXT)
+            .unwrap();
         let arc = ARC::verify(&email, &resolver).await;
         eprintln!("{:#?}", arc.issues);
         assert_eq!(arc.chain_validation_status(), ChainValidationStatus::Pass);
@@ -518,12 +523,14 @@ mod test {
     }
 
     fn fixed_time() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap()
+        kumo_chrono_helper::DateTime::with_ymd_and_hms(&Utc, 2021, 1, 1, 0, 0, 1).unwrap()
     }
 
     #[tokio::test]
     async fn seal_1() {
-        let resolver = TestResolver::default().with_txt("s20._domainkey.example.com", TEST_ZONE);
+        let resolver = TestResolver::default()
+            .with_txt("s20._domainkey.example.com", TEST_ZONE)
+            .unwrap();
 
         let mut email_content = "Subject: hello\r\n\r\nHello\r\n".to_string();
 
@@ -582,5 +589,41 @@ mod test {
 
             email_content = sealed;
         }
+    }
+
+    /// A malformed ARC-Authentication-Results header (e.g. the non-standard
+    /// `action=none` token Microsoft 365 emits) makes the parser fail, and the
+    /// nom diagnostic stored in the issue reason spans several lines. That
+    /// multi-line reason flows unmodified into the `reason=` field of the
+    /// Authentication-Results header we emit. Encoding must remove those
+    /// newlines before the value reaches the header.
+    #[tokio::test]
+    async fn arc_verify_malformed_aar_reason_does_not_split_header() {
+        let message = concat!(
+            "ARC-Authentication-Results: i=1; example.com;\r\n",
+            "\tdmarc=pass action=none header.from=example.com\r\n",
+            "\r\n",
+            "Body\r\n",
+        );
+
+        let email = ParsedEmail::parse(message).unwrap();
+        let resolver = TestResolver::default();
+        let arc = ARC::verify(&email, &resolver).await;
+
+        assert_eq!(arc.chain_validation_status(), ChainValidationStatus::Fail);
+        // The diagnostic that is merged into the reason is multi-line.
+        assert!(arc.issues[0].reason.contains('\n'));
+
+        let ar = AuthenticationResults {
+            serv_id: "mx.example.com".into(),
+            version: None,
+            results: vec![arc.authentication_result()],
+        };
+        let encoded = mailparsing::EncodeHeaderValue::encode_value(&ar).to_string();
+
+        // Remove the structural folds. No other CR/LF may remain.
+        let unfolded = encoded.replace("\r\n\t", "");
+        assert!(!unfolded.contains('\r'), "residual CR in {encoded:?}");
+        assert!(!unfolded.contains('\n'), "residual LF in {encoded:?}");
     }
 }

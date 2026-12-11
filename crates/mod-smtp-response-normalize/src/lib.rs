@@ -1,6 +1,6 @@
-use chrono::DateTime;
 #[cfg(feature = "lua")]
 use config::get_or_create_sub_module;
+use kumo_chrono_helper::DateTime;
 #[cfg(feature = "lua")]
 use mlua::Lua;
 use regex::{RegexSet, RegexSetBuilder};

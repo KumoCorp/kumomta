@@ -1,7 +1,8 @@
 use anyhow::anyhow;
 #[cfg(unix)]
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::{get_or_create_module, get_or_create_sub_module};
+use kumo_chrono_helper::{DateTime, Instant};
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, UserDataFields};
 #[cfg(unix)]
@@ -9,7 +10,7 @@ use mod_time::Time;
 use std::fs::Metadata;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 mod file;
 
@@ -141,8 +142,9 @@ async fn cached_glob(
 
     let ttl = Duration::from_secs_f32(ttl.unwrap_or(DEFAULT_CACHE_TTL));
 
+    let expiration = Instant::now().saturating_add(ttl);
     CACHE
-        .insert(key, result.clone(), Instant::now() + ttl)
+        .insert(key, result.clone(), expiration)
         .await
         .map_err(mlua::Error::external)
 }
@@ -315,6 +317,23 @@ end
         )
         .exec_async()
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_glob_absolute_recursive() -> anyhow::Result<()> {
+        // Reproduces issue #578: an absolute pattern with a `**` component used
+        // to panic filenamegen's recursive walker and abort the process.
+        let tmp_dir = tempfile::tempdir()?;
+        let sub = tmp_dir.path().join("vmtas").join("a");
+        std::fs::create_dir_all(&sub)?;
+        let toml = sub.join("one.toml");
+        std::fs::write(&toml, b"x = 1")?;
+        std::fs::write(tmp_dir.path().join("vmtas").join("skip.txt"), b"nope")?;
+
+        let pattern = format!("{}/vmtas/**/*.toml", tmp_dir.path().display());
+        let matches = glob(pattern, None).await?;
+        k9::assert_equal!(matches, vec![toml.to_str().unwrap().to_string()]);
         Ok(())
     }
 

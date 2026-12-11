@@ -7,11 +7,17 @@ edition = "2021"
 anyhow = {workspace=true}
 dns-resolver = {path="../dns-resolver"}
 futures = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
+kumo-http-client = {path="../kumo-http-client"}
 linkme.workspace = true
 lruttl = {path="../lruttl"}
 reqwest = {workspace=true, default-features=false, features=["json", "rustls-tls"]}
+serde = {workspace=true}
 hickory-resolver = {workspace=true}
 
 [dev-dependencies]
 tokio = {workspace=true}
 k9 = {workspace=true}
+
+[lints]
+workspace = true

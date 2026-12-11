@@ -10,6 +10,7 @@ chrono = {workspace=true, features=["clock", "std", "serde"]}
 config = {path="../config"}
 data-encoding = {workspace=true}
 data-loader = {path="../data-loader"}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 mlua = {workspace=true, features=["serialize"]}
 percent-encoding = {workspace=true}
 serde = {workspace=true}
@@ -17,3 +18,6 @@ serde = {workspace=true}
 [dev-dependencies]
 k9 = {workspace=true}
 tokio = {workspace=true, features=["rt", "macros"]}
+
+[lints]
+workspace = true

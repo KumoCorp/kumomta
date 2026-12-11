@@ -11,7 +11,27 @@ local PoolSourceEntry = Record('PoolSourceEntry', {
 
 local PoolConfig = Map(String, PoolSourceEntry)
 
+local CACHED_EGRESS_SOURCE_OPTION_NAMES = nil
+
+local function is_egress_source_option_name(name)
+  if not CACHED_EGRESS_SOURCE_OPTION_NAMES then
+    CACHED_EGRESS_SOURCE_OPTION_NAMES = {}
+    for _, field in ipairs(kumo.egress_source_field_names()) do
+      CACHED_EGRESS_SOURCE_OPTION_NAMES[field] = true
+    end
+  end
+  return CACHED_EGRESS_SOURCE_OPTION_NAMES[name] == true
+end
+
+--- Checks whether `name` is a valid `kumo.make_egress_source` option and,
+--- if so, whether `value` is an acceptable value for it.
+--- Returns `is_option, err`: `is_option` is true when `name` is a known
+--- option and `value` is valid for it. `err` is non-nil only when `name`
+--- is a known option but `value` is invalid.
 local function is_egress_source_option(name, value)
+  if not is_egress_source_option_name(name) then
+    return false, nil
+  end
   local p = { [name] = value }
   if name ~= 'name' then
     -- Ensure that we have the required name field
@@ -19,13 +39,9 @@ local function is_egress_source_option(name, value)
   end
   local status, err = pcall(kumo.make_egress_source, p)
   if not status then
-    local err = typing.extract_deserialize_error(err)
-    if tostring(err):find 'invalid' then
-      return false, err
-    end
-    return false, nil
+    return false, typing.extract_deserialize_error(err)
   end
-  return status
+  return true
 end
 
 local SourceConfig = Record('SourceConfig', {
@@ -37,8 +53,8 @@ local SourcesHelperConfig = Record('SourcesHelperConfig', {
   source = Option(Map(String, SourceConfig)),
 })
 
-local function load_data_from_file(file_name, target)
-  local data = SourcesHelperConfig(utils.load_json_or_toml_file(file_name))
+local function merge_file_data(data, target)
+  local data = SourcesHelperConfig(data)
   -- print(kumo.serde.json_encode_pretty(data))
 
   for source, params in pairs(data.source or {}) do
@@ -71,8 +87,13 @@ local function load_data(data_files)
     pools = {},
   }
 
-  for _, file_name in ipairs(data_files) do
-    load_data_from_file(file_name, target)
+  -- Each await point in this populate is a place where a busy runtime can delay
+  -- resuming it, and a long enough delay makes other callers waiting on the
+  -- cache time out. Loading all of the files in one call keeps that risk to one
+  -- await instead of one per file.
+  local loaded = utils.load_json_or_toml_files(data_files)
+  for _, data in ipairs(loaded) do
+    merge_file_data(data, target)
   end
 
   -- print(kumo.json_encode_pretty(target))
@@ -118,18 +139,50 @@ local sources = require 'policy-extras.sources'
 
 sources:setup({'/opt/kumomta/etc/sources.toml'})
 ```
+
+setup accepts an optional second table of options that tune the cache
+holding the parsed source and pool data:
+
+```
+sources:setup({'/opt/kumomta/etc/sources.toml'}, {
+  -- How long the parsed data is cached before the files are read again.
+  -- Defaults to '5 minutes'.
+  cache_ttl = '5 minutes',
+
+  -- Bound how long a lookup waits for the data to be (re)loaded before it
+  -- gives up. Unset by default, which uses the built-in lruttl deadline.
+  sources_data_populate_timeout = '5s',
+
+  -- When the cached data has expired and a reload is in flight, serve the
+  -- previous data to lookups rather than making them wait for the reload.
+  -- Defaults to false. This only takes effect once a lookup has waited
+  -- sources_data_populate_timeout, so set that to a small value alongside
+  -- it. Enabling this also means edits to the source files are not picked
+  -- up on a config reload; they apply only once cache_ttl expires.
+  allow_stale_sources_data = false,
+
+  -- Retry the load once more if it hits sources_data_populate_timeout.
+  -- Defaults to false.
+  retry_sources_data_fetch_on_populate_timeout = false,
+})
+```
 ]]
 
-function mod:setup(data_files)
+function mod:setup(data_files, options)
   if mod.CONFIGURED then
     error 'sources module has already been configured'
   end
 
+  options = options or {}
+
   local cached_load_data = kumo.memoize(load_data, {
     name = 'sources_data',
-    ttl = '5 minutes',
+    ttl = options.cache_ttl or '5 minutes',
     capacity = 10,
     invalidate_with_epoch = true,
+    retry_on_populate_timeout = options.retry_sources_data_fetch_on_populate_timeout,
+    populate_timeout = options.sources_data_populate_timeout,
+    allow_stale_reads = options.allow_stale_sources_data or false,
   })
 
   mod.CONFIGURED = {
@@ -244,6 +297,11 @@ weight = 1
 
   -- Verify that an empty pool still shows up in the data
   assert(parsed.pools.AlwaysSuspended)
+
+  utils.assert_eq(is_egress_source_option('source_address', '10.0.0.1'), true)
+  local is_option, err = is_egress_source_option('not_an_option', 1)
+  utils.assert_eq(is_option, false)
+  utils.assert_eq(err, nil)
 
   local status, data_or_error = pcall(load_data, {
     kumo.serde.toml_parse [[

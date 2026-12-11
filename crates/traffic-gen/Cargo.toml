@@ -12,15 +12,20 @@ futures-util = {workspace=true}
 hdrhistogram = {workspace=true}
 humansize = {workspace=true}
 humanize-rs = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 lipsum = {workspace=true}
 mailparsing = {path="../mailparsing"}
 nix = {workspace=true, features=["resource"]}
 num-format = {workspace=true}
 rand = {workspace=true}
 reqwest = {workspace=true, default-features=false, features=["json", "rustls-tls"]}
+kumo-http-client = {path="../kumo-http-client"}
 rfc5321 = {path="../rfc5321"}
 serde = {workspace=true}
 textwrap = {workspace=true}
 throttle = {path="../throttle"}
 tokio = {workspace=true, features=["full"]}
 uuid = {workspace=true, features=["v4", "rng"]}
+
+[lints]
+workspace = true

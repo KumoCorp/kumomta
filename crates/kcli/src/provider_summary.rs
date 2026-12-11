@@ -1,11 +1,11 @@
 use anyhow::Context;
 use clap::Parser;
-use dns_resolver::MailExchanger;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use itertools::Itertools;
 use kumo_api_client::KumoApiClient;
 use lexicmp::natural_lexical_cmp;
+use mailexchanger::MailExchanger;
 use message::message::QueueNameComponents;
 use num_format::{Locale, ToFormattedString};
 use reqwest::Url;
@@ -167,38 +167,38 @@ impl ProviderSummaryCommand {
                     | "connection_count_by_provider_and_pool"
                     | "total_messages_fail_by_provider_and_source"
                     | "total_messages_transfail_by_provider_and_source"
-                    | "queued_count_by_provider_and_pool" => {
-                        if self.by_pool {
-                            let provider = m.labels().get("provider").unwrap();
-                            let pool = m.labels().get("pool").unwrap();
-                            let value = m.value() as usize;
+                    | "queued_count_by_provider_and_pool"
+                        if self.by_pool =>
+                    {
+                        let provider = m.labels().get("provider").unwrap();
+                        let pool = m.labels().get("pool").unwrap();
+                        let value = m.value() as usize;
 
-                            let entry = provider_by_pool
-                                .entry((provider.to_string(), pool.to_string()))
-                                .or_insert_with(|| ProviderMetrics {
-                                    name: provider.to_string(),
-                                    pool: Some(pool.to_string()),
-                                    ..Default::default()
-                                });
+                        let entry = provider_by_pool
+                            .entry((provider.to_string(), pool.to_string()))
+                            .or_insert_with(|| ProviderMetrics {
+                                name: provider.to_string(),
+                                pool: Some(pool.to_string()),
+                                ..Default::default()
+                            });
 
-                            match name {
-                                "total_messages_delivered_by_provider_and_source" => {
-                                    entry.delivered += value;
-                                }
-                                "total_messages_fail_by_provider_and_source" => {
-                                    entry.fail += value;
-                                }
-                                "total_messages_transfail_by_provider_and_source" => {
-                                    entry.transfail += value;
-                                }
-                                "queued_count_by_provider_and_pool" => {
-                                    entry.queue_size += value;
-                                }
-                                "connection_count_by_provider_and_pool" => {
-                                    entry.connections += value;
-                                }
-                                _ => {}
+                        match name {
+                            "total_messages_delivered_by_provider_and_source" => {
+                                entry.delivered += value;
                             }
+                            "total_messages_fail_by_provider_and_source" => {
+                                entry.fail += value;
+                            }
+                            "total_messages_transfail_by_provider_and_source" => {
+                                entry.transfail += value;
+                            }
+                            "queued_count_by_provider_and_pool" => {
+                                entry.queue_size += value;
+                            }
+                            "connection_count_by_provider_and_pool" => {
+                                entry.connections += value;
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -367,9 +367,7 @@ fn resolve_domains(
     site_to_domains: &mut HashMap<String, BTreeSet<String>>,
     site: &str,
 ) -> Option<String> {
-    if let Some(domains) = site_to_domains.get_mut(site) {
-        Some(domains.iter().join(", "))
-    } else {
-        None
-    }
+    site_to_domains
+        .get_mut(site)
+        .map(|domains| domains.iter().join(", "))
 }

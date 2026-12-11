@@ -16,7 +16,7 @@ use crate::queue::{
     DeliveryProto, IncrementAttempts, InsertContext, InsertReason, Queue, QueueConfig,
     QueueManager, QueueState,
 };
-use crate::smtp_dispatcher::{OpportunisticInsecureTlsHandshakeError, SmtpDispatcher};
+use crate::smtp_dispatcher::SmtpDispatcher;
 use crate::smtp_server::DeferredSmtpInjectionDispatcher;
 use crate::spool::SpoolManager;
 use crate::xfer::XferDispatcher;
@@ -26,10 +26,10 @@ use async_trait::async_trait;
 use config::epoch::ConfigEpoch;
 use config::{declare_event, load_config};
 use dashmap::DashMap;
-use dns_resolver::MailExchanger;
 use kumo_api_types::egress_path::{
     ConfigRefreshStrategy, EgressPathConfig, MemoryReductionPolicy, WakeupStrategy,
 };
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use kumo_server_common::hashable_weak::HashableWeak;
@@ -38,6 +38,7 @@ use kumo_server_memory::{
     get_headroom, memory_status, subscribe_to_memory_status_changes_async, MemoryStatus,
 };
 use kumo_server_runtime::{get_named_runtime, spawn, Runtime};
+use mailexchanger::MailExchanger;
 use message::message::{MessageList, QueueNameComponents};
 use message::Message;
 use parking_lot::FairMutex;
@@ -48,7 +49,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use throttle::limit::{LimitLease, LimitSpecWithDuration};
 use throttle::ThrottleSpec;
 use tokio::sync::Notify;
@@ -454,7 +455,7 @@ impl ReadyQueueManager {
                 metrics.ready_count.clone(),
             ));
             let notify_dispatcher = Arc::new(Notify::new());
-            let next_config_refresh = Instant::now() + path_config.refresh_interval;
+            let next_config_refresh = Instant::now().saturating_add(path_config.refresh_interval);
             let protocol = queue_config.borrow().protocol.clone();
 
             Arc::new(ReadyQueue {
@@ -528,7 +529,7 @@ impl ReadyQueueManager {
 
         tracing::debug!(
             "refreshed {num_due} configs out of {num_queues} ready queues in {:?}",
-            now.elapsed()
+            now.saturating_elapsed()
         );
     }
 
@@ -537,7 +538,7 @@ impl ReadyQueueManager {
         let mut memory = subscribe_to_memory_status_changes_async().await;
         let mut last_notify = Instant::now();
         let mut force_reap_deadline = None;
-        let mut age_out_time = last_notify + AGE_OUT_INTERVAL;
+        let mut age_out_time = last_notify.saturating_add(AGE_OUT_INTERVAL);
         let mut done_abort = false;
         let mut shutting_down = false;
 
@@ -567,7 +568,7 @@ impl ReadyQueueManager {
                     // Ideally we'd get notified when someone releases a relevant
                     // lease, but we don't have a mechanism for that with redis
                     // at this time.
-                    age_out_time = Instant::now() + ONE_MINUTE;
+                    age_out_time = Instant::now().saturating_add(ONE_MINUTE);
                 }
             }
 
@@ -591,7 +592,7 @@ impl ReadyQueueManager {
                     let jitter_range = (remaining.as_secs_f32() * 0.1).max(0.5);
                     let jitter = rand::random::<f32>() * jitter_range;
                     let wake_in = remaining + Duration::from_secs_f32(jitter);
-                    let watchdog_wake = Instant::now() + wake_in;
+                    let watchdog_wake = Instant::now().saturating_add(wake_in);
                     if watchdog_wake < age_out_time {
                         age_out_time = watchdog_wake;
                     }
@@ -607,7 +608,7 @@ impl ReadyQueueManager {
                         let duration = path_config.system_shutdown_timeout.unwrap_or_else(|| {
                             path_config.client_timeouts.total_message_send_duration()
                         });
-                        force_reap_deadline.replace(tokio::time::Instant::now() + duration);
+                        force_reap_deadline.replace(Instant::now().saturating_add(duration));
                         tracing::debug!("{name}: reap deadline in {duration:?}");
                     }
                 },
@@ -615,7 +616,7 @@ impl ReadyQueueManager {
                     // Push it forward by a minute, so that we don't busy loop if we are
                     // not ready to age out now (still have open connections), and are not
                     // otherwise notified in a short time span
-                    age_out_time = Instant::now() + ONE_MINUTE;
+                    age_out_time = Instant::now().saturating_add(ONE_MINUTE);
                 },
                 _ = memory.changed() => {
                     if get_headroom() == 0 {
@@ -644,7 +645,7 @@ impl ReadyQueueManager {
                     }
 
                     last_notify = Instant::now();
-                    age_out_time = last_notify + AGE_OUT_INTERVAL;
+                    age_out_time = last_notify.saturating_add(AGE_OUT_INTERVAL);
                 },
             };
 
@@ -699,7 +700,7 @@ impl ReadyQueueManager {
                 }
             } else if force_reap_deadline
                 .as_ref()
-                .map(|deadline| *deadline <= tokio::time::Instant::now())
+                .map(|deadline| *deadline <= Instant::now())
                 .unwrap_or(false)
                 && !done_abort
             {
@@ -735,7 +736,7 @@ impl ReadyQueueManager {
                     let duration = path_config.system_shutdown_timeout.unwrap_or_else(|| {
                         path_config.client_timeouts.total_message_send_duration()
                     });
-                    force_reap_deadline.replace(tokio::time::Instant::now() + duration);
+                    force_reap_deadline.replace(Instant::now().saturating_add(duration));
                     tracing::debug!("{name}: reap deadline in {duration:?}");
 
                     // Now we'll continue to loop as though we're in whole-server shutdown,
@@ -779,7 +780,7 @@ impl AtomicInstant {
 
 fn elapsed_nanos() -> u64 {
     static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    PROCESS_START.elapsed().as_nanos() as u64
+    PROCESS_START.saturating_elapsed().as_nanos() as u64
 }
 
 #[derive(Debug)]
@@ -836,7 +837,7 @@ impl DispatcherState {
             *phase,
             detail_str,
             self.session_id,
-            humantime::format_duration(self.started_at.elapsed()),
+            humantime::format_duration(self.started_at.saturating_elapsed()),
         )
     }
 }
@@ -927,8 +928,7 @@ impl ReadyQueue {
         &self,
         include_scheduled_queues: bool,
     ) -> kumo_api_types::InspectReadyQV1Response {
-        use chrono::Utc;
-        let now = Utc::now();
+        let now = DateTime::now();
         let watchdog_threshold = self.calculate_dispatcher_progress_watchdog_timeout();
 
         let (connection_rate_throttled, connection_limited) = {
@@ -969,7 +969,7 @@ impl ReadyQueue {
                 .iter()
                 .filter(|slot| !slot.handle.is_finished())
                 .map(|slot| {
-                    let age = slot.state.started_at.elapsed();
+                    let age = slot.state.started_at.saturating_elapsed();
                     let time_in_current_phase = slot.state.last_activity.elapsed();
                     let phase = (**slot.state.phase.load()).clone();
                     let detail = slot
@@ -991,8 +991,7 @@ impl ReadyQueue {
                     };
                     kumo_api_types::DispatcherSummary {
                         session_id: slot.state.session_id,
-                        started_at: now
-                            - chrono::Duration::from_std(age).unwrap_or(chrono::Duration::zero()),
+                        started_at: now.saturating_sub(age),
                         age,
                         phase,
                         detail,
@@ -1304,7 +1303,7 @@ impl ReadyQueue {
                 phase = ?*phase,
                 detail = ?detail.as_deref(),
                 time_in_phase = ?elapsed,
-                age = ?slot.state.started_at.elapsed(),
+                age = ?slot.state.started_at.saturating_elapsed(),
                 "dispatcher progress watchdog: aborting task that has not advanced for {elapsed:?} (threshold {threshold:?})"
             );
             slot.state
@@ -1467,7 +1466,7 @@ impl ReadyQueue {
         limits.sort_by_key(|(_, LimitSpecWithDuration { spec, .. })| spec.limit);
 
         // Don't wait longer than the implied expiration of a lease
-        let acquire_deadline = Instant::now() + lease_duration;
+        let acquire_deadline = Instant::now().saturating_add(lease_duration);
 
         'new_dispatcher: for _ in current_connection_count..ideal {
             let mut leases = vec![];
@@ -1572,7 +1571,7 @@ impl ReadyQueue {
         let ideal = self.ideal_connection_count(suspend);
         ideal == 0
             && self.connections.lock().is_empty()
-            && ((last_change.elapsed() >= AGE_OUT_INTERVAL)
+            && ((last_change.saturating_elapsed() >= AGE_OUT_INTERVAL)
                 || self.activity.is_shutting_down()
                 || !self.is_canonical())
             && self.ready_count() == 0
@@ -1680,7 +1679,7 @@ impl ReadyQueue {
         }
 
         *self.next_config_refresh.lock() =
-            Instant::now() + self.path_config.borrow().refresh_interval;
+            Instant::now().saturating_add(self.path_config.borrow().refresh_interval);
     }
 }
 
@@ -1755,7 +1754,7 @@ pub struct Dispatcher {
     pub suspended: Option<AdminSuspendReadyQEntryRef>,
     pub session_id: Uuid,
     leases: Vec<LimitLease>,
-    batch_started: Option<tokio::time::Instant>,
+    batch_started: Option<Instant>,
     pub states: Arc<FairMutex<ReadyQueueStates>>,
     active_bounce: ArcSwap<Option<CachedEntry<AdminBounceEntry>>>,
     num_connections: Arc<AtomicUsize>,
@@ -1983,7 +1982,6 @@ impl Dispatcher {
 
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
         enum ConnectionFailureKind {
-            OpportunisticInsecureTlsHandshakeError,
             UnplumbedSource,
             ProxyConnect,
             ProxyUnplumbedSource,
@@ -1992,9 +1990,7 @@ impl Dispatcher {
 
         impl ConnectionFailureKind {
             fn classify(err: &anyhow::Error) -> Self {
-                if err_match_anyhow::<OpportunisticInsecureTlsHandshakeError>(err).is_some() {
-                    Self::OpportunisticInsecureTlsHandshakeError
-                } else if let Some(bind) = err_match_anyhow::<BindError>(err) {
+                if let Some(bind) = err_match_anyhow::<BindError>(err) {
                     if bind.is_unplumbed() {
                         Self::UnplumbedSource
                     } else {
@@ -2081,10 +2077,6 @@ impl Dispatcher {
                         let summary = match ConnectionFailureKind::all_same(
                             &connection_failure_classifications,
                         ) {
-                            Some(ConnectionFailureKind::OpportunisticInsecureTlsHandshakeError) => {
-                                "All failures are related to OpportunisticInsecure STARTTLS. \
-                                 Consider setting enable_tls=Disabled for this site. "
-                            }
                             Some(ConnectionFailureKind::UnplumbedSource) => {
                                 "All failures are related to having an unplumbed source address. \
                                  Are the network interfaces provisioned correctly? "
@@ -2328,6 +2320,13 @@ impl Dispatcher {
         for msg in &self.msgs {
             msg.load_meta_if_needed().await?;
             msg.data().await?;
+        }
+
+        // We skip sending while the spool is unhealthy: removing a message
+        // after a successful send is also a write, and if that fails the
+        // message stays spooled and goes out again on its next retry.
+        if crate::spool::delivery_suspension_reason().is_some() {
+            return Ok(());
         }
 
         let activity = Activity::get(format!(
@@ -2700,6 +2699,17 @@ impl Dispatcher {
             return Ok(false);
         }
 
+        // obtain_message only refuses new work. It does not drain a batch that
+        // accumulated into self.msgs before the spool went unhealthy. Drain it
+        // here instead, back to the scheduled queue, without counting a
+        // delivery attempt.
+        if crate::spool::delivery_suspension_reason().is_some() {
+            tracing::trace!("{} draining ready queue: spool unhealthy", self.name);
+            self.reinsert_ready_queue(InsertReason::SpoolUnhealthy.into())
+                .await;
+            return Ok(false);
+        }
+
         for lease in &self.leases {
             self.enter_phase(DispatcherPhase::AcquiringLease {
                 label: lease.name().to_string(),
@@ -2726,7 +2736,7 @@ impl Dispatcher {
             return Ok(true);
         }
         let idle_timeout = self.path_config.borrow().client_timeouts.idle_timeout;
-        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut idle_deadline = Instant::now().saturating_add(idle_timeout);
 
         tracing::trace!(
             "have {} messages. min batch {}, max {}, latency={:?}",
@@ -2752,11 +2762,13 @@ impl Dispatcher {
             // calculation below, if we haven't already.
             if self.batch_started.is_none() {
                 // We just started a batch
-                self.batch_started.replace(tokio::time::Instant::now());
+                self.batch_started.replace(Instant::now());
             }
 
-            let batch_deadline = self.batch_started.expect("guaranteed to be set")
-                + queue_dispatcher.max_batch_latency();
+            let batch_deadline = self
+                .batch_started
+                .expect("guaranteed to be set")
+                .saturating_add(queue_dispatcher.max_batch_latency());
 
             // Use the smaller of the idle timeout and batch deadline
             // so that we don't timeout waiting for messages when we
@@ -2773,7 +2785,7 @@ impl Dispatcher {
             // Need to spawn this into a separate task otherwise the notifier future
             // isn't run in parallel
             let wait = tokio::spawn(async move {
-                tokio::time::timeout_at(idle_deadline, notify_dispatcher.notified()).await
+                tokio::time::timeout_at(idle_deadline.into(), notify_dispatcher.notified()).await
             });
 
             tokio::select! {
@@ -2831,7 +2843,7 @@ impl Dispatcher {
 pub fn ideal_connection_count(queue_size: usize, connection_limit: usize) -> usize {
     let factor = 0.023;
     let goal = (connection_limit as f32)
-        * (1. - (-1.0 * queue_size as f32 * factor).exp()).min(queue_size as f32);
+        * (1. - (-(queue_size as f32) * factor).exp()).min(queue_size as f32);
     goal.ceil().min(queue_size as f32) as usize
 }
 

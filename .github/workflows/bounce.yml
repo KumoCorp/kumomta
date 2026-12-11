@@ -5,12 +5,19 @@ on:
     branches: [ "main" ]
     paths:
       - "assets/community/bounces.toml"
+      - "assets/bounce_classifier/iana.toml"
       - ".github/workflows/bounce.yml"
+      - "crates/validate-bounces/**"
+      - "Makefile"
   pull_request:
     branches: [ "main" ]
     paths:
       - "assets/community/shaping.toml"
       - "assets/community/bounces.toml"
+      - "assets/bounce_classifier/iana.toml"
+      - ".github/workflows/bounce.yml"
+      - "crates/validate-bounces/**"
+      - "Makefile"
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,11 +26,11 @@ jobs:
   check-bounces:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7.0.0
+    - uses: actions/checkout@v7.0.1
     - name: "Install Rust"
       uses: dtolnay/rust-toolchain@stable
       with:
         toolchain: stable
     - name: validate bounces
-      run: cargo run -p validate-bounces -- assets/community/bounces.toml
+      run: make validate-bounces
 

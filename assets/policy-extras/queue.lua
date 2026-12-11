@@ -68,28 +68,39 @@ end)
 ---
 ]]
 
--- Return true if the `name` and `value` pair provided
--- is a valid queue configuration option.
--- It does this by asking the internal rust code to validate it.
-local function is_queue_config_option(name, value)
-  local p = { [name] = value }
-  local status, err = pcall(kumo.make_queue_config, p)
-  if not status then
-    local err = typing.extract_deserialize_error(err)
-    if tostring(err):find 'invalid type' then
-      return false, err
+local CACHED_QUEUE_CONFIG_OPTION_NAMES = nil
+
+local function is_queue_config_option_name(name)
+  if not CACHED_QUEUE_CONFIG_OPTION_NAMES then
+    CACHED_QUEUE_CONFIG_OPTION_NAMES = {}
+    for _, field in ipairs(kumo.queue_config_field_names()) do
+      CACHED_QUEUE_CONFIG_OPTION_NAMES[field] = true
     end
+  end
+  return CACHED_QUEUE_CONFIG_OPTION_NAMES[name] == true
+end
+
+-- Returns the tuple `(is_option, err)`. `is_option` is true when `name` is
+-- a kumo.make_queue_config option and `value` is acceptable for it.
+-- `err` is non-nil only when `name` is an option but `value` is invalid.
+local function is_queue_config_option(name, value)
+  if not is_queue_config_option_name(name) then
     return false, nil
   end
-  return status
+  local status, err = pcall(kumo.make_queue_config, { [name] = value })
+  if not status then
+    return false, typing.extract_deserialize_error(err)
+  end
+  return true
 end
 
 mod.is_queue_config_option = is_queue_config_option
 
-local Bool, List, Map, Option, Record, String, Variant =
+local Bool, List, Map, Number, Option, Record, String, Variant =
   typing.boolean,
   typing.list,
   typing.map,
+  typing.number,
   typing.option,
   typing.record,
   typing.string,
@@ -142,6 +153,9 @@ local QueueHelperSetup = Record('QueueHelperSetup', {
 
   -- This passed through to the queue_helper_data memoize cache setup
   invalidate_with_epoch = Option(Bool),
+
+  resolve_provider_cache_capacity = Option(Number),
+  resolve_provider_cache_ttl = Option(String),
 })
 
 local function parse_tenant_with_campaign(data)
@@ -150,15 +164,17 @@ local function parse_tenant_with_campaign(data)
   }
   -- print('parse_tenant_with_campaign', kumo.serde.json_encode_pretty(data))
   for k, v in pairs(data) do
-    -- Since we allow an arbitrary key to map to a campaign, and a mixture
-    -- of known-to-lua and known-to-rust options, short of replicating
-    -- the logic in the typing module here, the best option is just to
-    -- try to assign it, and if it raises an error, then it must be
-    -- a campaign value.
-    local status, result = pcall(function()
+    -- The TOML schema places campaign names as keys in the same table as
+    -- the queue options, with no marker to tell them apart. A key is a
+    -- campaign name unless it matches a TenantWithCampaignConfig field or
+    -- a known make_queue_config option name. A known option with an
+    -- invalid value is assigned anyway: the typed record then raises the
+    -- validation error, rather than the bad value being filed as a
+    -- campaign.
+    local is_option, err = is_queue_config_option(k, v)
+    if is_option or err or TenantWithCampaignConfig:has_field(k) then
       tenant[k] = v
-    end)
-    if not status then
+    else
       tenant.campaigns[k] = v
     end
   end
@@ -172,15 +188,17 @@ local function parse_domain(data)
   }
   -- print('parse_domain', kumo.serde.json_encode_pretty(data))
   for k, v in pairs(data) do
-    -- Since we allow an arbitrary key to map to a tenant, and a mixture
-    -- of known-to-lua and known-to-rust options, short of replicating
-    -- the logic in the typing module here, the best option is just to
-    -- try to assign it, and if it raises an error, then it must be
-    -- a tenant value.
-    local status, result = pcall(function()
+    -- The TOML schema places tenant names as keys in the same table as
+    -- the queue options, with no marker to tell them apart. A key is a
+    -- tenant name unless it matches a DomainConfig field or a known
+    -- make_queue_config option name. A known option with an invalid
+    -- value is assigned anyway: the typed record then raises the
+    -- validation error, rather than the bad value being filed as a
+    -- tenant.
+    local is_option, err = is_queue_config_option(k, v)
+    if is_option or err or DomainConfig:has_field(k) then
       domain[k] = v
-    end)
-    if not status then
+    else
       domain.tenants[k] = parse_tenant_with_campaign(v)
     end
   end
@@ -446,18 +464,33 @@ local function resolve_provider(domain, routing_domain)
   return nil
 end
 
-local cached_resolve_provider = kumo.memoize(resolve_provider, {
-  name = 'queue.lua_resolve_provider',
-  ttl = '1 minute',
-  invalidate_with_epoch = true,
-  capacity = 128,
-})
+local function make_cached_resolve_provider(capacity, ttl)
+  return kumo.memoize(resolve_provider, {
+    name = 'queue.lua_resolve_provider',
+    ttl = ttl or '1 minute',
+    invalidate_with_epoch = true,
+    capacity = capacity or 128,
+  })
+end
+
+-- kumo.memoize discards and rebuilds a cache when its name is registered
+-- again with different parameters. Each time a Lua state loads this file,
+-- building the cache here with the default capacity and ttl would discard
+-- whatever setup_with_options had already registered with the configured
+-- values on a previous load. Leaving cached_resolve_provider nil until
+-- setup_with_options or mod:resolve_provider first needs it avoids that
+-- repeated reset, and lets mod:resolve_provider build it with the
+-- defaults when it runs before setup_with_options.
+local cached_resolve_provider = nil
 
 -- Given a domain and optional routing_domain (set to nil if you have
 -- no explicit routing domain), determine the provider_name that would
 -- be set by the shaping layer by speculatively evaluating the egress
 -- path configuration for an unspecified source.
 function mod:resolve_provider(domain, routing_domain)
+  if not cached_resolve_provider then
+    cached_resolve_provider = make_cached_resolve_provider()
+  end
   return cached_resolve_provider(domain, routing_domain)
 end
 
@@ -474,6 +507,11 @@ function mod:setup_with_options(options)
     capacity = 10,
     invalidate_with_epoch = options.invalidate_with_epoch,
   })
+
+  cached_resolve_provider = make_cached_resolve_provider(
+    options.resolve_provider_cache_capacity,
+    options.resolve_provider_cache_ttl
+  )
 
   local helper = {
     file_names = options.file_names,
@@ -750,6 +788,36 @@ egress_pool = "bar"
     'bar'
   )
 
+  -- A name that is not a QueueConfig field is never an option, whatever
+  -- its value. A QueueConfig field with an invalid value reports the error
+  -- rather than answering "not an option".
+  utils.assert_eq(is_queue_config_option('max_age', '3 days'), true)
+  local is_option, err = is_queue_config_option('tenants', {})
+  utils.assert_eq(is_option, false)
+  utils.assert_eq(err, nil)
+  local is_option, err = is_queue_config_option('max_age', 'bogus')
+  utils.assert_eq(is_option, false)
+  assert(err ~= nil)
+
+  -- A bad value for a known option is a load error.
+  local status, err = pcall(merge_data, {
+    kumo.toml_parse [=[
+[queue.'example.com']
+ max_age = 'bogus'
+]=],
+  })
+  assert(not status)
+  utils.assert_matches(err, "invalid value for field 'max_age'")
+
+  local status, err = pcall(merge_data, {
+    kumo.toml_parse [=[
+[queue.'example.com'.'mytenant']
+ retry_interval = 'bogus'
+]=],
+  })
+  assert(not status)
+  utils.assert_matches(err, "invalid value for field 'retry_interval'")
+
   utils.assert_eq(resolve_overall_throttle_specs(data, nil, nil), {})
   utils.assert_eq(
     resolve_overall_throttle_specs(data, 'some-tenant', nil),
@@ -785,6 +853,44 @@ egress_pool = "bar"
   apply_impl(msg, data)
   utils.assert_eq(msg:get_meta 'tenant', 'mytenant')
   utils.assert_eq(msg:get_meta 'routing_domain', '[10.0.0.1]')
+
+  -- Existing policies call mod:resolve_provider without ever calling
+  -- setup_with_options, so it must still return a usable result in that
+  -- case, falling back to the default cache capacity (128) and ttl
+  -- ('1 minute') from make_cached_resolve_provider.
+  utils.assert_eq(mod:resolve_provider('[127.0.0.1]', nil), nil)
+
+  -- Invalid cache parameters are reported by setup itself, rather than
+  -- by the first get_queue_config event that resolves a provider.
+  local status, err = pcall(mod.setup_with_options, mod, {
+    file_names = { {} },
+    resolve_provider_cache_ttl = 'bogus',
+  })
+  assert(not status)
+  utils.assert_matches(tostring(err), 'bogus')
+  utils.assert_eq(mod.CONFIGURED, nil)
+
+  local status, err = pcall(mod.setup_with_options, mod, {
+    file_names = { {} },
+    resolve_provider_cache_capacity = 'lots',
+  })
+  assert(not status)
+  utils.assert_matches(err, 'resolve_provider_cache_capacity')
+  utils.assert_eq(mod.CONFIGURED, nil)
+
+  mod:setup_with_options {
+    file_names = { {} },
+    resolve_provider_cache_capacity = 4096,
+    resolve_provider_cache_ttl = '5 minutes',
+  }
+  utils.assert_eq(
+    mod.CONFIGURED.options.resolve_provider_cache_capacity,
+    4096
+  )
+  utils.assert_eq(
+    mod.CONFIGURED.options.resolve_provider_cache_ttl,
+    '5 minutes'
+  )
 end
 
 return mod

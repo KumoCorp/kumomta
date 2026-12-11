@@ -1,4 +1,4 @@
-use crate::parser::{Command, MaybePartialCommand};
+use crate::parser::{Command, CommandVerb, MaybePartialCommand};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -178,6 +178,34 @@ pub struct Response {
 }
 
 impl Response {
+    /// Parses a complete SMTP reply as it appears on the wire: one or
+    /// more lines, separated by either LF or CRLF, where every line
+    /// except the last is a `NNN-` continuation line.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        let first = lines.next().ok_or_else(|| "empty response".to_string())?;
+        let mut parsed = parse_response_line(first)
+            .map_err(|line| format!("malformed response line: {line:?}"))?;
+        let mut builder = ResponseBuilder::new(&parsed);
+
+        for line in lines {
+            if parsed.is_final {
+                return Err(format!("response line {line:?} follows the final line"));
+            }
+            parsed = parse_response_line(line)
+                .map_err(|line| format!("malformed response line: {line:?}"))?;
+            builder
+                .add_line(&parsed)
+                .map_err(|line| format!("response line {line:?} has a different code"))?;
+        }
+
+        if !parsed.is_final {
+            return Err("response has no final line".to_string());
+        }
+
+        Ok(builder.build(None))
+    }
+
     pub fn to_single_line(&self) -> String {
         let mut line = format!("{} ", self.code);
 
@@ -268,26 +296,35 @@ impl Response {
     /// a separate connection
     pub fn was_due_to_message(&self) -> bool {
         if let Some(command) = &self.command {
-            if let Ok(MaybePartialCommand::Full(cmd)) = Command::parse(command) {
-                return match cmd {
-                    Command::MailFrom { .. }
-                    | Command::RcptTo { .. }
-                    | Command::Data
-                    | Command::DataDot => true,
-                    Command::Ehlo(_)
-                    | Command::Helo(_)
-                    | Command::Lhlo(_)
-                    | Command::Rset
-                    | Command::Quit
-                    | Command::StartTls
-                    | Command::Vrfy(_)
-                    | Command::Expn(_)
-                    | Command::Noop(_)
-                    | Command::Help(_)
-                    | Command::Auth { .. }
-                    | Command::Unknown(_)
-                    | Command::XClient(_) => false,
-                };
+            match Command::parse(command) {
+                Ok(MaybePartialCommand::Full(cmd)) => {
+                    return match cmd {
+                        Command::MailFrom { .. }
+                        | Command::RcptTo { .. }
+                        | Command::Data
+                        | Command::DataDot => true,
+                        Command::Ehlo(_)
+                        | Command::Helo(_)
+                        | Command::Lhlo(_)
+                        | Command::Rset
+                        | Command::Quit
+                        | Command::StartTls
+                        | Command::Vrfy(_)
+                        | Command::Expn(_)
+                        | Command::Noop(_)
+                        | Command::Help(_)
+                        | Command::Auth { .. }
+                        | Command::Unknown(_)
+                        | Command::XClient(_) => false,
+                    };
+                }
+                Ok(MaybePartialCommand::Partial { verb, .. }) => {
+                    return matches!(
+                        verb,
+                        CommandVerb::Mail | CommandVerb::Rcpt | CommandVerb::Data
+                    );
+                }
+                Err(_) => {}
             }
         }
 
@@ -372,6 +409,26 @@ impl ResponseLine<'_> {
             if self.is_final { " " } else { "-" },
             self.content
         )
+    }
+}
+
+/// Parses a line of an SMTP reply, without its line terminator. On failure,
+/// returns the malformed line.
+pub(crate) fn parse_response_line(line: &'_ str) -> Result<ResponseLine<'_>, String> {
+    if line.len() < 4 {
+        return Err(line.to_string());
+    }
+
+    match line.as_bytes()[3] {
+        b' ' | b'-' => match line[0..3].parse::<u16>() {
+            Ok(code) => Ok(ResponseLine {
+                code,
+                is_final: line.as_bytes()[3] == b' ',
+                content: &line[4..],
+            }),
+            Err(_) => Err(line.to_string()),
+        },
+        _ => Err(line.to_string()),
     }
 }
 
@@ -470,5 +527,146 @@ mod test {
         assert_eq!(parse_enhanced_status_code("2.0.0.1 w00t"), None);
 
         assert_eq!(parse_enhanced_status_code("2.0.0.1w00t"), None);
+    }
+
+    #[test]
+    fn due_to_message() {
+        fn due(command: &str) -> bool {
+            Response {
+                code: 535,
+                enhanced_code: None,
+                content: String::new(),
+                command: Some(command.to_string()),
+            }
+            .was_due_to_message()
+        }
+
+        assert!(due("MAIL FROM:<user@example.com>"));
+        assert!(due("RCPT TO:<user@example.com>"));
+        assert!(!due("EHLO example.com"));
+        assert!(!due("AUTH PLAIN dXNlcjpwYXNz"));
+        // A rejected AUTH with its base64 redacted parses only as a Partial
+        // Auth, and must classify the same as the unredacted form.
+        assert!(!due("AUTH PLAIN [REDACTED]"));
+    }
+
+    #[test]
+    fn response_line_parsing() {
+        assert_eq!(
+            parse_response_line("220 woot").unwrap(),
+            ResponseLine {
+                code: 220,
+                is_final: true,
+                content: "woot"
+            }
+        );
+        assert_eq!(
+            parse_response_line("220-woot").unwrap(),
+            ResponseLine {
+                code: 220,
+                is_final: false,
+                content: "woot"
+            }
+        );
+
+        k9::assert_equal!(parse_response_line("220_woot").unwrap_err(), "220_woot");
+        k9::assert_equal!(parse_response_line("not really").unwrap_err(), "not really");
+    }
+
+    #[test]
+    fn multi_line_response() {
+        assert_eq!(
+            Response::parse("220-woot\n220-more\n220 done").unwrap(),
+            Response {
+                code: 220,
+                enhanced_code: None,
+                content: "woot\nmore\ndone".to_string(),
+                command: None
+            }
+        );
+
+        k9::assert_equal!(
+            Response::parse("220-woot\n221-more\n220 done").unwrap_err(),
+            "response line \"221-more\" has a different code"
+        );
+
+        k9::assert_equal!(
+            Response::parse("220-woot\n220-more\n221 done").unwrap_err(),
+            "response line \"221 done\" has a different code"
+        );
+
+        assert_eq!(
+            Response::parse("220-4.1.0 woot\n220-more\n220 done").unwrap(),
+            Response {
+                code: 220,
+                enhanced_code: Some(EnhancedStatusCode {
+                    class: 4,
+                    subject: 1,
+                    detail: 0
+                }),
+                content: "woot\nmore\ndone".to_string(),
+                command: None
+            }
+        );
+
+        // Stripped from every line here, not just the first
+        assert_eq!(
+            Response::parse("220-4.1.0 woot\n220-4.1.0 more\n220 done").unwrap(),
+            Response {
+                code: 220,
+                enhanced_code: Some(EnhancedStatusCode {
+                    class: 4,
+                    subject: 1,
+                    detail: 0
+                }),
+                content: "woot\nmore\ndone".to_string(),
+                command: None
+            }
+        );
+
+        // ... but only if the code matches that of the first line
+        assert_eq!(
+            Response::parse("220-4.1.0 woot\n220-4.1.0 more\n220 5.5.5 done").unwrap(),
+            Response {
+                code: 220,
+                enhanced_code: Some(EnhancedStatusCode {
+                    class: 4,
+                    subject: 1,
+                    detail: 0
+                }),
+                content: "woot\nmore\n5.5.5 done".to_string(),
+                command: None
+            }
+        );
+    }
+
+    #[test]
+    fn response_parse_errors() {
+        k9::assert_equal!(Response::parse("").unwrap_err(), "empty response");
+        k9::assert_equal!(
+            Response::parse("220-woot").unwrap_err(),
+            "response has no final line"
+        );
+        k9::assert_equal!(
+            Response::parse("220 woot\r\n220 more").unwrap_err(),
+            "response line \"220 more\" follows the final line"
+        );
+        k9::assert_equal!(
+            Response::parse("220-woot\r\nbogus").unwrap_err(),
+            "malformed response line: \"bogus\""
+        );
+        k9::assert_equal!(
+            Response::parse("550 5.1.1 no such user\r\n").unwrap(),
+            Response {
+                code: 550,
+                enhanced_code: Some(EnhancedStatusCode {
+                    class: 5,
+                    subject: 1,
+                    detail: 1
+                }),
+                content: "no such user".to_string(),
+                command: None
+            }
+        );
     }
 }

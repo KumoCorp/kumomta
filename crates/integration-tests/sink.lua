@@ -3,12 +3,28 @@ local kumo = require 'kumo'
 
 local TEST_DIR = os.getenv 'KUMOD_TEST_DIR'
 
+--- Returns the list of SMTP auth mechanisms from the JSON list in the
+--- KUMOD_SMTP_AUTH_MECHANISMS environment variable, or nil if that
+--- variable is not set.
+function smtp_auth_mechanisms()
+  local value = os.getenv 'KUMOD_SMTP_AUTH_MECHANISMS'
+  if value == nil then
+    return nil
+  end
+  return kumo.serde.json_parse(value)
+end
+
 kumo.on('init', function()
   kumo.configure_accounting_db_path ':memory:'
+  kumo.aaa.configure_acct_log {
+    log_dir = TEST_DIR .. '/acct',
+    max_segment_duration = '1s',
+  }
 
   kumo.start_esmtp_listener {
     listen = '127.0.0.1:0',
     relay_hosts = { '0.0.0.0/0' },
+    smtp_auth_mechanisms = smtp_auth_mechanisms(),
   }
 
   kumo.configure_local_logs {
@@ -17,11 +33,13 @@ kumo.on('init', function()
   }
 
   kumo.define_spool {
+    kind = 'RocksDB',
     name = 'data',
     path = TEST_DIR .. '/data-spool',
   }
 
   kumo.define_spool {
+    kind = 'RocksDB',
     name = 'meta',
     path = TEST_DIR .. '/meta-spool',
   }
@@ -46,14 +64,33 @@ kumo.on('http_server_validate_auth_basic', function(user, password)
   return simple_auth_check(user, password)
 end)
 
-kumo.on('smtp_server_auth_plain', function(authz, authc, password)
-  print(
-    string.format(
-      "AUTH PLAIN: authz='%s' authc='%s' pass='%s'",
-      authz,
-      authc,
-      password
+kumo.on(
+  'smtp_server_auth_plain',
+  function(authz, authc, password, conn_meta, mechanism)
+    print(
+      string.format(
+        "AUTH %s: authz='%s' authc='%s' pass='%s'",
+        mechanism,
+        authz,
+        authc,
+        password
+      )
     )
-  )
-  return simple_auth_check(authc, password)
-end)
+    if not simple_auth_check(authc, password) then
+      return false
+    end
+    if mechanism == 'LOGIN' then
+      return {
+        identities = {
+          { identity = authc, context = 'SmtpAuthLogin' },
+        },
+      }
+    end
+    return {
+      identities = {
+        { identity = authz, context = 'SmtpAuthPlainAuthorization' },
+        { identity = authc, context = 'SmtpAuthPlainAuthentication' },
+      },
+    }
+  end
+)

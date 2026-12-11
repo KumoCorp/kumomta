@@ -9,7 +9,7 @@ use crate::queue::config::QueueConfig;
 use crate::queue::delivery_proto::DeliveryProto;
 use crate::queue::insert_context::{InsertContext, InsertReason};
 use crate::queue::maintainer::{maintain_named_queue, QMAINT_RUNTIME};
-use crate::queue::manager::{QueueManager, MANAGER, SCHEDULED_QUEUE_COUNT};
+use crate::queue::manager::QueueManager;
 use crate::queue::metrics::ScheduledMetrics;
 use crate::queue::strategy::{QueueInsertResult, QueueStrategy, QueueStructure};
 use crate::queue::{opt_timeout_at, IncrementAttempts, InsertResult, ReadyQueueFull};
@@ -26,12 +26,13 @@ use config::{declare_event, load_config, LuaConfig};
 use humantime::format_duration;
 use kumo_api_types::egress_path::{ConfigRefreshStrategy, MemoryReductionPolicy};
 use kumo_api_types::xfer::XferProtocol;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use kumo_server_lifecycle::{is_shutting_down, Activity, ShutdownSubcription};
 use kumo_server_runtime::{get_main_runtime, spawn, spawn_blocking_on};
 use kumo_template::TemplateEngine;
+use mailexchanger::MxResolveError;
 use message::queue_name::QueueNameComponents;
 use message::Message;
 use parking_lot::FairMutex;
@@ -39,7 +40,7 @@ use rfc5321::{EnhancedStatusCode, Response};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use throttle::ThrottleResult;
 use timeq::TimerEntryWithDelay;
 use tokio::sync::Notify;
@@ -119,7 +120,8 @@ impl Queue {
 
         let activity = Activity::get(format!("Queue {name}"))?;
         let strategy = queue_config.strategy;
-        let next_config_refresh = FairMutex::new(Instant::now() + queue_config.refresh_interval);
+        let next_config_refresh =
+            FairMutex::new(Instant::now().saturating_add(queue_config.refresh_interval));
 
         let queue_config = ConfigHandle::new(queue_config);
         let site_name = match ReadyQueueManager::compute_queue_name(
@@ -136,8 +138,10 @@ impl Queue {
                 // queue for this domain.
                 // We'll base it off the effective routing domain, but throw in a string to
                 // help indicate at a glance that there is an issue with its DNS
-                let reason = format!("{err:#}");
-                let reason = if reason.contains("NXDOMAIN") {
+                let reason = if err
+                    .downcast_ref::<MxResolveError>()
+                    .is_some_and(MxResolveError::is_nxdomain)
+                {
                     "NXDOMAIN"
                 } else {
                     // Any other DNS resolution failure
@@ -248,11 +252,11 @@ impl Queue {
         tracing::debug!(
             "refreshed {num_due} configs, reaped {num_reaped} \
              out of {num_queues} scheduled queues in {:?}",
-            now.elapsed()
+            now.saturating_elapsed()
         );
     }
 
-    fn check_reap(&self, now: Instant) -> bool {
+    fn check_reap(self: &Arc<Self>, now: Instant) -> bool {
         if !self.queue.is_empty() {
             return false;
         }
@@ -260,17 +264,9 @@ impl Queue {
         let idle_at: Instant = *self.last_change.lock();
         let reap_after = self.queue_config.borrow().reap_interval;
 
-        if now >= idle_at + reap_after {
-            // NOT using QueueManager::remove here because we need to
-            // be atomic wrt. another resolve operation
-
-            if MANAGER
-                .named
-                .remove_if(self.name.as_str(), |_key, _q| self.queue.is_empty())
-                .is_some()
-            {
+        if now >= idle_at.saturating_add(reap_after) {
+            if QueueManager::remove_handle_if(self.name.as_str(), self, || self.queue.is_empty()) {
                 tracing::debug!("idling out queue {}", self.name);
-                SCHEDULED_QUEUE_COUNT.dec();
             }
 
             return true;
@@ -319,6 +315,7 @@ impl Queue {
             if let Ok(queue_config) = Queue::call_get_queue_config(&self.name, &mut config).await {
                 match EgressPool::resolve(queue_config.egress_pool.as_deref(), &mut config).await {
                     Ok(pool) => {
+                        config.put();
                         if !self.source_selector.load().equivalent(&pool) {
                             self.source_selector
                                 .store(EgressPoolSourceSelector::new(&pool).into());
@@ -354,7 +351,7 @@ impl Queue {
             }
         }
         *self.next_config_refresh.lock() =
-            Instant::now() + self.queue_config.borrow().refresh_interval;
+            Instant::now().saturating_add(self.queue_config.borrow().refresh_interval);
     }
 
     /// Insert into the timeq, and updates the counters.
@@ -400,7 +397,9 @@ impl Queue {
                         &REBIND_MESSAGE_SIG,
                         (msg.clone(), rebind.request.data.clone()),
                     )
-                    .await
+                    .await?;
+                config.put();
+                Ok(())
             } else {
                 for (k, v) in &rebind.request.data {
                     msg.set_meta(k, v.clone()).await?;
@@ -768,138 +767,74 @@ impl Queue {
         msg.delay_by(delay).await
     }
 
-    async fn increment_attempts_and_update_delay(
-        &self,
-        msg: Message,
-    ) -> anyhow::Result<Option<Message>> {
-        let id = *msg.id();
-        // Pre-calculate the delay, prior to incrementing the number of attempts,
-        // as the delay_for_attempt uses a zero-based attempt number to figure
-        // the interval
-        let num_attempts = msg.get_num_attempts();
-        let delay = self.queue_config.borrow().delay_for_attempt(num_attempts);
-        msg.increment_num_attempts();
+    /// Expire `msg` when its due time has reached its deadline: the
+    /// per-message `expires` from set_scheduling when present, otherwise the
+    /// queue's max_age measured from the message's creation. A message with no
+    /// due time is treated as due now. On expiry, this logs an Expiration
+    /// record and removes the message from the spool. It returns `Ok(true)`
+    /// when it expired the message, in which case the caller must not go on
+    /// to insert it.
+    async fn expire_if_past_deadline(
+        self: &Arc<Self>,
+        msg: &Message,
+        due: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
+        let now = DateTime::now();
+        // A due time already in the past means the message is due now,
+        // since it cannot be delivered before the present moment.
+        let due = due.unwrap_or(now).max(now);
 
-        // Compute some jitter. The default retry_interval is 20 minutes for
-        // which 1 minute is desired. To accomodate different intervals we translate
-        // that to allowing up to 1/20th of the retry_interval as jitter, but we
-        // cap it to 1 minute so that it doesn't result in excessive divergence
-        // for very large intervals.
-        let jitter_magnitude =
-            (self.queue_config.borrow().retry_interval.as_secs_f32() / 20.0).min(60.0);
-        let jitter = (rand::random::<f32>() * jitter_magnitude) - (jitter_magnitude / 2.0);
-        let delay = kumo_chrono_helper::seconds(delay.num_seconds() + jitter as i64)?;
-
-        match msg.get_scheduling().await?.and_then(|sched| sched.expires) {
-            Some(expires) => {
-                // Per-message expiry
-                match msg.delay_by(delay).await? {
-                    Some(next_due) => {
-                        if next_due >= expires {
-                            tracing::debug!(
-                                "expiring {id} {next_due} > scheduled expiry {expires}"
-                            );
-                            log_disposition(LogDisposition {
-                                kind: RecordType::Expiration,
-                                msg,
-                                site: "",
-                                peer_address: None,
-                                response: Response {
-                                    code: 551,
-                                    enhanced_code: Some(EnhancedStatusCode {
-                                        class: 5,
-                                        subject: 4,
-                                        detail: 7,
-                                    }),
-                                    content: format!(
-                                        "Next delivery time would be at {next_due} \
-                                        which exceeds the expiry time {expires} \
-                                        configured via set_scheduling"
-                                    ),
-                                    command: None,
-                                },
-                                egress_pool: self.queue_config.borrow().egress_pool.as_deref(),
-                                egress_source: None,
-                                relay_disposition: None,
-                                delivery_protocol: None,
-                                tls_info: None,
-                                source_address: None,
-                                provider: self.queue_config.borrow().provider_name.as_deref(),
-                                session_id: None,
-                                recipient_list: None,
-                            })
-                            .await;
-                            SpoolManager::remove_from_spool(id).await?;
-                            return Ok(None);
-                        }
-                        tracing::trace!(
-                            "increment_attempts_and_update_delay: delaying {id} \
-                            by {delay} (num_attempts={num_attempts}), next_due={next_due:?}"
-                        );
-                    }
-                    None => {
-                        // Due immediately; cannot be an expiry.
-                        // I really wouldn't expect to hit this ever; seems impossible!
-                        tracing::trace!(
-                            "increment_attempts_and_update_delay: delaying {id} \
-                            by {delay} (num_attempts={num_attempts}), next_due=immediately"
-                        );
-                    }
-                }
-            }
+        let content = match msg.get_scheduling().await?.and_then(|sched| sched.expires) {
+            Some(expires) if due >= expires => format!(
+                "Next delivery time would be at {due} which exceeds the \
+                expiry time {expires} configured via set_scheduling"
+            ),
+            Some(_) => return Ok(false),
             None => {
-                // Regular queue based expiry
-
-                let now = Utc::now();
                 let max_age = self.queue_config.borrow().get_max_age();
-                let age = msg.age(now);
-                let delayed_age = age + delay;
-                if delayed_age > max_age {
-                    let delayed_age =
-                        format_duration(delayed_age.to_std().unwrap_or(Duration::ZERO));
-                    let max_age = format_duration(max_age.to_std().unwrap_or(Duration::ZERO));
-                    tracing::debug!("expiring {id} {delayed_age} > {max_age}");
-                    log_disposition(LogDisposition {
-                        kind: RecordType::Expiration,
-                        msg,
-                        site: "",
-                        peer_address: None,
-                        response: Response {
-                            code: 551,
-                            enhanced_code: Some(EnhancedStatusCode {
-                                class: 5,
-                                subject: 4,
-                                detail: 7,
-                            }),
-                            content: format!(
-                                "Next delivery time would be {delayed_age} \
-                        after creation, which exceeds max_age={max_age}"
-                            ),
-                            command: None,
-                        },
-                        egress_pool: self.queue_config.borrow().egress_pool.as_deref(),
-                        egress_source: None,
-                        relay_disposition: None,
-                        delivery_protocol: None,
-                        tls_info: None,
-                        source_address: None,
-                        provider: self.queue_config.borrow().provider_name.as_deref(),
-                        session_id: None,
-                        recipient_list: None,
-                    })
-                    .await;
-                    SpoolManager::remove_from_spool(id).await?;
-                    return Ok(None);
+                let due_age = msg.age(due);
+                if due_age < max_age {
+                    return Ok(false);
                 }
-                let next_due = msg.delay_by(delay).await?;
-                tracing::trace!(
-                    "increment_attempts_and_update_delay: delaying {id} \
-                    by {delay} (num_attempts={num_attempts}), next_due={next_due:?}"
-                );
+                format!(
+                    "Next delivery time would be {due_age} after creation, \
+                    which exceeds max_age={max_age}",
+                    due_age = format_duration(due_age.to_std().unwrap_or(Duration::ZERO)),
+                    max_age = format_duration(max_age.to_std().unwrap_or(Duration::ZERO)),
+                )
             }
-        }
+        };
 
-        Ok(Some(msg))
+        let id = *msg.id();
+        tracing::debug!("expiring {id}: {content}");
+        log_disposition(LogDisposition {
+            kind: RecordType::Expiration,
+            msg: msg.clone(),
+            site: "",
+            peer_address: None,
+            response: Response {
+                code: 551,
+                enhanced_code: Some(EnhancedStatusCode {
+                    class: 5,
+                    subject: 4,
+                    detail: 7,
+                }),
+                content,
+                command: None,
+            },
+            egress_pool: self.queue_config.borrow().egress_pool.as_deref(),
+            egress_source: None,
+            relay_disposition: None,
+            delivery_protocol: None,
+            tls_info: None,
+            source_address: None,
+            provider: self.queue_config.borrow().provider_name.as_deref(),
+            session_id: None,
+            recipient_list: None,
+        })
+        .await;
+        SpoolManager::remove_from_spool(id).await?;
+        Ok(true)
     }
 
     /// Performs the raw re-insertion of a message into a scheduled queue.
@@ -913,59 +848,15 @@ impl Queue {
         context: InsertContext,
     ) -> anyhow::Result<()> {
         if increment_attempts == IncrementAttempts::Yes {
-            match self.increment_attempts_and_update_delay(msg).await? {
-                Some(msg) => {
-                    return self.insert(msg, context, None).await;
-                }
-                None => {
-                    // It was expired and removed from the spool
-                    return Ok(());
-                }
-            };
+            self.increment_attempts_and_update_delay_without_expiry(&msg)
+                .await?;
         } else if let Some(delay) = delay {
             msg.delay_by(delay).await?;
         } else {
             msg.delay_with_jitter(60).await?;
         }
 
-        if let Some(due) = msg.get_due() {
-            let max_age = self.queue_config.borrow().get_max_age();
-            // The age of the message at its next due time
-            let due_age = msg.age(due);
-            if due_age >= max_age {
-                let id = *msg.id();
-                tracing::debug!("expiring {id} {due_age} > {max_age}");
-                log_disposition(LogDisposition {
-                    kind: RecordType::Expiration,
-                    msg,
-                    site: "localhost",
-                    peer_address: None,
-                    response: Response {
-                        code: 551,
-                        enhanced_code: Some(EnhancedStatusCode {
-                            class: 5,
-                            subject: 4,
-                            detail: 7,
-                        }),
-                        content: format!("Next delivery time {due_age} > {max_age}"),
-                        command: None,
-                    },
-                    egress_pool: self.queue_config.borrow().egress_pool.as_deref(),
-                    egress_source: None,
-                    relay_disposition: None,
-                    delivery_protocol: None,
-                    tls_info: None,
-                    source_address: None,
-                    provider: self.queue_config.borrow().provider_name.as_deref(),
-                    session_id: None,
-                    recipient_list: None,
-                })
-                .await;
-                SpoolManager::remove_from_spool(id).await?;
-                return Ok(());
-            }
-        }
-
+        // insert expires the message if its new due time is past its deadline.
         self.insert(msg, context, None).await?;
 
         Ok(())
@@ -979,10 +870,16 @@ impl Queue {
     ) -> anyhow::Result<InsertResult> {
         tracing::trace!("insert_delayed {}", msg.id());
 
-        match msg.get_due() {
+        let due = msg.get_due();
+
+        if self.expire_if_past_deadline(&msg, due).await? {
+            return Ok(InsertResult::Expired);
+        }
+
+        match due {
             None => Ok(InsertResult::Ready(msg)),
             Some(due) => {
-                let now = Utc::now();
+                let now = DateTime::now();
                 if due <= now {
                     Ok(InsertResult::Ready(msg))
                 } else {
@@ -1012,6 +909,7 @@ impl Queue {
         loop {
             match self.insert_delayed(msg.clone(), context.clone()).await? {
                 InsertResult::Delayed => return Ok(()),
+                InsertResult::Expired => return Ok(()),
                 // Maybe delay_with_jitter computed an immediate
                 // time? Let's try again
                 InsertResult::Ready(_) => {
@@ -1095,9 +993,12 @@ impl Queue {
                 context.note(InsertReason::ScheduledForLater);
             }
 
-            let now = Utc::now();
+            let now = DateTime::now();
             let due = msg.get_due().unwrap_or(now);
-            let due_in = (due - now).to_std().unwrap_or(Duration::ZERO);
+            let due_in = due
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or(Duration::ZERO);
 
             log_disposition(LogDisposition {
                 kind: RecordType::Delayed,
@@ -1158,11 +1059,6 @@ impl Queue {
         mut context: InsertContext,
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
-        // Spool-health check goes before any other admin action.  A
-        // bounce or suspend cleanup would call into the spool's
-        // remove path that we cannot satisfy while unhealthy, so we
-        // hold the message until either the gate clears or the
-        // process is restarted.
         if let Some(reason) = crate::spool::delivery_suspension_reason() {
             return crate::spool::log_and_requeue_for_unhealthy_spool(
                 msg, &self.name, None, reason,
@@ -1274,7 +1170,7 @@ impl Queue {
         .await?;
 
         if let Some(due) = msg.get_due() {
-            let now = Utc::now();
+            let now = DateTime::now();
             if due > now {
                 tracing::trace!(
                     "{}: throttle_insert_ready_queue event throttled message rate, due={due:?}",
@@ -1604,12 +1500,12 @@ impl Queue {
                                         {expanded_maildir_path} for queue {name}"
                                     )
                                 })?;
-                                Ok(md.store_new(&msg_data).with_context(|| {
+                                md.store_new(&msg_data).with_context(|| {
                                     format!(
                                         "failed to store message to maildir \
                                         {expanded_maildir_path} for queue {name}"
                                     )
-                                })?)
+                                })
                             }
                         },
                         &get_main_runtime(),
@@ -1633,10 +1529,7 @@ impl Queue {
                 if !successes.is_empty() {
                     let mut status = vec![];
                     for (recipient, id) in successes {
-                        status.push(format!(
-                            "{}: wrote to maildir with id={id}",
-                            recipient.to_string()
-                        ));
+                        status.push(format!("{}: wrote to maildir with id={id}", recipient));
                     }
                     let status = status.join(", ");
                     log_disposition(LogDisposition {
@@ -1669,7 +1562,7 @@ impl Queue {
                     for (recipient, err) in failures {
                         status.push(format!(
                             "{}: failed to write to maildir: {err:#}",
-                            recipient.to_string()
+                            recipient
                         ));
                         remaining_recipient_list.push(recipient);
                     }
@@ -1740,6 +1633,7 @@ impl Queue {
 
         match self.insert_delayed(msg.clone(), context.clone()).await? {
             InsertResult::Delayed => Ok(()),
+            InsertResult::Expired => Ok(()),
             InsertResult::Ready(msg) => {
                 self.insert_ready(msg.clone(), context, deadline).await?;
                 Ok(())

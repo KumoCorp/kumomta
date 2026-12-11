@@ -42,14 +42,14 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 
     string_mod.set(
         "starts_with",
-        lua.create_function(move |_, (s, pattern): (mlua::String, mlua::String)| {
+        lua.create_function(move |_, (s, pattern): (mlua::LuaString, mlua::LuaString)| {
             Ok(s.as_bytes().starts_with_str(pattern.as_bytes()))
         })?,
     )?;
 
     string_mod.set(
         "ends_with",
-        lua.create_function(move |_, (s, pattern): (mlua::String, mlua::String)| {
+        lua.create_function(move |_, (s, pattern): (mlua::LuaString, mlua::LuaString)| {
             Ok(s.as_bytes().ends_with_str(pattern.as_bytes()))
         })?,
     )?;
@@ -112,10 +112,26 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     )?;
 
     string_mod.set(
+        "psl_domain_is_known",
+        lua.create_function(move |_, s: String| {
+            let n = psl_utils::normalize_domain(&s);
+            Ok(psl_utils::domain_is_known(&n))
+        })?,
+    )?;
+
+    string_mod.set(
         "psl_suffix",
         lua.create_function(move |_, s: String| {
             let n = psl_utils::normalize_domain(&s);
             Ok(psl_utils::suffix_str(&n).map(|s| s.to_string()))
+        })?,
+    )?;
+
+    string_mod.set(
+        "psl_suffix_is_known",
+        lua.create_function(move |_, s: String| {
+            let n = psl_utils::normalize_domain(&s);
+            Ok(psl_utils::suffix_is_known(&n))
         })?,
     )?;
 
@@ -142,7 +158,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     string_mod.set(
         "wrap",
         lua.create_function(
-            move |lua, (text, soft, hard): (mlua::String, Option<usize>, Option<usize>)| {
+            move |lua, (text, soft, hard): (mlua::LuaString, Option<usize>, Option<usize>)| {
                 let soft = soft.unwrap_or(75);
                 let hard = hard.unwrap_or(900);
                 let bytes = kumo_wrap::wrap_impl(&*text.as_bytes(), soft, hard);

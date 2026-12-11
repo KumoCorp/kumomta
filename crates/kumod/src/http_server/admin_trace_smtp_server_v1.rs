@@ -1,13 +1,14 @@
 use crate::smtp_server::LogReportDisposition;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use kumo_api_types::{TraceSmtpV1Event, TraceSmtpV1Payload, TraceSmtpV1Request};
+use kumo_chrono_helper::DateTime;
 use spool::SpoolId;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::broadcast::{channel, Sender};
+use tokio::sync::broadcast::{channel, Receiver, Sender};
 
 static MGR: LazyLock<SmtpServerTraceManager> = LazyLock::new(|| SmtpServerTraceManager::new());
 
@@ -154,8 +155,10 @@ fn peer_from_meta(meta: &serde_json::Value) -> Option<IpAddr> {
     }
 }
 
-async fn process_websocket_inner(mut socket: WebSocket) -> anyhow::Result<()> {
-    let mut rx = MGR.tx.subscribe();
+async fn process_websocket_inner(
+    mut socket: WebSocket,
+    mut rx: Receiver<SmtpServerTraceEvent>,
+) -> anyhow::Result<()> {
     let mut has_lagged = false;
 
     let request: TraceSmtpV1Request = match socket
@@ -186,7 +189,7 @@ async fn process_websocket_inner(mut socket: WebSocket) -> anyhow::Result<()> {
                         }
                         let event = TraceSmtpV1Event {
                             conn_meta: serde_json::Value::Null,
-                            when: Utc::now(),
+                            when: DateTime::now(),
                             payload: TraceSmtpV1Payload::Diagnostic {
                                 level: tracing::Level::ERROR.to_string(),
                                 message,
@@ -236,8 +239,8 @@ async fn process_websocket_inner(mut socket: WebSocket) -> anyhow::Result<()> {
     }
 }
 
-async fn process_websocket(socket: WebSocket) {
-    if let Err(err) = process_websocket_inner(socket).await {
+async fn process_websocket(socket: WebSocket, rx: Receiver<SmtpServerTraceEvent>) {
+    if let Err(err) = process_websocket_inner(socket, rx).await {
         tracing::error!("error in websocket: {err:#}");
     }
 }
@@ -246,5 +249,12 @@ async fn process_websocket(socket: WebSocket) {
 /// It cannot be described via auto-generated docs extracted from the JSON Schema.
 #[utoipa::path(get, tags=["debugging", "kcli:trace-smtp-server"], path = "/api/admin/trace-smtp-server/v1")]
 pub async fn trace(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(|socket| process_websocket(socket))
+    // Subscribe before completing the upgrade handshake. The handshake
+    // response is what unblocks the connecting client, so subscribing here
+    // guarantees this session is counted as a receiver before the client can
+    // return and start generating traceable activity; otherwise events
+    // produced in that window would be dropped by the receiver-count check in
+    // SmtpServerTraceManager::submit.
+    let rx = MGR.tx.subscribe();
+    ws.on_upgrade(move |socket| process_websocket(socket, rx))
 }

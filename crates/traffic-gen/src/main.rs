@@ -1,11 +1,11 @@
 use anyhow::Context;
-use chrono::Utc;
 use clap::builder::ValueParser;
 use clap::Parser;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use hdrhistogram::sync::Recorder;
 use hdrhistogram::Histogram;
+use kumo_chrono_helper::{DateTime, Instant};
 use mailparsing::Header as MailHeader;
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use num_format::{Locale, ToFormattedString};
@@ -19,9 +19,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use throttle::ThrottleSpec;
-use tokio::net::TcpStream;
 use uuid::Uuid;
 
 const DOMAINS: &[&str] = &["aol.com", "gmail.com", "hotmail.com", "yahoo.com"];
@@ -56,8 +55,17 @@ struct Opt {
     message_count: Option<usize>,
 
     /// Whether to use STARTTLS for submission
-    #[arg(long)]
+    #[arg(long, conflicts_with = "http")]
     starttls: bool,
+
+    /// Whether to use implicit TLS (SMTPS) for submission
+    #[arg(long, conflicts_with_all = ["starttls", "http"])]
+    implicit_tls: bool,
+
+    /// Don't pipeline SMTP commands, even if the target
+    /// advertises PIPELINING
+    #[arg(long)]
+    no_pipelining: bool,
 
     /// Take the message contents from the specified file
     #[arg(long)]
@@ -145,6 +153,18 @@ fn parse_header(arg: &str) -> Result<MailHeader<'static>, String> {
 
 fn parse_throttle(arg: &str) -> Result<ThrottleSpec, String> {
     ThrottleSpec::try_from(arg)
+}
+
+/// A generator is pointed at test listeners whose certificates are typically
+/// self-signed, so peer verification is deliberately not required here.
+fn tls_options() -> TlsOptions {
+    TlsOptions {
+        insecure: true,
+        prefer_openssl: false,
+        alt_name: None,
+        dane_tlsa: vec![],
+        ..Default::default()
+    }
 }
 
 struct InjectClient {
@@ -247,27 +267,25 @@ impl Client {
         match self {
             Self::Smtp(client) => {
                 let result = client.send_mail(sender, recip, body).await;
-                match result
-                {
+                match result {
                     Ok(_) => SendDisposition::Ok,
                     Err(
-                        ClientError::Rejected(Response { code: 421, .. }) |
-                        ClientError::TimeOutResponse{..} |
-                        ClientError::TimeOutRequest{..} |
-                        ClientError::TimeOutData |
-                        ClientError::Rejected(Response {
-                        code: 451,
-                        enhanced_code:
+                        ClientError::Rejected(Response { code: 421, .. })
+                        | ClientError::TimeOutResponse { .. }
+                        | ClientError::TimeOutRequest { .. }
+                        | ClientError::TimeOutData
+                        | ClientError::Rejected(Response {
+                            code: 451,
                             // Too many recipients
-                            Some(EnhancedStatusCode {
-                                class: 4,
-                                subject: 5,
-                                detail: 3,
-                            }),
-                        ..
-                    })) => {
-                        SendDisposition::Reconnect
-                    }
+                            enhanced_code:
+                                Some(EnhancedStatusCode {
+                                    class: 4,
+                                    subject: 5,
+                                    detail: 3,
+                                }),
+                            ..
+                        }),
+                    ) => SendDisposition::Reconnect,
                     err @ Err(_) => {
                         SendDisposition::Failed(err.context("Failed to send mail").unwrap_err())
                     }
@@ -385,8 +403,8 @@ impl Opt {
             return content.to_string();
         }
 
-        let now = Utc::now();
-        let datestamp = now.to_rfc2822();
+        let now = DateTime::now();
+        let datestamp = mailparsing::format_rfc2822_date(now);
         let id = Uuid::new_v4().simple().to_string();
 
         let body = self.body_size_content.get().unwrap();
@@ -427,7 +445,7 @@ impl Opt {
     }
 
     async fn make_http_client(&self) -> anyhow::Result<InjectClient> {
-        let client = HttpClient::builder()
+        let client = kumo_http_client::builder()
             .timeout(Duration::from_secs(60))
             .build()?;
         let url = if self.target == "127.0.0.1:2025" {
@@ -449,12 +467,26 @@ impl Opt {
     async fn make_smtp_client(&self) -> anyhow::Result<SmtpClient> {
         let timeouts = SmtpClientTimeouts::default();
 
-        let stream =
-            tokio::time::timeout(timeouts.connect_timeout, TcpStream::connect(&self.target))
-                .await
-                .with_context(|| format!("timed out connecting to {}", self.target))?
-                .with_context(|| format!("failed to connect to {}", self.target))?;
-        let mut client = SmtpClient::with_stream(stream, &self.target, timeouts);
+        let mut client = tokio::time::timeout(
+            timeouts.connect_timeout,
+            SmtpClient::new(self.target.as_str(), timeouts),
+        )
+        .await
+        .with_context(|| format!("timed out connecting to {}", self.target))?
+        .with_context(|| format!("failed to connect to {}", self.target))?;
+        client.set_enable_pipelining(!self.no_pipelining);
+
+        // With implicit TLS the banner itself is encrypted, so the handshake
+        // has to happen before we try to read it.
+        if self.implicit_tls {
+            let status = client.tls_connect(tls_options()).await?;
+            if let TlsStatus::FailedHandshake(error) = status {
+                anyhow::bail!(
+                    "implicit TLS handshake with {} failed: {error}",
+                    self.target
+                );
+            }
+        }
 
         // Read banner
         let banner_timeout = client.timeouts().banner_timeout;
@@ -462,18 +494,18 @@ impl Opt {
         anyhow::ensure!(banner.code == 220, "unexpected banner: {banner:#?}");
 
         // Say EHLO
-        let caps = client.ehlo(&self.pick_a_domain()).await?;
+        let ehlo_domain = self.pick_a_domain();
+        let caps = client.ehlo(&ehlo_domain).await?;
 
         if self.starttls && caps.contains_key("STARTTLS") {
-            client
-                .starttls(TlsOptions {
-                    insecure: true,
-                    prefer_openssl: false,
-                    alt_name: None,
-                    dane_tlsa: vec![],
-                    ..Default::default()
-                })
-                .await?;
+            let status = client.starttls(tls_options()).await?;
+            if let TlsStatus::FailedHandshake(error) = status {
+                anyhow::bail!("TLS handshake with {} failed: {error}", self.target);
+            }
+
+            // RFC 3207 requires discarding the capabilities learned before
+            // the handshake and issuing EHLO again
+            client.ehlo(&ehlo_domain).await?;
         }
 
         Ok(client)
@@ -483,7 +515,7 @@ impl Opt {
         if let Some(limit) = self.message_count {
             return counter.load(Ordering::SeqCst) >= limit;
         }
-        start.elapsed() >= Duration::from_secs(self.duration)
+        start.saturating_elapsed() >= Duration::from_secs(self.duration)
     }
 
     fn claim_one(&self, counter: &Arc<AtomicUsize>) -> bool {
@@ -532,7 +564,9 @@ impl Opt {
                 let (sender, recip, body) = self.generate_message();
                 let start = Instant::now();
                 let result = client.send_mail(sender, recip, body).await;
-                latency.record(start.elapsed().as_micros() as u64).ok();
+                latency
+                    .record(start.saturating_elapsed().as_micros() as u64)
+                    .ok();
 
                 match result {
                     SendDisposition::Ok => {}
@@ -592,7 +626,7 @@ async fn main() -> anyhow::Result<()> {
         }));
     }
 
-    let deadline = tokio::time::Instant::now() + duration;
+    let deadline = Instant::now().saturating_add(duration);
     let update_interval = Duration::from_secs(1);
     let mut last_update_time = Instant::now();
     let mut last_sent = 0;
@@ -601,14 +635,14 @@ async fn main() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(deadline.into()) => {
                 println!("\nDeadline reached, stopping");
                 break;
             },
             _ = tokio::time::sleep(update_interval) => {
                 let now = Instant::now();
                 let total_sent = counter.load(Ordering::Acquire);
-                let elapsed = now - last_update_time;
+                let elapsed = now.saturating_duration_since(last_update_time);
                 last_update_time = now;
 
                 let rate = Rates::new(total_sent - last_sent, elapsed);
@@ -619,18 +653,18 @@ async fn main() -> anyhow::Result<()> {
                 last_sent = total_sent;
             },
             item = clients.next() => {
-                running_clients -= 1;
                 if item.is_none(){
                     println!("\nAll clients finished");
                     break;
                 }
+                running_clients -= 1;
             }
         };
     }
 
     let total_sent = counter.load(Ordering::Acquire);
     let failed_count = error_counter.load(Ordering::Acquire);
-    let elapsed = started.elapsed();
+    let elapsed = started.saturating_elapsed();
     let rates = Rates::new(total_sent, elapsed);
 
     println!(

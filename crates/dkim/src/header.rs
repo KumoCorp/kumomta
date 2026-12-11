@@ -2,6 +2,7 @@ use crate::arc::{ARC_SEAL_HEADER_NAME, MAX_ARC_INSTANCE};
 use crate::{parser, DKIMError, HeaderList};
 use dns_resolver::{Name, Resolver};
 use indexmap::map::IndexMap;
+use kumo_chrono_helper::{DateTime, Utc};
 use mailparsing::Header;
 use std::str::FromStr;
 
@@ -188,13 +189,20 @@ impl TaggedHeader {
 
         // Check that "x=" tag isn't expired
         if let Some(expiration) = self.get_tag("x") {
-            let mut expiration =
-                chrono::DateTime::from_timestamp(expiration.parse::<i64>().unwrap_or_default(), 0)
+            let expiration =
+                DateTime::from_timestamp(expiration.parse::<i64>().unwrap_or_default(), 0)
                     .ok_or(DKIMError::SignatureExpired)?;
-            expiration += chrono::Duration::try_minutes(SIGN_EXPIRATION_DRIFT_MINS)
+            let drift = chrono::Duration::try_minutes(SIGN_EXPIRATION_DRIFT_MINS)
                 .expect("drift to be in-range");
-            let now = chrono::Utc::now();
-            if now > expiration {
+            // The remote signer chooses x=, up to the last representable date
+            // in the year 262143. Adding the drift to such a value overflows,
+            // and checked_add_signed returns None. The signature then counts as
+            // not expired, which is the true answer for an expiration in the
+            // year 262143.
+            let expired = expiration
+                .checked_add_signed(drift)
+                .is_some_and(|expiration| DateTime::now() > expiration);
+            if expired {
                 return Err(DKIMError::SignatureExpired);
             }
         }
@@ -269,7 +277,7 @@ impl DKIMHeader {
 #[derive(Clone)]
 pub(crate) struct TaggedHeaderBuilder {
     header: TaggedHeader,
-    time: Option<chrono::DateTime<chrono::offset::Utc>>,
+    time: Option<DateTime<Utc>>,
 }
 impl TaggedHeaderBuilder {
     pub(crate) fn new() -> Self {
@@ -299,11 +307,11 @@ impl TaggedHeaderBuilder {
         let time = self.time.ok_or(DKIMError::BuilderError(
             "TaggedHeaderBuilder: set_time must be called prior to calling set_expiry",
         ))?;
-        let expiry = (time + duration).timestamp();
+        let expiry = time.saturating_add_signed(duration).timestamp();
         Ok(self.add_tag("x", &expiry.to_string()))
     }
 
-    pub(crate) fn set_time(mut self, time: chrono::DateTime<chrono::offset::Utc>) -> Self {
+    pub(crate) fn set_time(mut self, time: DateTime<Utc>) -> Self {
         self.time = Some(time);
         self.add_tag("t", &time.timestamp().to_string())
     }
@@ -491,9 +499,9 @@ v=2;\r
 
     #[test]
     fn test_dkim_header_builder_time() {
-        use chrono::TimeZone;
-
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let header = TaggedHeaderBuilder::new()
             .set_time(time)

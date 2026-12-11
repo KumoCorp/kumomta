@@ -65,7 +65,7 @@ impl PartRef {
 
     pub fn replace_body(
         &self,
-        body: mlua::String,
+        body: mlua::LuaString,
         mut content_type: Option<BString>,
     ) -> anyhow::Result<()> {
         self.mutate(|part| {
@@ -171,7 +171,7 @@ impl UserData for PartRef {
 
         methods.add_meta_method(MetaMethod::ToString, move |lua, this, ()| {
             let root = this.root_part.lock();
-            lua.create_string(root.to_message_bytes())
+            lua.create_string(root.to_message_bytes().map_err(any_err)?)
         });
 
         methods.add_method("rebuild", move |_lua, this, ()| {
@@ -182,7 +182,7 @@ impl UserData for PartRef {
 
         methods.add_method(
             "replace_body",
-            move |_lua, this, (body, content_type): (mlua::String, Option<String>)| {
+            move |_lua, this, (body, content_type): (mlua::LuaString, Option<String>)| {
                 this.replace_body(body, content_type.map(Into::into))
                     .map_err(any_err)
             },
@@ -198,7 +198,7 @@ impl UserData for PartRef {
                 DecodedBody::Binary(b) => lua.create_string(b),
             }
         });
-        fields.add_field_method_set("body", |_lua, this, body: mlua::String| {
+        fields.add_field_method_set("body", |_lua, this, body: mlua::LuaString| {
             this.replace_body(body, None).map_err(any_err)
         });
         fields.add_field_method_get("headers", |_lua, this| {

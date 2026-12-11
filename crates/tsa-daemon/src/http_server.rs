@@ -2,21 +2,23 @@ use crate::database::Database;
 use crate::publish::submit_record;
 use crate::shaping_config::get_shaping;
 use crate::state::{
-    ActionHash, ConfigurationOverride, MatchingScope, ReadyQSuspensionEntry, SchedQBounceEntry,
-    SchedQBounceKey, SchedQSuspensionEntry, SchedQSuspensionKey, TsaState, TSA_STATE,
+    ActionHash, ConfigurationOverride, EventKey, OverrideScope, ReadyQSuspensionEntry,
+    SchedQBounceEntry, SchedQBounceKey, SchedQSuspensionEntry, SchedQSuspensionKey, TsaState,
+    TSA_STATE,
 };
 use anyhow::anyhow;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use kumo_api_types::shaping::{
-    Action, EgressPathConfigValueUnchecked, Regex, Rule, Shaping, Trigger,
+    Action, EgressPathConfigValueUnchecked, MatchScope, MatchedRule, Regex, Rule, Shaping, Trigger,
 };
 use kumo_api_types::tsa::{
     ReadyQSuspension, SchedQBounce, SchedQSuspension, SubscriptionItem, SuspensionEntry,
     Suspensions,
 };
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_log_types::*;
 use kumo_server_common::http_server::{AppError, RouterAndDocs};
 use kumo_server_common::router_with_docs;
@@ -27,8 +29,7 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
-use tokio::sync::broadcast::{channel, Sender};
+use tokio::sync::broadcast::{channel, Receiver, Sender};
 use utoipa::OpenApi;
 
 pub static DB_PATH: LazyLock<Mutex<String>> =
@@ -55,6 +56,9 @@ pub fn make_router() -> RouterAndDocs {
     )
 }
 
+/// Whether a config override honors the scope the matched rule was found in
+/// (`Yes`: a rollup-block or provider-block match writes a site_name override)
+/// or is pinned to the triggering domain regardless of that scope (`No`).
 #[derive(PartialEq, Clone, Copy)]
 pub enum PreferRollup {
     Yes,
@@ -128,7 +132,7 @@ async fn create_bounce(
     if let Some(campaign) = &campaign {
         reason.push_str(&format!(" campaign={campaign}"));
     }
-    let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+    let expires = record.timestamp.saturating_add(rule.duration);
 
     TSA_STATE
         .get()
@@ -181,7 +185,7 @@ async fn create_tenant_suspension(
     } else {
         None
     };
-    let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+    let expires = record.timestamp.saturating_add(rule.duration);
     let mut reason = format!(
         "automation rule: {} tenant={tenant} domain={}",
         regex_list_to_string(&rule.regex),
@@ -231,7 +235,7 @@ async fn create_ready_q_suspension(
     source: &str,
     events: &mut Vec<SubscriptionItem>,
 ) -> anyhow::Result<()> {
-    let expires = record.timestamp + chrono::Duration::from_std(rule.duration)?;
+    let expires = record.timestamp.saturating_add(rule.duration);
     let reason = format!("automation rule: {}", regex_list_to_string(&rule.regex));
 
     {
@@ -269,7 +273,7 @@ pub async fn publish_log_batch(records: &mut Vec<JsonLogRecord>) -> anyhow::Resu
 
     tracing::trace!("publish_log_batch with {} records", records.len());
 
-    let now = Utc::now();
+    let now = DateTime::now();
 
     for record in records.drain(..) {
         if let Err(err) = publish_log_v1_impl(&now, &shaping, record, &mut events).await {
@@ -313,21 +317,22 @@ async fn publish_log_v1_impl(
         let matches = shaping.match_rules(&record).await?;
 
         for m in &matches {
-            let expires = record.timestamp + chrono::Duration::from_std(m.duration)?;
+            let rule = &m.rule;
+            let expires = record.timestamp.saturating_add(rule.duration);
             if expires <= *now {
                 // Record was perhaps delayed and is already expired, no sense recording it now
                 continue;
             }
 
-            let matching_scope = MatchingScope::from_rule_and_record(m, &record);
+            let event_key = EventKey::from_matched_and_record(m, &record);
 
-            let triggered = match m.trigger {
+            let triggered = match rule.trigger {
                 Trigger::Immediate => true,
                 Trigger::Threshold(spec) => {
                     let count = TSA_STATE
                         .get()
                         .expect("state not initialized")
-                        .record_event(&matching_scope, m, &record);
+                        .record_event(&event_key, rule, &record);
 
                     count >= spec.limit
                 }
@@ -338,14 +343,14 @@ async fn publish_log_v1_impl(
             // To enact the action, we need to generate (or update) a row
             // in the db with its effects and its expiry
             if triggered {
-                for action in &m.action {
+                for action in &rule.action {
                     // Since there can be multiple actions within a match,
                     // ensure that the rule_hash that we use to record
                     // the effects of an action varies by the current
                     // action that we are iterating
                     let a_hash = action_hash(m, action);
                     let rule_hash = format!("{store_key}-{a_hash}");
-                    let action_hash = ActionHash::from_rule_and_record(m, action, &record);
+                    let action_hash = ActionHash::from_matched_and_record(m, action, &record);
 
                     tracing::debug!("{action:?} for {record:?}");
                     match action {
@@ -353,7 +358,7 @@ async fn publish_log_v1_impl(
                             create_ready_q_suspension(
                                 &action_hash,
                                 &rule_hash,
-                                m,
+                                rule,
                                 &record,
                                 source,
                                 events,
@@ -364,7 +369,7 @@ async fn publish_log_v1_impl(
                             create_tenant_suspension(
                                 &action_hash,
                                 &rule_hash,
-                                m,
+                                rule,
                                 &record,
                                 UseCampaign::No,
                                 events,
@@ -375,7 +380,7 @@ async fn publish_log_v1_impl(
                             create_tenant_suspension(
                                 &action_hash,
                                 &rule_hash,
-                                m,
+                                rule,
                                 &record,
                                 UseCampaign::Yes,
                                 events,
@@ -410,10 +415,40 @@ async fn publish_log_v1_impl(
                                     PreferRollup::No,
                                 );
                         }
+                        Action::SetProviderConfig(config) => match &m.scope {
+                            MatchScope::Provider(provider_name) => {
+                                let provider_hash = ActionHash::from_matched_action_and_provider(
+                                    m,
+                                    action,
+                                    source,
+                                    provider_name,
+                                );
+                                TSA_STATE
+                                    .get()
+                                    .expect("tsa_state missing")
+                                    .create_provider_config_override(
+                                        &provider_hash,
+                                        rule,
+                                        &record,
+                                        config,
+                                        provider_name,
+                                        &domain,
+                                        source,
+                                    );
+                            }
+                            _ => {
+                                // Defensive fallback: load-time validation already
+                                // rejects this action outside of a provider scope.
+                                tracing::warn!(
+                                    "SetProviderConfig action matched outside of a provider \
+                                     scope for {domain}; ignoring."
+                                );
+                            }
+                        },
                         Action::Bounce => {
                             create_bounce(
                                 &action_hash,
-                                m,
+                                rule,
                                 &record,
                                 UseTenant::No,
                                 UseCampaign::No,
@@ -424,7 +459,7 @@ async fn publish_log_v1_impl(
                         Action::BounceTenant => {
                             create_bounce(
                                 &action_hash,
-                                m,
+                                rule,
                                 &record,
                                 UseTenant::Yes,
                                 UseCampaign::No,
@@ -435,7 +470,7 @@ async fn publish_log_v1_impl(
                         Action::BounceCampaign => {
                             create_bounce(
                                 &action_hash,
-                                m,
+                                rule,
                                 &record,
                                 UseTenant::Yes,
                                 UseCampaign::Yes,
@@ -487,9 +522,9 @@ impl std::hash::Hasher for Sha256Hasher {
     }
 }
 
-fn action_hash(m: &Rule, action: &Action) -> String {
+fn action_hash(m: &MatchedRule, action: &Action) -> String {
     let mut hasher = Sha256Hasher::new();
-    m.hash(&mut hasher);
+    m.hash_into(&mut hasher);
     action.hash(&mut hasher);
     hasher.get()
 }
@@ -627,13 +662,15 @@ pub async fn import_configs_from_sqlite(
                 state.insert_config_override(
                     matching_scope,
                     ConfigurationOverride {
-                        domain,
+                        scope: OverrideScope::Domain {
+                            domain,
+                            mx_rollup: mx_rollup != 0,
+                        },
                         reason,
-                        mx_rollup: mx_rollup != 0,
                         source,
                         option: EgressPathConfigValueUnchecked {
                             name,
-                            value: config_value.into(),
+                            value: config_value,
                         },
                         expires: expires.parse()?,
                     },
@@ -655,12 +692,10 @@ async fn get_config_v1() -> Result<String, AppError> {
 
 fn get_suspensions() -> Suspensions {
     let state = TSA_STATE.get().expect("tsa_state missing");
-    let mut suspensions = Suspensions::default();
-
-    suspensions.ready_q = state.export_readyq_suspensions();
-    suspensions.sched_q = state.export_schedq_suspensions();
-
-    suspensions
+    Suspensions {
+        ready_q: state.export_readyq_suspensions(),
+        sched_q: state.export_schedq_suspensions(),
+    }
 }
 
 pub async fn import_suspensions_from_sqlite(
@@ -745,9 +780,10 @@ impl SubscriberMgr {
 
 /// This is a legacy endpoint that can only report on the old SuspensionEntry
 /// enum variants
-async fn process_suspension_subscription_inner(mut socket: WebSocket) -> anyhow::Result<()> {
-    let mut rx = SUSPENSION_TX.tx.subscribe();
-
+async fn process_suspension_subscription_inner(
+    mut socket: WebSocket,
+    mut rx: Receiver<SubscriptionItem>,
+) -> anyhow::Result<()> {
     // send the current set of suspensions first
     {
         let suspensions = get_suspensions();
@@ -776,8 +812,8 @@ async fn process_suspension_subscription_inner(mut socket: WebSocket) -> anyhow:
 
 /// This is a legacy endpoint that can only report on the old SuspensionEntry
 /// enum variants
-async fn process_suspension_subscription(socket: WebSocket) {
-    if let Err(err) = process_suspension_subscription_inner(socket).await {
+async fn process_suspension_subscription(socket: WebSocket, rx: Receiver<SubscriptionItem>) {
+    if let Err(err) = process_suspension_subscription_inner(socket, rx).await {
         tracing::error!("error in websocket: {err:#}");
     }
 }
@@ -787,7 +823,13 @@ async fn process_suspension_subscription(socket: WebSocket) {
 #[utoipa::path(get, path = "/subscribe_suspension_v1")]
 #[deprecated]
 pub async fn subscribe_suspension_v1(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(process_suspension_subscription)
+    // Subscribe before completing the upgrade handshake. The handshake response
+    // is what unblocks the connecting client, so subscribing here counts this
+    // session as a receiver before any activity it triggers can be published;
+    // otherwise events sent in that window would be dropped by the
+    // receiver-count check in SubscriberMgr::submit.
+    let rx = SUSPENSION_TX.tx.subscribe();
+    ws.on_upgrade(move |socket| process_suspension_subscription(socket, rx))
 }
 
 #[utoipa::path(get, path = "/get_bounce_v1/bounced.json")]
@@ -799,9 +841,10 @@ async fn get_bounce_v1() -> Result<Json<Vec<SchedQBounce>>, AppError> {
     Ok(Json(result))
 }
 
-async fn process_event_subscription_inner(mut socket: WebSocket) -> anyhow::Result<()> {
-    let mut rx = SUSPENSION_TX.tx.subscribe();
-
+async fn process_event_subscription_inner(
+    mut socket: WebSocket,
+    mut rx: Receiver<SubscriptionItem>,
+) -> anyhow::Result<()> {
     {
         let start = Instant::now();
         let num_ready_q_sus;
@@ -846,7 +889,7 @@ async fn process_event_subscription_inner(mut socket: WebSocket) -> anyhow::Resu
              {num_sched_q_sus} schedq suspensions, \
              {num_bounces} bounces). \
             waiting for data to pass on",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -858,15 +901,21 @@ async fn process_event_subscription_inner(mut socket: WebSocket) -> anyhow::Resu
     }
 }
 
-async fn process_event_subscription(socket: WebSocket) {
-    if let Err(err) = process_event_subscription_inner(socket).await {
+async fn process_event_subscription(socket: WebSocket, rx: Receiver<SubscriptionItem>) {
+    if let Err(err) = process_event_subscription_inner(socket, rx).await {
         tracing::error!("error in websocket: {err:#}");
     }
 }
 
 #[utoipa::path(get, path = "/subscribe_event_v1")]
 pub async fn subscribe_event_v1(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(process_event_subscription)
+    // Subscribe before completing the upgrade handshake. The handshake response
+    // is what unblocks the connecting client, so subscribing here counts this
+    // session as a receiver before any activity it triggers can be published;
+    // otherwise events sent in that window would be dropped by the
+    // receiver-count check in SubscriberMgr::submit.
+    let rx = SUSPENSION_TX.tx.subscribe();
+    ws.on_upgrade(move |socket| process_event_subscription(socket, rx))
 }
 
 /// Simple health check endpoint for the TSA Daemon.

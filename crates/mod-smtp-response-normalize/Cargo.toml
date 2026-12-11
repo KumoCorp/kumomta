@@ -11,6 +11,7 @@ lua = ["dep:config", "dep:mlua"]
 anyhow.workspace = true
 chrono.workspace = true
 config = {path="../config", optional = true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 memchr.workspace = true
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"], optional = true}
 phf = "0.13"
@@ -24,3 +25,6 @@ k9.workspace = true
 [[bench]]
 name = "normalizer"
 harness = false
+
+[lints]
+workspace = true

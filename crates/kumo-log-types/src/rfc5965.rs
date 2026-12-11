@@ -1,8 +1,9 @@
 //! ARF reports
-use crate::rfc3464::{content_type, RemoteMta};
+use crate::rfc3464::{content_type, decode_returned_content, RemoteMta};
 use anyhow::anyhow;
 use bstr::{BStr, BString, ByteSlice};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 use mailparsing::{BStringUtf8, Header, HeaderParseResult, MimePart};
 use rfc5321::parser::EnvelopeAddress;
 use serde::{Deserialize, Serialize};
@@ -71,46 +72,54 @@ impl ARFReport {
         for part in mail.child_parts() {
             let ct = content_type(part);
             let ct = ct.as_ref().map(|b| b.as_bstr());
-            if ct == Some(BStr::new("message/rfc822"))
-                || ct == Some(BStr::new("text/rfc822-headers"))
+            // A returned-content part may be quoted-printable or base64
+            // encoded. Decode before inspecting or storing it, and skip parts
+            // that are not returned content or that cannot be decoded.
+            let Some(returned) = decode_returned_content(part, ct) else {
+                continue;
+            };
+
+            if let Ok(HeaderParseResult { headers, .. }) =
+                Header::parse_headers(returned.as_slice())
             {
-                if let Ok(HeaderParseResult { headers, .. }) =
-                    Header::parse_headers(part.raw_body())
-                {
-                    // Look for x-headers that might be our supplemental trace headers
-                    for hdr in headers.iter() {
-                        if !(hdr.get_name().starts_with_str("X-")
-                            || hdr.get_name().starts_with_str("x-"))
-                        {
-                            continue;
+                // Look for x-headers that might be our supplemental trace headers
+                for hdr in headers.iter() {
+                    if !(hdr.get_name().starts_with_str("X-")
+                        || hdr.get_name().starts_with_str("x-"))
+                    {
+                        continue;
+                    }
+                    // The header value may be folded across continuation lines.
+                    // Remove the folding whitespace before decoding because it
+                    // is not part of the base64 payload.
+                    let encoded: Vec<u8> = hdr
+                        .get_raw_value()
+                        .iter()
+                        .copied()
+                        .filter(|b| !b.is_ascii_whitespace())
+                        .collect();
+                    if let Ok(decoded) = data_encoding::BASE64.decode(&encoded) {
+                        #[derive(Deserialize)]
+                        struct Wrap {
+                            #[serde(rename = "_@_")]
+                            marker: String,
+                            #[serde(flatten)]
+                            payload: serde_json::Value,
                         }
-                        if let Ok(decoded) =
-                            data_encoding::BASE64.decode(hdr.get_raw_value().as_bytes())
-                        {
-                            #[derive(Deserialize)]
-                            struct Wrap {
-                                #[serde(rename = "_@_")]
-                                marker: String,
-                                #[serde(flatten)]
-                                payload: serde_json::Value,
-                            }
-                            if let Ok(obj) = serde_json::from_slice::<Wrap>(&decoded) {
-                                // Sanity check that it is our encoded data, rather than
-                                // some other random header that may have been inserted
-                                // somewhere along the way
-                                if obj.marker == "\\_/" {
-                                    supplemental_trace.replace(obj.payload);
-                                    break;
-                                }
+                        if let Ok(obj) = serde_json::from_slice::<Wrap>(&decoded) {
+                            // Sanity check that it is our encoded data, rather
+                            // than some other random header that may have been
+                            // inserted earlier in the stream
+                            if obj.marker == "\\_/" {
+                                supplemental_trace.replace(obj.payload);
+                                break;
                             }
                         }
                     }
                 }
-
-                original_message = Some(BString::new(
-                    part.raw_body().as_bytes().replace("\r\n", "\n"),
-                ));
             }
+
+            original_message = Some(BString::new(returned.replace(b"\r\n", b"\n")));
         }
 
         for part in mail.child_parts() {
@@ -196,12 +205,13 @@ pub(crate) fn extract_headers(part: &[u8]) -> anyhow::Result<BTreeMap<String, Ve
     Ok(extensions)
 }
 
+#[derive(Debug)]
 pub(crate) struct DateTimeRfc2822(pub DateTime<Utc>);
 
 impl FromStr for DateTimeRfc2822 {
     type Err = anyhow::Error;
     fn from_str(input: &str) -> anyhow::Result<Self> {
-        let date = DateTime::parse_from_rfc2822(input)?;
+        let date = mailparsing::parse_rfc2822_date(input)?;
         Ok(Self(date.into()))
     }
 }
@@ -308,6 +318,29 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn datetime_rfc2822_obsolete_utc_zone() {
+        // Amazon SES emits dates with the non-standard alphabetic zone "UTC".
+        let expected: DateTime<Utc> =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&Utc, 2026, 7, 2, 18, 55, 38).unwrap();
+
+        let parsed: DateTime<Utc> = "Thu, 02 Jul 26 18:55:38 UTC"
+            .parse::<DateTimeRfc2822>()
+            .expect("SES obsolete UTC zone should parse")
+            .into();
+        k9::assert_equal!(parsed, expected);
+
+        // The canonical numeric form parses to the same instant.
+        let canonical: DateTime<Utc> = "Thu, 02 Jul 2026 18:55:38 +0000"
+            .parse::<DateTimeRfc2822>()
+            .unwrap()
+            .into();
+        k9::assert_equal!(canonical, expected);
+
+        // A genuinely unparseable value still errors.
+        "not a date".parse::<DateTimeRfc2822>().unwrap_err();
+    }
 
     #[test]
     fn rfc5965_1() {
@@ -428,6 +461,71 @@ Spam Spam Spam
     },
 )
 "#
+        );
+    }
+
+    /// A supplemental trace header folded across continuation lines still
+    /// decodes back to its metadata.
+    #[test]
+    fn supplemental_trace_folded_header() {
+        let report = concat!(
+            "Content-Type: multipart/report; report-type=feedback-report;\r\n",
+            "    boundary=\"b\"\r\n",
+            "\r\n",
+            "--b\r\n",
+            "Content-Type: message/feedback-report\r\n",
+            "\r\n",
+            "Feedback-Type: abuse\r\n",
+            "User-Agent: SomeGenerator/1.0\r\n",
+            "Version: 1\r\n",
+            "\r\n",
+            "--b\r\n",
+            "Content-Type: message/rfc822\r\n",
+            "\r\n",
+            "From: <somespammer@example.net>\r\n",
+            // The base64 value is split with a CRLF + TAB fold.
+            "X-KumoRef: eyJfQF8iOiJcXF8vIiwicmVjaXBpZW50Ijoi\r\n",
+            "\tdGVzdEBleGFtcGxlLmNvbSJ9\r\n",
+            "Subject: Earn money\r\n",
+            "\r\n",
+            "Spam\r\n",
+            "--b--\r\n",
+        );
+
+        let result = ARFReport::parse(report.as_bytes()).unwrap().unwrap();
+        k9::assert_equal!(
+            result.supplemental_trace,
+            Some(serde_json::json!({ "recipient": "test@example.com" }))
+        );
+    }
+
+    #[test]
+    fn quoted_printable_rfc822_headers_are_decoded() {
+        // A quoted-printable text/rfc822-headers part must be transfer decoded
+        // while preserving its raw octets, here a Subject holding shift_jis bytes.
+        let report = concat!(
+            "Content-Type: multipart/report; report-type=feedback-report;\r\n",
+            "    boundary=\"b\"\r\n",
+            "\r\n",
+            "--b\r\n",
+            "Content-Type: message/feedback-report\r\n",
+            "\r\n",
+            "Feedback-Type: abuse\r\n",
+            "User-Agent: SomeGenerator/1.0\r\n",
+            "Version: 1\r\n",
+            "\r\n",
+            "--b\r\n",
+            "Content-Type: text/rfc822-headers; charset=\"shift_jis\"\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n",
+            "\r\n",
+            "Subject: =93=FA=96=7B=8C=EA\r\n",
+            "--b--\r\n",
+        );
+
+        let result = ARFReport::parse(report.as_bytes()).unwrap().unwrap();
+        k9::assert_equal!(
+            result.original_message.unwrap(),
+            BString::from(b"Subject: \x93\xFA\x96\x7B\x8C\xEA\n")
         );
     }
 

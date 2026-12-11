@@ -13,7 +13,7 @@ use data_loader::KeySource;
 use kumo_server_memory::{get_usage_and_limit, tracking_stats, JemallocStats};
 use kumo_server_runtime::spawn;
 use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr};
 use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
@@ -55,6 +55,11 @@ pub struct HttpListenerParams {
 
     #[serde(default = "HttpListenerParams::default_listen")]
     pub listen: String,
+
+    /// Accept-queue depth requested of the kernel. Defaults to the kernel
+    /// maximum (`net.core.somaxconn` on Linux).
+    #[serde(default)]
+    pub listen_backlog: Option<u32>,
 
     #[serde(default)]
     pub use_tls: bool,
@@ -306,14 +311,14 @@ impl HttpListenerParams {
             .quality(tower_http::CompressionLevel::Fastest);
         let decompression_layer = RequestDecompressionLayer::new().deflate(true).gzip(true);
 
-        let socket = TcpListener::bind(&self.listen)
+        let socket = crate::listener::bind_with_backlog(&self.listen, self.listen_backlog)
             .with_context(|| format!("listen on {}", self.listen))?;
         let addr = socket.local_addr()?;
 
         let app_state = AppState {
             process_kind: router_and_docs.docs.info.title.clone(),
             params: self.clone(),
-            local_addr: addr.clone(),
+            local_addr: addr,
         };
 
         let app = router_and_docs
@@ -423,7 +428,7 @@ where
     ),
 )]
 async fn machine_info(State(state): State<AppState>) -> Result<Json<MachineInfoV1>, AppError> {
-    let online_since = ONLINE_SINCE.clone();
+    let online_since = *ONLINE_SINCE;
     match MACHINE_INFO.lock().as_ref() {
         Some(info) => Ok(Json(MachineInfoV1 {
             hostname: info.hostname.clone(),
@@ -434,7 +439,7 @@ async fn machine_info(State(state): State<AppState>) -> Result<Json<MachineInfoV
             platform: info.platform.clone(),
             distribution: info.distribution.clone(),
             os_version: info.os_version.clone(),
-            total_memory_bytes: info.total_memory_bytes.clone(),
+            total_memory_bytes: info.total_memory_bytes,
             container_runtime: info.container_runtime.clone(),
             cpu_brand: info.cpu_brand.clone(),
             fingerprint: info.fingerprint(),

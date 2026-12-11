@@ -171,11 +171,9 @@ impl Sparkline<'_> {
             .iter()
             .take(max_index)
             .map(|e| {
-                if max == 0 {
-                    0
-                } else {
-                    e * u64::from(spark_area.height) * 8 / max
-                }
+                (e * u64::from(spark_area.height) * 8)
+                    .checked_div(max)
+                    .unwrap_or(0)
             })
             .collect::<Vec<u64>>();
 

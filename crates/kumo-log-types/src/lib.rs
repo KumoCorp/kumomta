@@ -1,8 +1,9 @@
 use crate::rfc5965::ARFReport;
 use bounce_classify::BounceClass;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use kumo_address::host_or_socket::HostOrSocketAddress;
 use kumo_address::socket::SocketAddress;
+use kumo_chrono_helper::DateTime;
 use rfc5321::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -156,7 +157,7 @@ macro_rules! ts_serializer {
 
             #[derive(Serialize, Deserialize, Copy, Clone, Eq, Hash, Default, Debug, PartialEq)]
             struct $name {
-                #[serde(with = "chrono::serde::ts_seconds")]
+                #[serde(with = "kumo_chrono_helper::ts_seconds")]
                 pub $seconds: DateTime<Utc>,
 
                 /// Optional for backwards compatibility: we don't

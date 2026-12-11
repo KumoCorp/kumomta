@@ -1,5 +1,6 @@
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use cidr_map::CidrSet;
+use kumo_chrono_helper::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_with::formats::PreferOne;
 use serde_with::{serde_as, OneOrMany};
@@ -91,7 +92,10 @@ pub struct BounceV1Request {
 impl BounceV1Request {
     pub fn duration(&self) -> Duration {
         match &self.expires {
-            Some(exp) => (*exp - Utc::now()).to_std().unwrap_or(Duration::ZERO),
+            Some(exp) => exp
+                .signed_duration_since(DateTime::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO),
             None => self.duration.unwrap_or_else(default_duration),
         }
     }
@@ -238,7 +242,10 @@ pub struct SuspendV1Request {
 impl SuspendV1Request {
     pub fn duration(&self) -> Duration {
         match &self.expires {
-            Some(exp) => (*exp - Utc::now()).to_std().unwrap_or(Duration::ZERO),
+            Some(exp) => exp
+                .signed_duration_since(DateTime::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO),
             None => self.duration.unwrap_or_else(default_duration),
         }
     }
@@ -325,7 +332,7 @@ pub struct SuspendReadyQueueV1Request {
 impl SuspendReadyQueueV1Request {
     pub fn duration(&self) -> Duration {
         if let Some(expires) = &self.expires {
-            let duration = expires.signed_duration_since(Utc::now());
+            let duration = expires.signed_duration_since(DateTime::now());
             duration.to_std().unwrap_or(Duration::ZERO)
         } else {
             self.duration.unwrap_or_else(default_duration)
@@ -655,7 +662,7 @@ pub struct ReadyQueueStateResponse {
 
 /// Phase of a dispatcher task within a ready queue.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 pub enum DispatcherPhase {
     Starting,
@@ -671,7 +678,7 @@ pub enum DispatcherPhase {
 
 /// Query parameters for the inspect-ready-q endpoint.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, IntoParams, ToSchema)]
 pub struct InspectReadyQV1Request {
     /// The name of the ready queue to inspect.
@@ -697,7 +704,7 @@ impl ApplyToUrl for InspectReadyQV1Request {
 
 /// Snapshot of the operational state of a ready queue.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, ToResponse, ToSchema)]
 pub struct ReadyQueueStateSnapshot {
     pub ready_count: usize,
@@ -713,7 +720,7 @@ pub struct ReadyQueueStateSnapshot {
 
 /// Per-dispatcher summary returned by the inspect-ready-q endpoint.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, ToResponse, ToSchema)]
 pub struct DispatcherSummary {
     pub session_id: Uuid,
@@ -733,7 +740,7 @@ pub struct DispatcherSummary {
 
 /// Response body for the inspect-ready-q endpoint.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, ToResponse, ToSchema)]
 pub struct InspectReadyQV1Response {
     pub queue_name: String,
@@ -768,7 +775,7 @@ pub struct InspectReadyQV1Response {
 
 /// Request body for the abort-ready-q-conn endpoint.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct AbortReadyQConnV1Request {
     pub queue_name: String,
@@ -777,7 +784,7 @@ pub struct AbortReadyQConnV1Request {
 
 /// Query parameters for the resolve-egress-path endpoint.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, IntoParams, ToSchema)]
 pub struct ResolveEgressPathV1Request {
     /// Destination domain. Drives the MX lookup and is passed
@@ -802,7 +809,7 @@ impl ApplyToUrl for ResolveEgressPathV1Request {
 
 /// Response body for the resolve-egress-path endpoint.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, ToResponse, ToSchema)]
 pub struct ResolveEgressPathV1Response {
     pub domain: String,

@@ -7,3 +7,44 @@ await-holding-invalid-types = [
   { path = "dashmap::mapref::multiple::RefMulti", reason = "potentially deadlocks" },
   { path = "dashmap::mapref::multiple::RefMutMulti", reason = "potentially deadlocks" },
 ]
+
+disallowed-methods = [
+  { path = "chrono::DateTime::to_rfc2822", reason = "panics on out-of-range dates; use mailparsing::format_rfc2822_date" },
+  { path = "chrono::DateTime::parse_from_rfc2822", reason = "rejects obsolete alphabetic timezones such as the UTC that Amazon SES emits; use mailparsing::parse_rfc2822_date" },
+  { path = "reqwest::Client::new", reason = "build HTTP clients with kumo_http_client::builder() to trust only the OS certificate store" },
+  { path = "reqwest::Client::builder", reason = "build HTTP clients with kumo_http_client::builder() to trust only the OS certificate store" },
+  { path = "reqwest::ClientBuilder::new", reason = "build HTTP clients with kumo_http_client::builder() to trust only the OS certificate store" },
+  # These return a raw chrono::DateTime without naming the type, which
+  # disallowed-types alone cannot see.
+  { path = "chrono::Utc::now", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::Local::now", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::with_ymd_and_hms", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::timestamp_opt", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::timestamp_millis_opt", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::timestamp_micros", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::timestamp_nanos", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::from_utc_datetime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::TimeZone::from_local_datetime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::NaiveDateTime::and_utc", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::NaiveDateTime::and_local_timezone", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  # The path does not resolve inside kumo-chrono-helper itself, which names
+  # the type as `crate::DateTime`; allow-invalid covers that crate.
+  { path = "kumo_chrono_helper::DateTime::naive_utc", reason = "returns a chrono::NaiveDateTime, whose + and - panic on overflow", allow-invalid = true },
+]
+
+disallowed-types = [
+  { path = "std::time::Instant", reason = "its + and - panic on overflow; use kumo_chrono_helper::Instant" },
+  { path = "tokio::time::Instant", reason = "its + and - panic on overflow; use kumo_chrono_helper::Instant" },
+  # No workspace crate uses this today (the time crate is only a transitive
+  # dependency); allow-invalid covers crates where the path does not resolve.
+  { path = "time::Instant", reason = "its + and - panic on overflow; use kumo_chrono_helper::Instant", allow-invalid = true },
+  { path = "chrono::DateTime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::NaiveDateTime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "chrono::NaiveDate", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime" },
+  { path = "time::Date", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime", allow-invalid = true },
+  { path = "time::OffsetDateTime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime", allow-invalid = true },
+  { path = "time::PlainDateTime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime", allow-invalid = true },
+  { path = "time::PrimitiveDateTime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime", allow-invalid = true },
+  { path = "time::UtcDateTime", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime", allow-invalid = true },
+  { path = "time::Timestamp", reason = "its + and - panic on overflow; use kumo_chrono_helper::DateTime", allow-invalid = true },
+]

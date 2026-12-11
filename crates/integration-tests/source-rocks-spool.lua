@@ -20,6 +20,10 @@ local kumo = require 'kumo'
 
 local TEST_DIR = os.getenv 'KUMOD_TEST_DIR'
 local SINK_PORT = tonumber(os.getenv 'KUMOD_SMTP_SINK_PORT')
+-- Tests that inject filesystem faults place the spool under a directory they
+-- know before the daemon starts, to scope the fault to it. Falls back to
+-- TEST_DIR otherwise.
+local SPOOL_DIR = os.getenv 'KUMOD_ROCKS_SPOOL_DIR' or TEST_DIR
 
 kumo.on('init', function()
   -- The default paths for these point under /var/spool and would
@@ -60,24 +64,34 @@ kumo.on('init', function()
     -- metrics_monitor tick, the gate engages within ~5-10s of the
     -- corruption being introduced.
     error_latch_duration = '2s',
+    error_unlatch_duration = os.getenv 'KUMOD_ROCKS_ERROR_UNLATCH_DURATION'
+      or '5m',
+    -- Tests that exercise the backpressure timeout shorten this: a stalled
+    -- write then gives up quickly instead of waiting the 30s default.
+    store_deadline = os.getenv 'KUMOD_ROCKS_STORE_DEADLINE' or '30s',
   }
 
+  -- Building these paths under SPOOL_DIR, rather than the daemon's own
+  -- TEST_DIR, lets a fault-injecting test relocate the spool under a
+  -- directory it controls and fault the whole thing without needing to
+  -- know these subdirectory names.
   kumo.define_spool {
     name = 'data',
-    path = TEST_DIR .. '/data-spool',
+    path = SPOOL_DIR .. '/data-spool',
     kind = 'RocksDB',
     rocks_params = rocks_params,
   }
   kumo.define_spool {
     name = 'meta',
-    path = TEST_DIR .. '/meta-spool',
+    path = SPOOL_DIR .. '/meta-spool',
     kind = 'RocksDB',
     rocks_params = rocks_params,
   }
 end)
 
 kumo.on('smtp_server_message_received', function(msg)
-  -- no-op; we accept whatever the client sends
+  -- Tests set a per-message expiry via an X-Schedule header.
+  msg:import_scheduling_header 'X-Schedule'
 end)
 
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
@@ -98,8 +112,19 @@ kumo.on('get_egress_path_config', function(domain, source_name, _site_name)
   -- skips strict cert validation so the dispatcher gets far enough
   -- to load the message data from spool, which is the code path
   -- this test needs to exercise to surface a missing SST.
-  return kumo.make_egress_path {
+  local params = {
     prohibited_hosts = {},
     enable_tls = 'OpportunisticInsecure',
   }
+  -- KUMOD_EGRESS_CONNECTION_LIMIT and/or KUMOD_EGRESS_MAX_MESSAGE_RATE, when
+  -- set, throttle delivery. Unset, delivery is unthrottled.
+  local conn_limit = tonumber(os.getenv 'KUMOD_EGRESS_CONNECTION_LIMIT')
+  if conn_limit then
+    params.connection_limit = conn_limit
+  end
+  local max_rate = os.getenv 'KUMOD_EGRESS_MAX_MESSAGE_RATE'
+  if max_rate then
+    params.max_message_rate = max_rate
+  end
+  return kumo.make_egress_path(params)
 end)

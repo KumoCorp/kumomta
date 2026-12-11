@@ -1,9 +1,9 @@
 use crate::{
     CloseHandle, ConsumerConfig, LogBatch, LogTailerConfig, LogWriterConfig,
-    MultiConsumerTailerConfig,
+    MultiConsumerTailerConfig, RecordFilter,
 };
 use config::{any_err, from_lua_value, get_or_create_sub_module, SerdeWrappedValue};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use mlua::{Lua, LuaSerdeExt, MetaMethod, UserData, UserDataMethods, UserDataRef, UserDataRefMut};
 use serde::Deserialize;
 use std::pin::Pin;
@@ -218,6 +218,8 @@ struct LuaMultiConsumerTailerConfig {
     poll_watcher: Option<Duration>,
     #[serde(default)]
     tail: bool,
+    #[serde(default = "default_max_line_size")]
+    max_line_size: usize,
     // consumers is extracted manually from the lua table so that
     // we can handle the filter function field which serde can't
     // deserialize.
@@ -227,17 +229,18 @@ fn default_pattern() -> String {
     "*".to_string()
 }
 
-/// Helper to build a Rust filter closure from a lua function.
-fn make_rust_filter(
-    lua: &Lua,
-    func: mlua::Function,
-) -> Box<dyn Fn(&serde_json::Value) -> anyhow::Result<bool> + Send> {
+fn default_max_line_size() -> usize {
+    crate::decompress::DEFAULT_MAX_LINE_SIZE
+}
+
+/// Builds a tailer filter from a lua function that decides whether to keep
+/// each record.
+fn make_rust_filter(lua: &Lua, func: mlua::Function) -> RecordFilter {
     let lua = lua.clone();
-    Box::new(move |value: &serde_json::Value| -> anyhow::Result<bool> {
-        let options = config::serialize_options();
-        let lua_value = lua.to_value_with(value, options)?;
-        let result: bool = func.call(lua_value.clone())?;
-        Ok(result)
+    Box::new(move |value: &serde_json::Value| {
+        let lua_value = lua.to_value_with(value, config::serialize_options());
+        let func = func.clone();
+        async move { Ok(func.call_async(lua_value?).await?) }.boxed()
     })
 }
 
@@ -332,7 +335,8 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 
             let multi_cfg = MultiConsumerTailerConfig::new(cfg.directory.into(), consumers)
                 .pattern(cfg.pattern)
-                .tail(cfg.tail);
+                .tail(cfg.tail)
+                .max_line_size(cfg.max_line_size);
             let multi_cfg = match cfg.poll_watcher {
                 Some(interval) => multi_cfg.poll_watcher(interval),
                 None => multi_cfg,

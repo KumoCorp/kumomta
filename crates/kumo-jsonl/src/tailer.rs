@@ -1,15 +1,20 @@
 use crate::batch::LogBatch;
-use crate::checkpoint::CheckpointData;
-use crate::decompress::FileDecompressor;
+use crate::checkpoint::{
+    is_reserved_checkpoint_name, sweep_orphaned_temp_files, CheckpointData, CHECKPOINT_TEMP_MAX_AGE,
+};
+use crate::decompress::{FileDecompressor, NextLine, DEFAULT_MAX_LINE_SIZE};
+use anyhow::Context;
 use camino::Utf8PathBuf;
 use filenamegen::Glob;
+use futures::future::BoxFuture;
 use futures::Stream;
+use kumo_chrono_helper::Instant;
 use notify::event::{CreateKind, ModifyKind};
 use notify::{Event, EventKind, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::warn;
@@ -30,9 +35,19 @@ fn default_max_batch_latency() -> Duration {
     Duration::from_secs(1)
 }
 
+fn default_max_line_size() -> usize {
+    DEFAULT_MAX_LINE_SIZE
+}
+
 // ---------------------------------------------------------------------------
 // ConsumerConfig
 // ---------------------------------------------------------------------------
+
+/// Decides whether a record is added to a consumer's batch, resolving to
+/// `Ok(false)` to drop it. The filter may await other work, such as a Lua
+/// function that calls async kumo APIs.
+pub type RecordFilter =
+    Box<dyn for<'a> Fn(&'a serde_json::Value) -> BoxFuture<'a, anyhow::Result<bool>> + Send>;
 
 /// Per-consumer batching, checkpoint, and filter configuration.
 pub struct ConsumerConfig {
@@ -48,7 +63,7 @@ pub struct ConsumerConfig {
     pub checkpoint_name: Option<String>,
     /// Optional filter applied to each record.  If the filter returns
     /// `Ok(false)` the record is not added to this consumer's batch.
-    pub filter: Option<Box<dyn Fn(&serde_json::Value) -> anyhow::Result<bool> + Send>>,
+    pub filter: Option<RecordFilter>,
 }
 
 impl ConsumerConfig {
@@ -79,7 +94,9 @@ impl ConsumerConfig {
 
     pub fn filter<F>(mut self, f: F) -> Self
     where
-        F: Fn(&serde_json::Value) -> anyhow::Result<bool> + Send + 'static,
+        F: for<'a> Fn(&'a serde_json::Value) -> BoxFuture<'a, anyhow::Result<bool>>
+            + Send
+            + 'static,
     {
         self.filter = Some(Box::new(f));
         self
@@ -100,6 +117,10 @@ pub struct MultiConsumerTailerConfig {
     pub poll_watcher: Option<Duration>,
     /// If true, ignore checkpoints and start from the most recent segment.
     pub tail: bool,
+    /// Largest a decompressed record may be before the segment is treated as
+    /// corrupt. Bounds the transient memory used to decompress an unusually
+    /// large record.
+    pub max_line_size: usize,
     /// The set of consumers that receive records.
     pub consumers: Vec<ConsumerConfig>,
 }
@@ -111,6 +132,7 @@ impl MultiConsumerTailerConfig {
             pattern: default_pattern(),
             poll_watcher: None,
             tail: false,
+            max_line_size: default_max_line_size(),
             consumers,
         }
     }
@@ -130,8 +152,34 @@ impl MultiConsumerTailerConfig {
         self
     }
 
+    pub fn max_line_size(mut self, size: usize) -> Self {
+        self.max_line_size = size;
+        self
+    }
+
     /// Build the multi-consumer tailer.
     pub async fn build(self) -> anyhow::Result<MultiConsumerTailer> {
+        for c in &self.consumers {
+            if let Some(name) = &c.checkpoint_name {
+                if is_reserved_checkpoint_name(name) {
+                    anyhow::bail!(
+                        "checkpoint_name {name:?} is not allowed because \
+                         it would collide with temporary file names \
+                         created during checkpoint writes"
+                    );
+                }
+            }
+        }
+
+        // We run the sweep on the blocking pool because its synchronous std::fs
+        // calls would block an async worker thread.
+        let sweep_dir = self.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            sweep_orphaned_temp_files(&sweep_dir, CHECKPOINT_TEMP_MAX_AGE)
+        })
+        .await
+        .ok();
+
         // Collect checkpoint paths without borrowing consumers across
         // an await (consumers contains non-Sync filter closures).
         let cp_paths: Vec<Option<Utf8PathBuf>> = self
@@ -162,12 +210,11 @@ impl MultiConsumerTailerConfig {
                 (None, Some(cp)) => {
                     earliest_checkpoint = Some(cp.clone());
                 }
-                (Some(existing), Some(cp)) => {
-                    if cp.file < existing.file
-                        || (cp.file == existing.file && cp.line < existing.line)
-                    {
-                        earliest_checkpoint = Some(cp.clone());
-                    }
+                (Some(existing), Some(cp))
+                    if (cp.file < existing.file
+                        || (cp.file == existing.file && cp.line < existing.line)) =>
+                {
+                    earliest_checkpoint = Some(cp.clone());
                 }
                 _ => {}
             }
@@ -210,6 +257,7 @@ impl MultiConsumerTailerConfig {
         let stream = make_multi_stream(
             self.directory,
             self.pattern,
+            self.max_line_size,
             self.consumers,
             earliest_checkpoint,
             consumer_checkpoints,
@@ -309,6 +357,8 @@ pub struct LogTailerConfig {
     pub poll_watcher: Option<Duration>,
     #[serde(default)]
     pub tail: bool,
+    #[serde(default = "default_max_line_size")]
+    pub max_line_size: usize,
 }
 
 impl LogTailerConfig {
@@ -321,6 +371,7 @@ impl LogTailerConfig {
             checkpoint_name: None,
             poll_watcher: None,
             tail: false,
+            max_line_size: default_max_line_size(),
         }
     }
 
@@ -331,6 +382,11 @@ impl LogTailerConfig {
 
     pub fn max_batch_size(mut self, size: usize) -> Self {
         self.max_batch_size = size;
+        self
+    }
+
+    pub fn max_line_size(mut self, size: usize) -> Self {
+        self.max_line_size = size;
         self
     }
 
@@ -356,14 +412,15 @@ impl LogTailerConfig {
 
     /// Build a single-consumer tailer.
     pub async fn build(self) -> anyhow::Result<LogTailer> {
-        self.build_with_filter(None::<fn(&serde_json::Value) -> anyhow::Result<bool>>)
-            .await
+        self.build_with_filter(None::<RecordFilter>).await
     }
 
     /// Build a single-consumer tailer with an optional record filter.
     pub async fn build_with_filter<F>(self, filter: Option<F>) -> anyhow::Result<LogTailer>
     where
-        F: Fn(&serde_json::Value) -> anyhow::Result<bool> + Send + 'static,
+        F: for<'a> Fn(&'a serde_json::Value) -> BoxFuture<'a, anyhow::Result<bool>>
+            + Send
+            + 'static,
     {
         let mut consumer = ConsumerConfig::new("default")
             .max_batch_size(self.max_batch_size)
@@ -380,6 +437,7 @@ impl LogTailerConfig {
             pattern: self.pattern,
             poll_watcher: self.poll_watcher,
             tail: self.tail,
+            max_line_size: self.max_line_size,
             consumers: vec![consumer],
         };
 
@@ -495,6 +553,86 @@ fn is_file_done(path: &Utf8PathBuf) -> bool {
         .unwrap_or(false)
 }
 
+/// Number of lines that a consumer may scan and discard via its filter before
+/// we persist its checkpoint, bounding checkpoint writes for a consumer that
+/// matches little or nothing in a busy segment.
+const FILTERED_PROGRESS_FLUSH_INTERVAL: usize = 10_000;
+
+/// Orders consumer progress by segment and line.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ScanPosition {
+    file: Utf8PathBuf,
+    line: usize,
+}
+
+/// Flush checkpoint writes, ensuring that checkpoints make progress
+/// even for consumers that filter out large portions of a segment.
+async fn flush_filtered_progress(
+    cp_paths: &[Option<Utf8PathBuf>],
+    last_handed_out: &[Option<ScanPosition>],
+    committed_through: &[Mutex<Option<ScanPosition>>],
+    file: &Utf8PathBuf,
+    line: usize,
+    last_persisted: &mut [Option<ScanPosition>],
+) -> anyhow::Result<()> {
+    let mut pending: Vec<(usize, Utf8PathBuf)> = vec![];
+    for (i, (cp_path, last)) in cp_paths.iter().zip(last_persisted.iter()).enumerate() {
+        let Some(cp_path) = cp_path else {
+            continue;
+        };
+        // Exclude consumers with uncommitted records from checkpoint advancement
+        // because a restart must read those records again.
+        let blocked = {
+            let committed = committed_through[i]
+                .lock()
+                .expect("committed_through mutex poisoned");
+            last_handed_out[i] > *committed
+        };
+        if blocked {
+            continue;
+        }
+        let pos = ScanPosition {
+            file: file.clone(),
+            line,
+        };
+        // Preserve a later persisted position because lowering it would repeat
+        // records already processed by the consumer.
+        if last.as_ref().is_some_and(|prev| pos <= *prev) {
+            continue;
+        }
+        pending.push((i, cp_path.clone()));
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let segment = file.clone();
+    let written = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<usize>> {
+        let mut written = Vec::with_capacity(pending.len());
+        for (i, cp_path) in pending {
+            // `cp_path` and `segment` live on the same filesystem. A failure
+            // writing `cp_path` is evidence that the filesystem the writer is
+            // actively producing `segment` on is also failing, not an isolated
+            // fluke of this one write. We would rather stop tailing than keep
+            // reporting progress we can no longer trust to be durable.
+            CheckpointData::save_atomic(&cp_path, &segment, line)
+                .with_context(|| format!("persisting filtered-progress checkpoint {cp_path}"))?;
+            written.push(i);
+        }
+        Ok(written)
+    })
+    .await
+    .context("filtered-progress checkpoint task")??;
+
+    for i in written {
+        last_persisted[i] = Some(ScanPosition {
+            file: file.clone(),
+            line,
+        });
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Per-consumer state used during stream construction
 // ---------------------------------------------------------------------------
@@ -506,6 +644,7 @@ fn is_file_done(path: &Utf8PathBuf) -> bool {
 fn make_multi_stream(
     directory: Utf8PathBuf,
     pattern: String,
+    max_line_size: usize,
     consumers: Vec<ConsumerConfig>,
     earliest_checkpoint: Option<CheckpointData>,
     mut consumer_checkpoints: Vec<Option<CheckpointData>>,
@@ -520,8 +659,7 @@ fn make_multi_stream(
     let max_batch_sizes: Vec<usize> = consumers.iter().map(|c| c.max_batch_size).collect();
     let max_batch_latencies: Vec<Duration> =
         consumers.iter().map(|c| c.max_batch_latency).collect();
-    let filters: Vec<Option<Box<dyn Fn(&serde_json::Value) -> anyhow::Result<bool> + Send>>> =
-        consumers.into_iter().map(|c| c.filter).collect();
+    let filters: Vec<Option<RecordFilter>> = consumers.into_iter().map(|c| c.filter).collect();
 
     async_stream::try_stream! {
         let mut last_processed: Option<Utf8PathBuf> = None;
@@ -542,6 +680,29 @@ fn make_multi_stream(
         // consumers that are further ahead will have their records
         // filtered out by index comparison.
         let mut consumer_skip: Vec<usize> = vec![0; num_consumers];
+
+        // Scan position of the newest record handed out, per consumer,
+        // whether or not its batch has been committed yet.
+        let mut last_handed_out: Vec<Option<ScanPosition>> = vec![None; num_consumers];
+        // Scan position of the newest batch committed, per consumer. Once
+        // this reaches `last_handed_out[i]`, `flush_filtered_progress`
+        // advances the checkpoint of that consumer.
+        let committed_through: Arc<Vec<Mutex<Option<ScanPosition>>>> =
+            Arc::new((0..num_consumers).map(|_| Mutex::new(None)).collect());
+
+        // Track the greatest persisted position for each consumer to prevent a
+        // flush from moving a resumed checkpoint backward.
+        let mut last_persisted: Vec<Option<ScanPosition>> = consumer_checkpoints
+            .iter()
+            .map(|cp| {
+                cp.as_ref().map(|c| ScanPosition {
+                    file: Utf8PathBuf::from(&c.file),
+                    line: c.line,
+                })
+            })
+            .collect();
+
+        let mut lines_since_flush: usize = 0;
 
         'outer: loop {
             if shared.closed.load(Ordering::SeqCst) {
@@ -602,7 +763,10 @@ fn make_multi_stream(
 
             if let Some(path) = plan.get(plan_index) {
                 let path_std = path.as_std_path().to_owned();
-                decomp = Some(FileDecompressor::open(&path_std)?);
+                decomp = Some(FileDecompressor::open_with_max_line_size(
+                    &path_std,
+                    max_line_size,
+                )?);
                 current_path = Some(path);
             }
 
@@ -613,7 +777,7 @@ fn make_multi_stream(
             let mut batches: Vec<LogBatch> = (0..num_consumers)
                 .map(|i| LogBatch::with_consumer_name(consumer_names[i].clone()))
                 .collect();
-            let mut deadlines: Vec<Option<tokio::time::Instant>> = vec![None; num_consumers];
+            let mut deadlines: Vec<Option<Instant>> = vec![None; num_consumers];
 
             while decomp.is_some() {
                 if shared.closed.load(Ordering::SeqCst) {
@@ -627,7 +791,7 @@ fn make_multi_stream(
                     }
 
                     // Check if any consumer already has a ready batch
-                    let now = tokio::time::Instant::now();
+                    let now = Instant::now();
                     let any_ready = (0..num_consumers).any(|i| {
                         !batches[i].is_empty()
                             && (batches[i].len() >= max_batch_sizes[i]
@@ -650,7 +814,7 @@ fn make_multi_stream(
                     let mut advance_file: Option<bool> = None;
 
                     match d.next_line(skip_lines) {
-                        Ok(Some(line)) => {
+                        Ok(NextLine::Line(line)) => {
                             match serde_json::from_str::<serde_json::Value>(&line.text) {
                                 Ok(value) => {
                                     for i in 0..num_consumers {
@@ -658,7 +822,7 @@ fn make_multi_stream(
                                             continue;
                                         }
                                         if let Some(ref f) = filters[i] {
-                                            if !f(&value)? {
+                                            if !f(&value).await? {
                                                 continue;
                                             }
                                         }
@@ -667,14 +831,33 @@ fn make_multi_stream(
                                             path,
                                             line.byte_offset,
                                         );
+                                        if cp_paths[i].is_some() {
+                                            last_handed_out[i] = Some(ScanPosition {
+                                                file: path.clone(),
+                                                line: d.lines_consumed,
+                                            });
+                                        }
                                         // Start the deadline timer on first record
                                         if deadlines[i].is_none() {
                                             deadlines[i] = Some(
-                                                tokio::time::Instant::now() + max_batch_latencies[i],
+                                                Instant::now().saturating_add(max_batch_latencies[i]),
                                             );
                                         }
                                     }
                                     global_line_in_file += 1;
+                                    lines_since_flush += 1;
+                                    if lines_since_flush >= FILTERED_PROGRESS_FLUSH_INTERVAL {
+                                        flush_filtered_progress(
+                                            &cp_paths,
+                                            &last_handed_out,
+                                            committed_through.as_slice(),
+                                            path,
+                                            d.lines_consumed,
+                                            &mut last_persisted,
+                                        )
+                                        .await?;
+                                        lines_since_flush = 0;
+                                    }
                                 }
                                 Err(err) => {
                                     warn!(
@@ -687,10 +870,34 @@ fn make_multi_stream(
                                 }
                             }
                         }
-                        Ok(None) => {
+                        Ok(NextLine::Skipped { byte_offset, bytes }) => {
+                            // A record exceeded max_line_size and was
+                            // discarded, but the stream is intact, so the rest
+                            // of the segment is still readable. Count it as a
+                            // consumed line (the decompressor already advanced
+                            // its checkpoint) and keep going.
+                            warn!(
+                                "Skipping a record from {path} at byte offset {byte_offset} \
+                                 ({bytes} bytes) that exceeds max_line_size; the rest of the \
+                                 segment is still processed."
+                            );
+                            global_line_in_file += 1;
+                        }
+                        Ok(NextLine::None) => {
                             // EOF on current file
                             if is_file_done(path) {
-                                if d.has_partial_data() {
+                                if d.is_discarding_oversized_record() {
+                                    // The final record was still being
+                                    // discarded for exceeding max_line_size
+                                    // when the segment ended, without ever
+                                    // reaching its terminating newline. Drop
+                                    // it and treat the file as complete.
+                                    warn!(
+                                        "segment {path} ended while discarding a trailing record \
+                                         that exceeds max_line_size; the record is dropped and \
+                                         the segment is treated as complete."
+                                    );
+                                } else if d.has_partial_data() {
                                     // The writer was killed before it
                                     // could finish the zstd stream and the
                                     // segment was later marked done by the
@@ -708,6 +915,18 @@ fn make_multi_stream(
                                 }
                                 advance_file = Some(false);
                             } else {
+                                // Flush before blocking to wait for the
+                                // open segment to grow.
+                                flush_filtered_progress(
+                                    &cp_paths,
+                                    &last_handed_out,
+                                    committed_through.as_slice(),
+                                    path,
+                                    d.lines_consumed,
+                                    &mut last_persisted,
+                                )
+                                .await?;
+                                lines_since_flush = 0;
                                 // File not done; find the earliest deadline
                                 // among non-empty batches to bound the wait.
                                 let earliest_deadline = (0..num_consumers)
@@ -717,7 +936,7 @@ fn make_multi_stream(
 
                                 if let Some(deadline) = earliest_deadline {
                                     let remaining = deadline.saturating_duration_since(
-                                        tokio::time::Instant::now(),
+                                        Instant::now(),
                                     );
                                     if remaining.is_zero() {
                                         break 'fill;
@@ -760,6 +979,16 @@ fn make_multi_stream(
                         } else {
                             last_lines_consumed = d.lines_consumed;
                             last_processed = Some(path.clone());
+                            flush_filtered_progress(
+                                &cp_paths,
+                                &last_handed_out,
+                                committed_through.as_slice(),
+                                path,
+                                d.lines_consumed,
+                                &mut last_persisted,
+                            )
+                            .await?;
+                            lines_since_flush = 0;
                         }
                         skip_lines = 0;
                         global_line_in_file = 0;
@@ -769,7 +998,10 @@ fn make_multi_stream(
                         plan_index += 1;
                         if let Some(next_path) = plan.get(plan_index) {
                             let path_std = next_path.as_std_path().to_owned();
-                            decomp = Some(FileDecompressor::open(&path_std)?);
+                            decomp = Some(FileDecompressor::open_with_max_line_size(
+                                &path_std,
+                                max_line_size,
+                            )?);
                             current_path = Some(next_path);
                             continue 'fill;
                         } else {
@@ -781,7 +1013,7 @@ fn make_multi_stream(
                 }
 
                 // Determine which batches are ready to yield
-                let now = tokio::time::Instant::now();
+                let now = Instant::now();
                 let mut ready: Vec<LogBatch> = Vec::new();
                 for i in 0..num_consumers {
                     let is_ready = !batches[i].is_empty()
@@ -811,8 +1043,23 @@ fn make_multi_stream(
                             unreachable!("non-empty batch without a source");
                         };
                         let cp_path = cp_path.clone();
+                        let committed_i = committed_through.clone();
                         batch.set_commit_fn(Box::new(move || {
-                            CheckpointData::save_atomic(&cp_path, &cp_file, cp_line)
+                            // Update committed state only after the checkpoint
+                            // write succeeds because failed writes must remain
+                            // eligible for replay.
+                            CheckpointData::save_atomic(&cp_path, &cp_file, cp_line)?;
+                            let pos = ScanPosition {
+                                file: cp_file.clone(),
+                                line: cp_line,
+                            };
+                            let mut committed = committed_i[i]
+                                .lock()
+                                .expect("committed_through mutex poisoned");
+                            if committed.as_ref().map_or(true, |c| *c < pos) {
+                                *committed = Some(pos);
+                            }
+                            Ok(())
                         }));
                     }
                     ready.push(batch);

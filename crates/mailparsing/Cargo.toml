@@ -10,12 +10,14 @@ charset-normalizer-rs.workspace = true
 chrono = {workspace=true, default-features=false, features=["std", "clock"]}
 data-encoding = {workspace=true}
 data-encoding-macro = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-wrap = {path="../kumo-wrap"}
 memchr = {workspace=true}
 nom = {workspace=true}
 nom_locate = {workspace=true}
 nom-utils = {path="../nom-utils"}
 pastey = {workspace=true}
+phf = "0.13"
 quoted_printable = {workspace=true}
 serde = {workspace=true}
 serde_with = {workspace=true}
@@ -25,3 +27,6 @@ uuid = {workspace=true, features=["v4", "fast-rng"]}
 [dev-dependencies]
 k9 = {workspace=true}
 serde_json = {workspace=true}
+
+[lints]
+workspace = true

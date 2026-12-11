@@ -6,3 +6,12 @@ edition = "2021"
 [dependencies]
 anyhow = {workspace=true}
 chrono = {workspace=true, default-features=false, features=["serde", "clock"]}
+serde = {workspace=true}
+tokio = {workspace=true, features=["time"]}
+
+[dev-dependencies]
+k9 = {workspace=true}
+serde_json = {workspace=true}
+
+[lints]
+workspace = true

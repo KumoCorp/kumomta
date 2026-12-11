@@ -5,6 +5,7 @@ edition = "2021"
 
 [dev-dependencies]
 tempfile = {workspace=true}
+k9 = {workspace=true}
 
 [dependencies]
 filenamegen = {workspace=true}
@@ -13,7 +14,11 @@ config = { path = "../config" }
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"]}
 tokio = {workspace=true}
 linkme.workspace = true
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 lruttl = {path="../lruttl"}
 serde = {workspace=true}
 mod-time = {path="../mod-time"}
 chrono = {workspace=true}
+
+[lints]
+workspace = true

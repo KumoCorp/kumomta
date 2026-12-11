@@ -9,6 +9,7 @@ use dns_resolver::{resolve_socket_addr, IpLookupStrategy};
 use gcd::Gcd;
 use kumo_address::resolvable::ResolvableSocketAddr;
 use kumo_api_types::shaping::Trigger;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::MaybeProxiedSourceAddress;
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
@@ -23,7 +24,7 @@ use socksv5::v5::{
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
@@ -56,7 +57,7 @@ pub struct EgressSource {
     pub remote_port: Option<u16>,
 
     /// The host:port of the haproxy that should be used.
-    /// May be an IP literal, or {{since('dev', inline=True)}} a DNS host
+    /// May be an IP literal, or {{since('2026.09.22-a276d4a8', inline=True)}} a DNS host
     /// name; DNS names are resolved at connection time and each returned
     /// address is tried in turn.
     pub ha_proxy_server: Option<ResolvableSocketAddr>,
@@ -66,7 +67,7 @@ pub struct EgressSource {
     pub ha_proxy_source_address: Option<IpAddr>,
 
     /// The host:port of the SOCKS5 server that should be used.
-    /// May be an IP literal, or {{since('dev', inline=True)}} a DNS host
+    /// May be an IP literal, or {{since('2026.09.22-a276d4a8', inline=True)}} a DNS host
     /// name; DNS names are resolved at connection time and each returned
     /// address is tried in turn.
     pub socks5_proxy_server: Option<ResolvableSocketAddr>,
@@ -78,7 +79,7 @@ pub struct EgressSource {
     pub socks5_proxy_username: Option<String>,
     pub socks5_proxy_password: Option<KeySource>,
 
-    /// {{since('dev', inline=True)}} Auto-suspend this source when its
+    /// {{since('2026.09.22-a276d4a8', inline=True)}} Auto-suspend this source when its
     /// local `source_address` appears to be unplumbed (bind returns
     /// `EADDRNOTAVAIL`). The source is skipped during pool selection
     /// for the configured `duration`; messages assigned to a pool whose
@@ -87,7 +88,7 @@ pub struct EgressSource {
     #[serde(default)]
     pub suspend_when_unplumbed: Option<SuspendOnFailure>,
 
-    /// {{since('dev', inline=True)}} Auto-suspend this source when its
+    /// {{since('2026.09.22-a276d4a8', inline=True)}} Auto-suspend this source when its
     /// configured proxy server appears unreachable (connect/handshake
     /// failures, or the proxy itself reporting a bind failure for the
     /// requested source address). See [`suspend_when_unplumbed`] for
@@ -235,7 +236,7 @@ impl EgressSource {
                 .map(|server_addr| ProxyProto::HA {
                     server: server_addr,
                     source,
-                    addresses: addresses.clone(),
+                    addresses,
                 })
                 .collect());
         }
@@ -337,7 +338,7 @@ impl EgressSource {
             .into());
         }
 
-        let deadline = Instant::now() + timeout_duration;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         let candidates = self.resolve_proxy_protocols(address, deadline).await?;
 
@@ -573,6 +574,23 @@ impl EgressPoolEntry {
     }
 }
 
+/// Message metadata key holding the name of the source that a
+/// `StickyWeightedRoundRobin` pool selected for the message.
+pub const STICKY_EGRESS_SOURCE_META_KEY: &str = "sticky_egress_source";
+
+/// A pool assigns a source to a message either as a fresh choice on every
+/// attempt or as the same source kept across retries.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default, mlua::FromLua)]
+pub enum SourceSelectionStrategy {
+    /// Weighted round robin across the pool entries on every selection.
+    #[default]
+    WeightedRoundRobin,
+    /// Weighted round robin for the first selection, recorded in the
+    /// message metadata under `sticky_egress_source`. Later selections
+    /// reuse that source for as long as it remains a member of the pool.
+    StickyWeightedRoundRobin,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, mlua::FromLua)]
 #[serde(deny_unknown_fields)]
 pub struct EgressPool {
@@ -582,6 +600,9 @@ pub struct EgressPool {
     /// and the sources the constitute this pool
     #[serde(default)]
     pub entries: Vec<EgressPoolEntry>,
+
+    #[serde(default)]
+    pub selection_strategy: SourceSelectionStrategy,
 
     #[serde(default = "default_ttl", with = "duration_serde")]
     pub ttl: Duration,
@@ -602,6 +623,7 @@ impl EgressPool {
                             name: "unspecified".to_string(),
                             weight: 1,
                         }],
+                        selection_strategy: SourceSelectionStrategy::default(),
                         ttl: default_ttl(),
                     }
                 } else {
@@ -635,6 +657,7 @@ impl EgressPool {
 pub struct EgressPoolSourceSelector {
     pub name: String,
     entries: Vec<EgressPoolEntry>,
+    selection_strategy: SourceSelectionStrategy,
 
     index_and_weight: Mutex<IndexAndWeight>,
     ready_queue_names: Mutex<HashMap<String, CachedReadyQueueNameEntry>>,
@@ -686,6 +709,7 @@ impl EgressPoolSourceSelector {
         Self {
             name: pool.name.to_string(),
             entries,
+            selection_strategy: pool.selection_strategy,
             index_and_weight: Mutex::new(IndexAndWeight {
                 current_index: 0,
                 current_weight: 0,
@@ -698,7 +722,29 @@ impl EgressPoolSourceSelector {
     /// to track either a changed pool name or set of sources
     /// in the pool
     pub fn equivalent(&self, pool: &EgressPool) -> bool {
-        self.name == pool.name && self.entries == pool.entries
+        self.name == pool.name
+            && self.entries == pool.entries
+            && self.selection_strategy == pool.selection_strategy
+    }
+
+    /// Returns the entry named by a message's sticky source, provided
+    /// that source is still a usable member of this pool.
+    fn sticky_entry(&self, sticky_source: Option<&str>) -> Option<&EgressPoolEntry> {
+        let sticky_source = sticky_source?;
+        self.entries
+            .iter()
+            .find(|entry| entry.name == sticky_source)
+    }
+
+    /// Reads the message's sticky source when this pool is sticky.
+    /// Non-sticky pools never touch the message metadata here.
+    async fn load_sticky_source(&self, msg: &Message) -> anyhow::Result<Option<String>> {
+        match self.selection_strategy {
+            SourceSelectionStrategy::WeightedRoundRobin => Ok(None),
+            SourceSelectionStrategy::StickyWeightedRoundRobin => {
+                msg.get_meta_string(STICKY_EGRESS_SOURCE_META_KEY).await
+            }
+        }
     }
 
     fn get_ready_queue_for_source(
@@ -749,7 +795,7 @@ impl EgressPoolSourceSelector {
                 CachedReadyQueueNameEntry::Hit(Arc::new(CachedReadyQueueName { name, generation }))
             }
             Err(_) => CachedReadyQueueNameEntry::Negative {
-                expires_at: Instant::now() + Duration::from_secs(60),
+                expires_at: Instant::now().saturating_add(Duration::from_secs(60)),
             },
         };
 
@@ -828,12 +874,26 @@ impl EgressPoolSourceSelector {
             return Ok(SourceInsertResult::NoSources);
         }
 
+        let sticky_source = self.load_sticky_source(&msg).await?;
+        let (candidates, record_selection): (&[EgressPoolEntry], bool) =
+            match self.sticky_entry(sticky_source.as_deref()) {
+                // The message's sticky source is the only candidate, even when
+                // it is suspended, throttled or full.
+                Some(entry) => (std::slice::from_ref(entry), false),
+                // Select from the whole pool. A sticky pool records the
+                // selected source on the message.
+                None => (
+                    &self.entries,
+                    self.selection_strategy == SourceSelectionStrategy::StickyWeightedRoundRobin,
+                ),
+            };
+
         let mut entries = vec![];
         let mut min_delay = None;
         let mut is_full = false;
 
         // filter to non-suspended pathways
-        for entry in &self.entries {
+        for entry in candidates {
             // Cheap early-out: if no source on this node is currently
             // auto-suspended, this is a single relaxed atomic load and
             // a branch — invisible in the hot path.
@@ -897,6 +957,13 @@ impl EgressPoolSourceSelector {
                                     .await?
                                     {
                                         None => {
+                                            if record_selection {
+                                                msg.set_meta(
+                                                    STICKY_EGRESS_SOURCE_META_KEY,
+                                                    source_name.clone(),
+                                                )
+                                                .await?;
+                                            }
                                             site.redeem_reservation(
                                                 msg,
                                                 reservation,
@@ -1047,9 +1114,8 @@ mod test {
     use super::*;
     use std::collections::HashMap;
 
-    #[test]
-    fn round_robin() {
-        let pool = EgressPool {
+    fn test_pool() -> EgressPool {
+        EgressPool {
             name: "pool".to_string(),
             entries: vec![
                 EgressPoolEntry {
@@ -1065,8 +1131,14 @@ mod test {
                     weight: 3,
                 },
             ],
+            selection_strategy: SourceSelectionStrategy::default(),
             ttl: default_ttl(),
-        };
+        }
+    }
+
+    #[test]
+    fn round_robin() {
+        let pool = test_pool();
 
         let rr = EgressPoolSourceSelector::new(&pool);
         let mut counts = HashMap::new();
@@ -1081,6 +1153,35 @@ mod test {
         assert_eq!(counts["one"], 50, "one");
         assert_eq!(counts["two"], 20, "two");
         assert_eq!(counts["three"], 30, "three");
+    }
+
+    #[test]
+    fn sticky_entry_resolution() {
+        let mut pool = test_pool();
+        pool.entries.push(EgressPoolEntry {
+            name: "disabled".to_string(),
+            weight: 0,
+        });
+        let selector = EgressPoolSourceSelector::new(&pool);
+
+        k9::assert_equal!(selector.sticky_entry(None), None);
+        k9::assert_equal!(
+            selector.sticky_entry(Some("two")).map(|e| e.name.as_str()),
+            Some("two")
+        );
+        k9::assert_equal!(selector.sticky_entry(Some("absent")), None);
+        k9::assert_equal!(selector.sticky_entry(Some("disabled")), None);
+    }
+
+    #[test]
+    fn strategy_change_is_not_equivalent() {
+        let pool = test_pool();
+        let selector = EgressPoolSourceSelector::new(&pool);
+        assert!(selector.equivalent(&pool));
+
+        let mut sticky = pool.clone();
+        sticky.selection_strategy = SourceSelectionStrategy::StickyWeightedRoundRobin;
+        assert!(!selector.equivalent(&sticky));
     }
 }
 
@@ -1332,11 +1433,12 @@ pub(crate) mod source_health {
     use dashmap::mapref::entry::Entry;
     use dashmap::DashMap;
     use kumo_api_types::shaping::Trigger;
+    use kumo_chrono_helper::Instant;
     use kumo_counter_series::{CounterSeries, CounterSeriesConfig};
     use kumo_prometheus::declare_metric;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{LazyLock, Once};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokio::sync::Notify;
 
     /// Which failure class a source-health event belongs to.
@@ -1368,7 +1470,7 @@ pub(crate) mod source_health {
         }
         let entry = SUSPENDED.get(name)?;
         let now = Instant::now();
-        (entry.expires > now).then(|| entry.expires - now)
+        (entry.expires > now).then(|| entry.expires.saturating_duration_since(now))
     }
 
     /// Record a classified connection failure against a source.
@@ -1490,7 +1592,7 @@ pub(crate) mod source_health {
         /// operator can observe the underlying signal before opting in
         /// to auto-suspension.
         ///
-        /// {{since('dev')}}
+        /// {{since('2026.09.22-a276d4a8')}}
         ///
         /// Labels:
         /// * `source` is the operator-defined egress source name (the
@@ -1515,7 +1617,7 @@ pub(crate) mod source_health {
         /// suspension is already active does not increment this
         /// counter; it only counts state transitions.
         ///
-        /// {{since('dev')}}
+        /// {{since('2026.09.22-a276d4a8')}}
         ///
         /// Labels:
         /// * `source` is the operator-defined egress source name (the
@@ -1541,7 +1643,7 @@ pub(crate) mod source_health {
         /// rolling the remaining suspension duration into the per-pool
         /// `min_delay`.
         ///
-        /// {{since('dev')}}
+        /// {{since('2026.09.22-a276d4a8')}}
         ///
         /// Labels:
         /// * `source` is the operator-defined egress source name (the
@@ -1564,7 +1666,7 @@ pub(crate) mod source_health {
 
     fn install_suspension(source_name: &str, reason: HealthEvent, duration: Duration) {
         let now = Instant::now();
-        let expires = now + duration;
+        let expires = now.saturating_add(duration);
 
         // Acquire the shard write lock for this source via `entry()`.
         // Each arm computes the appropriate `Transition` variant and

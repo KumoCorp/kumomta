@@ -3,7 +3,7 @@
 ```lua
 kumo.on(
   'smtp_server_auth_plain',
-  function(authz, authc, password, conn_meta) end
+  function(authz, authc, password, conn_meta, mechanism) end
 )
 ```
 
@@ -12,6 +12,9 @@ authentication attempt.
 
 KumoMTA will only allow `AUTH PLAIN` once STARTTLS has been successfully
 enabled for the session.
+
+This event also validates `"AUTH LOGIN"` attempts. See [AUTH LOGIN](#auth-login)
+below.
 
 At the time of writing KumoMTA doesn't provide a general authentication
 solution, but through the use of this callback, you have some flexibility.
@@ -24,12 +27,11 @@ The event handler receives the following parameters:
   with the *password* parameter.
 * *password* - the password which belongs to the claimed *authc*
 * *conn_meta* - represents the connection metadata and
-    can be used to share state between the various SMTP listener
-    event handlers. See [Connection Metadata](../connectionmeta.md)
-    for more information.
-
-{{since('2023.08.22-4d895015', indent=True)}}
-    The *conn_metadata* parameter is new as of this release.
+  can be used to share state between the various SMTP listener
+  event handlers. See [Connection Metadata](../connectionmeta.md)
+  for more information. {{since('2023.08.22-4d895015', inline=True)}}
+* *mechanism* - the SASL mechanism the client authenticated with, either
+  `"PLAIN"` or `"LOGIN"`. {{since('dev', inline=True)}}
 
 Note that [PLAIN SASL](https://www.rfc-editor.org/rfc/rfc4616) allows for *authz*
 to be empty.  KumoMTA will assume the same value as *authc* in that case, so
@@ -105,4 +107,48 @@ kumo.on('smtp_server_auth_plain', function(authz, authc, password)
     groups = entry.groups,
   }
 end)
+```
+
+## AUTH LOGIN
+
+{{since('dev')}}
+
+When the listener's
+[smtp_auth_mechanisms](../kumo/start_esmtp_listener/smtp_auth_mechanisms.md)
+includes `"LOGIN"`, this event also validates `"AUTH LOGIN"` attempts, with
+the *mechanism* parameter set to `"LOGIN"`. `LOGIN` supplies only a username,
+which is passed as both *authz* and *authc*, so a handler that only compares
+*authc* against *password* works for both mechanisms.
+
+To return identity information for a `LOGIN` attempt, return an
+`SmtpAuthLogin` identity in place of the
+`SmtpAuthPlainAuthorization`/`SmtpAuthPlainAuthentication` pair:
+
+```lua
+kumo.on(
+  'smtp_server_auth_plain',
+  function(authz, authc, password, conn_meta, mechanism)
+    local entry = password_database[authc]
+    if not entry or entry.password ~= password then
+      return false
+    end
+
+    if mechanism == 'LOGIN' then
+      return {
+        identities = {
+          { identity = authc, context = 'SmtpAuthLogin' },
+        },
+        groups = entry.groups,
+      }
+    end
+
+    return {
+      identities = {
+        { identity = authz, context = 'SmtpAuthPlainAuthorization' },
+        { identity = authc, context = 'SmtpAuthPlainAuthentication' },
+      },
+      groups = entry.groups,
+    }
+  end
+)
 ```

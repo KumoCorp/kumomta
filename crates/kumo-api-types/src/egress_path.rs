@@ -1,6 +1,7 @@
 use cidr_map::CidrSet;
 use data_loader::KeySource;
-use dns_resolver::{IpLookupStrategy, MailExchanger};
+use dns_resolver::IpLookupStrategy;
+use mailexchanger::MailExchanger;
 #[cfg(feature = "lua")]
 use mlua::prelude::*;
 use openssl::ssl::SslOptions;
@@ -35,7 +36,46 @@ pub enum Tls {
     Disabled,
 }
 
+/// How insistent a [`Tls`] policy is about negotiating STARTTLS, ordered
+/// from least to most demanding.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Starttls {
+    Never,
+    IfOffered,
+    Mandatory,
+}
+
 impl Tls {
+    /// Merges `self` with `floor`, taking the stronger of the two on each
+    /// of STARTTLS-mandatory and peer-certificate-verified independently.
+    /// Used to raise a configured policy to a destination-published floor
+    /// (MTA-STS, DANE) without ever lowering it.
+    pub fn at_least(self, floor: Tls) -> Tls {
+        let (starttls, verify) = self.axes();
+        let (floor_starttls, floor_verify) = floor.axes();
+        Self::from_axes(starttls.max(floor_starttls), verify || floor_verify)
+    }
+
+    fn axes(self) -> (Starttls, bool) {
+        match self {
+            Self::Disabled => (Starttls::Never, false),
+            Self::OpportunisticInsecure => (Starttls::IfOffered, false),
+            Self::Opportunistic => (Starttls::IfOffered, true),
+            Self::RequiredInsecure => (Starttls::Mandatory, false),
+            Self::Required => (Starttls::Mandatory, true),
+        }
+    }
+
+    fn from_axes(starttls: Starttls, verify: bool) -> Tls {
+        match (starttls, verify) {
+            (Starttls::Never, _) => Self::Disabled,
+            (Starttls::IfOffered, false) => Self::OpportunisticInsecure,
+            (Starttls::IfOffered, true) => Self::Opportunistic,
+            (Starttls::Mandatory, false) => Self::RequiredInsecure,
+            (Starttls::Mandatory, true) => Self::Required,
+        }
+    }
+
     pub fn allow_insecure(&self) -> bool {
         match self {
             Self::OpportunisticInsecure | Self::RequiredInsecure => true,
@@ -55,6 +95,21 @@ impl Default for Tls {
     fn default() -> Self {
         Self::Opportunistic
     }
+}
+
+/// Selects how TLS is established on an SMTP connection, independently of the
+/// security posture expressed by [Tls].
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Copy, Default)]
+pub enum TlsMode {
+    /// Begin in cleartext and upgrade via the STARTTLS verb, as governed by
+    /// `enable_tls`.
+    #[default]
+    StartTls,
+    /// The connection is TLS from the first byte (SMTPS). There is no STARTTLS
+    /// negotiation. `enable_tls` is consulted only for certificate validation:
+    /// an `*Insecure` variant skips validation, any other variant (including
+    /// `Disabled`) requires a valid certificate. DANE and MTA-STS do not apply.
+    ImplicitTls,
 }
 
 pub fn parse_openssl_options(option_list: &str) -> anyhow::Result<SslOptions> {
@@ -81,6 +136,20 @@ pub fn parse_openssl_options(option_list: &str) -> anyhow::Result<SslOptions> {
     }
 
     Ok(result)
+}
+
+/// Deserializes a usize field, rejecting a value of zero. Used for fields
+/// that cap how many items of a list are kept, where zero would keep nothing.
+fn deserialize_nonzero_usize<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = usize::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(D::Error::custom("value must be at least 1"));
+    }
+    Ok(value)
 }
 
 fn deserialize_ssl_options<'de, D>(deserializer: D) -> Result<Option<SslOptions>, D::Error>
@@ -189,6 +258,9 @@ pub struct EgressPathConfig {
     #[serde(default)]
     pub enable_tls: Tls,
 
+    #[serde(default)]
+    pub tls_mode: TlsMode,
+
     #[serde(default = "EgressPathConfig::default_enable_mta_sts")]
     pub enable_mta_sts: bool,
 
@@ -255,7 +327,7 @@ pub struct EgressPathConfig {
     #[serde(default)]
     pub allow_smtp_auth_plain_without_tls: bool,
 
-    /// {{since('dev')}}
+    /// {{since('2026.09.22-a276d4a8')}}
     /// When false (the default), SMTP AUTH PLAIN will not be attempted over a
     /// TLS session whose peer certificate was not validated (for example, an
     /// `OpportunisticInsecure`/`RequiredInsecure` session, or a DANE host whose
@@ -293,6 +365,36 @@ pub struct EgressPathConfig {
 
     #[serde(default)]
     pub ip_lookup_strategy: IpLookupStrategy,
+
+    /// {{since('dev')}}
+    /// The largest number of candidate addresses to retain in the connection
+    /// plan that is built for a delivery attempt. MX resolution expands each
+    /// MX host to every one of its `A`/`AAAA` addresses. Neither DNS nor SMTP
+    /// limits how many MX hosts or addresses the nameservers of a destination
+    /// may answer with, and without this cap the destination's answers would
+    /// dictate the size of the plan directly. Addresses are retained in preference
+    /// order, keeping the most-preferred hosts when the limit truncates. RFC
+    /// 5321 section 5.1 permits a configurable limit on the number of
+    /// alternate addresses that are tried. Must be at least 1.
+    #[serde(
+        default = "EgressPathConfig::default_max_mx_plan_size",
+        deserialize_with = "deserialize_nonzero_usize"
+    )]
+    pub max_mx_plan_size: usize,
+
+    /// {{since('dev')}}
+    /// The largest number of addresses to retain from one MX host, applied
+    /// before `max_mx_plan_size`. Caps the `A`/`AAAA` RRset of one host so that
+    /// a host publishing a very large address set cannot crowd the plan with
+    /// its own addresses at the expense of other hosts. The cap keeps the first
+    /// N addresses of the answer in answer order. Under the default
+    /// `Ipv4AndIpv6` strategy the answer orders `A` records before `AAAA`
+    /// records, and a small value keeps only `A` records. Must be at least 1.
+    #[serde(
+        default = "EgressPathConfig::default_max_mx_addresses_per_host",
+        deserialize_with = "deserialize_nonzero_usize"
+    )]
+    pub max_mx_addresses_per_host: usize,
 
     #[serde(default)]
     pub ehlo_domain: Option<String>,
@@ -377,6 +479,7 @@ pub struct EgressPathConfig {
     ///   * SMTP / Xfer: max(2 * longest of mail_from, rcpt_to, data,
     ///     data_dot timeouts, 60s)
     ///   * Lua / HttpInjectionGenerator / DeferredSmtpInjection: 600s
+    ///
     /// Users with a large `max_batch_latency` should set this
     /// explicitly so the watchdog does not flag batch accumulation.
     #[serde(default, with = "duration_serde")]
@@ -396,6 +499,7 @@ impl Default for EgressPathConfig {
             connection_limit: Self::default_connection_limit(),
             tls_prefer_openssl: false,
             enable_tls: Tls::default(),
+            tls_mode: TlsMode::default(),
             enable_mta_sts: Self::default_enable_mta_sts(),
             enable_dane: Self::default_enable_dane(),
             enable_rset: Self::default_enable_rset(),
@@ -443,6 +547,8 @@ impl Default for EgressPathConfig {
             try_next_host_on_transport_error: false,
             ignore_8bit_checks: false,
             ip_lookup_strategy: IpLookupStrategy::default(),
+            max_mx_plan_size: Self::default_max_mx_plan_size(),
+            max_mx_addresses_per_host: Self::default_max_mx_addresses_per_host(),
             dispatcher_progress_watchdog_timeout: None,
         }
     }
@@ -487,6 +593,14 @@ impl EgressPathConfig {
 
     fn default_max_recipients_per_batch() -> usize {
         100
+    }
+
+    fn default_max_mx_plan_size() -> usize {
+        50
+    }
+
+    fn default_max_mx_addresses_per_host() -> usize {
+        10
     }
 
     fn default_refresh_interval() -> Duration {
@@ -635,7 +749,7 @@ fn throttle_ceiling(spec: &ThrottleSpec, source: CeilingSource) -> EffectiveCeil
 /// Steady-state ceiling for a single throughput axis, with a tag
 /// for which configuration term produced it.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 pub struct EffectiveCeiling {
     /// Canonical value. For rate axes: events per second; useful
@@ -653,7 +767,7 @@ pub struct EffectiveCeiling {
 
 /// Which configuration term produced an `EffectiveCeiling`.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CeilingSource {
@@ -680,7 +794,7 @@ pub enum CeilingSource {
 
 /// Summary of an MX resolution attempt for a destination.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 pub struct MxResolution {
     /// Canonical site name; the value used as the queue grouping
@@ -754,7 +868,7 @@ impl MxResolution {
 /// Steady-state ceilings implied by an `EgressPathConfig`. Each
 /// ceiling carries a tag for which configuration term produced it.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 ///
 /// These are per-queue ceilings; shared limits in `additional_*`
 /// maps are reported at their full value and may be tighter in
@@ -895,6 +1009,65 @@ fn merge_optional(a: &mut Option<EffectiveCeiling>, b: &Option<EffectiveCeiling>
 }
 
 #[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    const ALL: [Tls; 5] = [
+        Tls::Disabled,
+        Tls::OpportunisticInsecure,
+        Tls::Opportunistic,
+        Tls::RequiredInsecure,
+        Tls::Required,
+    ];
+
+    #[test]
+    fn at_least_never_weakens_either_axis() {
+        for a in ALL {
+            for b in ALL {
+                let result = a.at_least(b);
+                k9::assert_equal!(result, b.at_least(a));
+                let (starttls, verify) = result.axes();
+                for input in [a, b] {
+                    let (in_starttls, in_verify) = input.axes();
+                    assert!(
+                        starttls >= in_starttls,
+                        "{a:?}.at_least({b:?}) = {result:?}"
+                    );
+                    assert!(verify || !in_verify, "{a:?}.at_least({b:?}) = {result:?}");
+                }
+            }
+            k9::assert_equal!(a.at_least(a), a);
+        }
+    }
+
+    #[test]
+    fn published_policy_floors() {
+        // `RequiredInsecure` as the floor models an unusable DANE TLSA record.
+        k9::assert_equal!(
+            Tls::Opportunistic.at_least(Tls::RequiredInsecure),
+            Tls::Required
+        );
+        k9::assert_equal!(Tls::Required.at_least(Tls::RequiredInsecure), Tls::Required);
+        k9::assert_equal!(
+            Tls::OpportunisticInsecure.at_least(Tls::RequiredInsecure),
+            Tls::RequiredInsecure
+        );
+        k9::assert_equal!(
+            Tls::Disabled.at_least(Tls::RequiredInsecure),
+            Tls::RequiredInsecure
+        );
+        // A floor of `Required` models MTA-STS enforce or a usable DANE
+        // TLSA record, both of which mandate verified STARTTLS. Since
+        // `Required` is already the strongest value on both axes, every
+        // local policy raised to it ends up `Required`, regardless of how
+        // weak the local policy started out.
+        for local in ALL {
+            k9::assert_equal!(local.at_least(Tls::Required), Tls::Required);
+        }
+    }
+}
+
+#[cfg(test)]
 mod constraints_tests {
     use super::*;
 
@@ -970,6 +1143,36 @@ mod constraints_tests {
         let s = mod_serde::toml_encode_pretty_compact(&original).unwrap();
         let parsed: EgressPathConfig = toml::from_str(&s).unwrap();
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn zero_mx_plan_limits_are_rejected() {
+        // A zero limit would silently empty the connection plan and fail
+        // every delivery; it must be a configuration error instead.
+        let err = toml::from_str::<EgressPathConfig>("max_mx_plan_size = 0").unwrap_err();
+        k9::snapshot!(
+            err.to_string(),
+            "
+TOML parse error at line 1, column 20
+  |
+1 | max_mx_plan_size = 0
+  |                    ^
+value must be at least 1
+
+"
+        );
+        let err = toml::from_str::<EgressPathConfig>("max_mx_addresses_per_host = 0").unwrap_err();
+        k9::snapshot!(
+            err.to_string(),
+            "
+TOML parse error at line 1, column 29
+  |
+1 | max_mx_addresses_per_host = 0
+  |                             ^
+value must be at least 1
+
+"
+        );
     }
 
     #[test]

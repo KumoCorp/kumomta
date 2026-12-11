@@ -12,23 +12,23 @@ use bounce_classify::{BounceClass, PreDefinedBounceClass};
 use config::{load_config, CallbackSignature};
 use data_loader::KeySource;
 use dns_resolver::{
-    has_colon_port, resolve_a_or_aaaa, DaneStatus, IpLookupStrategy, ResolvedMxAddresses,
-    SecureCnameStatus,
+    has_colon_port, resolve_a_or_aaaa, DaneStatus, IpLookupStrategy, SecureCnameStatus,
 };
 use kumo_address::socket::SocketAddress;
-use kumo_api_types::egress_path::{EgressPathConfig, ReconnectStrategy, Tls};
+use kumo_api_types::egress_path::{EgressPathConfig, ReconnectStrategy, Tls, TlsMode};
 use kumo_log_types::{MaybeProxiedSourceAddress, ResolvedAddress};
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::{ShutdownSubcription, ShuttingDownError};
 use kumo_server_runtime::spawn;
+use mailexchanger::{is_dane_enabled, mta_sts_mode_for_domain, PolicyMode, ResolvedMxAddresses};
 use message::message::QueueNameComponents;
 use message::Message;
-use mta_sts::policy::PolicyMode;
 use rfc5321::parser::{EnvelopeAddress, ForwardPath, ReversePath};
 use rfc5321::{
     ClientError, EnhancedStatusCode, IsTooManyRecipients, Response, SmtpClient, TlsInformation,
     TlsOptions, TlsStatus,
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use spool::SpoolId;
 use std::collections::HashMap;
@@ -51,7 +51,7 @@ declare_metric! {
 /// Number of DANE policy decisions made on the SMTP delivery path, labelled by
 /// `result`.
 ///
-/// {{since('dev')}}
+/// {{since('2026.09.22-a276d4a8')}}
 ///
 /// The `result` label is one of:
 ///
@@ -135,12 +135,15 @@ pub enum MxListEntry {
 }
 
 impl MxListEntry {
-    /// Resolve self into 1 or more `ResolvedAddress` and append to the
-    /// supplied `addresses` vector.
+    /// Resolve self into 1 or more `ResolvedAddress` and append to the supplied
+    /// `addresses` vector. At most `max_addresses_per_host` addresses are
+    /// appended for a name that resolves to an `A`/`AAAA` RRset, bounding the
+    /// contribution of one entry.
     pub async fn resolve_into(
         &self,
         addresses: &mut Vec<ResolvedAddress>,
         strategy: IpLookupStrategy,
+        max_addresses_per_host: usize,
     ) -> anyhow::Result<()> {
         match self {
             Self::Name(a) => {
@@ -148,7 +151,7 @@ impl MxListEntry {
                     let resolved = resolve_a_or_aaaa(label, None, strategy)
                         .await
                         .with_context(|| format!("resolving mx_list entry {a}"))?;
-                    for mut r in resolved {
+                    for mut r in resolved.into_iter().take(max_addresses_per_host) {
                         r.addr.set_port(port);
                         addresses.push(r);
                     }
@@ -156,11 +159,11 @@ impl MxListEntry {
                     return Ok(());
                 }
 
-                addresses.append(
-                    &mut resolve_a_or_aaaa(a, None, strategy)
-                        .await
-                        .with_context(|| format!("resolving mx_list entry {a}"))?,
-                );
+                let mut resolved = resolve_a_or_aaaa(a, None, strategy)
+                    .await
+                    .with_context(|| format!("resolving mx_list entry {a}"))?;
+                resolved.truncate(max_addresses_per_host);
+                addresses.append(&mut resolved);
             }
             Self::Resolved(addr) => {
                 addresses.push(addr.clone());
@@ -197,15 +200,6 @@ pub struct SmtpDispatcher {
     recips_last_txn: HashMap<(SpoolId, ForwardPath), u8>,
 }
 
-#[derive(thiserror::Error, Debug)]
-#[error("{address}: EHLO after OpportunisticInsecure STARTTLS handshake status: {label}")]
-#[must_use]
-pub struct OpportunisticInsecureTlsHandshakeError {
-    pub error: ClientError,
-    pub address: String,
-    pub label: String,
-}
-
 impl SmtpDispatcher {
     pub async fn init(
         dispatcher: &mut Dispatcher,
@@ -223,19 +217,40 @@ impl SmtpDispatcher {
             },
         };
 
+        let mut mx_list_errors = vec![];
+
         let addresses = if proto_config.mx_list.is_empty() {
             dispatcher
                 .mx
                 .as_ref()
                 .expect("to have mx when doing smtp")
-                .resolve_addresses(path_config.ip_lookup_strategy)
+                .resolve_addresses(
+                    None,
+                    path_config.ip_lookup_strategy,
+                    path_config.max_mx_plan_size,
+                    path_config.max_mx_addresses_per_host,
+                )
                 .await
         } else {
             let mut addresses = vec![];
             for a in proto_config.mx_list.iter() {
-                a.resolve_into(&mut addresses, path_config.ip_lookup_strategy)
-                    .await?;
+                if let Err(err) = a
+                    .resolve_into(
+                        &mut addresses,
+                        path_config.ip_lookup_strategy,
+                        path_config.max_mx_addresses_per_host,
+                    )
+                    .await
+                {
+                    // Other entries can still cover for this one, making it
+                    // routine rather than an operator concern.
+                    tracing::debug!("skipping mx_list entry: {err:#}");
+                    mx_list_errors.push(format!("{err:#}"));
+                }
             }
+            // The list is still in most-preferred-first order here. `truncate`
+            // drops entries off the least-preferred end.
+            addresses.truncate(path_config.max_mx_plan_size);
             // Note that ResolvedMxAddresses::Addresses is in LIFO
             // order, and we have FIFO order.  Reverse it!
             addresses.reverse();
@@ -275,6 +290,14 @@ impl SmtpDispatcher {
         };
 
         if addresses.is_empty() {
+            let content = if mx_list_errors.is_empty() {
+                "MX didn't resolve to any hosts".to_string()
+            } else {
+                format!(
+                    "MX didn't resolve to any hosts; mx_list lookups failed: {}",
+                    mx_list_errors.join(", ")
+                )
+            };
             dispatcher
                 .bulk_ready_queue_operation(
                     Response {
@@ -284,7 +307,7 @@ impl SmtpDispatcher {
                             subject: 4,
                             detail: 4,
                         }),
-                        content: "MX didn't resolve to any hosts".to_string(),
+                        content,
                         command: None,
                     },
                     InsertReason::MxResolvedToZeroHosts.into(),
@@ -514,7 +537,7 @@ impl SmtpDispatcher {
 
         let ehlo_name = self.ehlo_name.to_string();
         let mx_host = address.name.to_string();
-        let mut enable_tls = path_config.enable_tls;
+        let enable_tls = path_config.enable_tls;
         let port = dispatcher
             .egress_source
             .remote_port
@@ -535,7 +558,39 @@ impl SmtpDispatcher {
             format!("Attempting connection to {target_address}")
         });
 
-        let make_connection = {
+        type ConnectedSession = (
+            SmtpClient,
+            MaybeProxiedSourceAddress,
+            Option<TlsInformation>,
+        );
+
+        let implicit_tls_options = match path_config.tls_mode {
+            TlsMode::ImplicitTls => {
+                let certificate_from_pem = match &path_config.tls_certificate {
+                    Some(pem) => self.resolve_cached_client_cert(pem).await?,
+                    None => None,
+                };
+                let private_key_from_pem = match &path_config.tls_private_key {
+                    Some(pem) => self.resolve_cached_client_cert(pem).await?,
+                    None => None,
+                };
+                Some(TlsOptions {
+                    insecure: path_config.enable_tls.allow_insecure(),
+                    prefer_openssl: path_config.tls_prefer_openssl,
+                    alt_name: None,
+                    dane_tlsa: vec![],
+                    certificate_from_pem,
+                    private_key_from_pem,
+                    openssl_options: path_config.openssl_options,
+                    openssl_cipher_list: path_config.openssl_cipher_list.clone(),
+                    openssl_cipher_suites: path_config.openssl_cipher_suites.clone(),
+                    rustls_cipher_suites: path_config.rustls_cipher_suites.clone(),
+                })
+            }
+            TlsMode::StartTls => None,
+        };
+
+        let make_connection: tokio::task::JoinHandle<anyhow::Result<ConnectedSession>> = {
             let target_address = target_address.clone();
             let address = address.clone();
             let timeouts = path_config.client_timeouts;
@@ -595,24 +650,36 @@ impl SmtpDispatcher {
                 client.set_enable_pipelining(enable_pipelining);
                 client.set_enable_rset(enable_rset);
 
+                // The peer sends its banner already encrypted, without a
+                // STARTTLS command preceding it. The handshake runs here,
+                // immediately after connecting.
+                let implicit_tls_info = match implicit_tls_options {
+                    Some(options) => match client.tls_connect(options).await? {
+                        TlsStatus::FailedHandshake(error) => {
+                            anyhow::bail!("implicit TLS handshake failed: {error}");
+                        }
+                        TlsStatus::Info(info) => Some(info),
+                    },
+                    None => None,
+                };
+
                 // Read banner
                 let banner = client
                     .read_response(None, timeouts.banner_timeout)
                     .await
                     .context("reading banner")?;
                 if banner.code != 220 {
-                    return anyhow::Result::<(SmtpClient, MaybeProxiedSourceAddress)>::Err(
-                        ClientError::Rejected(banner).into(),
-                    );
+                    return Err(ClientError::Rejected(banner).into());
                 }
 
-                Ok((client, source_address))
+                Ok((client, source_address, implicit_tls_info))
             })
         };
 
         self.source_address.take();
+        self.tls_info.take();
         dispatcher.set_detail("connect+banner");
-        let (mut client, source_address) = tokio::select! {
+        let (mut client, source_address, implicit_tls_info) = tokio::select! {
             _ = shutdown.shutting_down() => {
                 return Err(ShuttingDownError::new("waiting for new connection").into());
             }
@@ -620,6 +687,11 @@ impl SmtpDispatcher {
         }
         .with_context(|| connect_context.clone())?;
         self.source_address.replace(source_address);
+        if let Some(info) = implicit_tls_info {
+            self.tracer
+                .diagnostic(Level::INFO, || format!("TLS: {info:?}"));
+            self.tls_info.replace(info);
+        }
 
         // Say EHLO/LHLO
         let helo_verb = if path_config.use_lmtp { "LHLO" } else { "EHLO" };
@@ -629,17 +701,103 @@ impl SmtpDispatcher {
             .await
             .with_context(|| format!("{target_address}: {helo_verb} after banner"))?;
 
-        // Use STARTTLS if available.
         let has_tls = pretls_caps.contains_key("STARTTLS");
+        let tls_enabled = match path_config.tls_mode {
+            // The handshake already ran before the banner, over the raw socket.
+            TlsMode::ImplicitTls => true,
+            TlsMode::StartTls => {
+                self.negotiate_tls(
+                    dispatcher,
+                    &path_config,
+                    &mut client,
+                    &address,
+                    port,
+                    &ehlo_name,
+                    helo_verb,
+                    has_tls,
+                    enable_tls,
+                )
+                .await?
+            }
+        };
+
+        if let Some(username) = &path_config.smtp_auth_plain_username {
+            if !tls_enabled {
+                if !path_config.allow_smtp_auth_plain_without_tls {
+                    anyhow::bail!(
+                        "TLS is not enabled and AUTH PLAIN is required. Skipping ({address:?}:{port})"
+                    );
+                }
+            } else {
+                // The session is encrypted, but an unvalidated peer certificate
+                // still leaves an active attacker able to capture credentials.
+                // Refuse to send them unless the certificate was validated, or
+                // the operator has explicitly accepted that risk via
+                // allow_smtp_auth_plain_without_valid_certificate.
+                let validated = self
+                    .tls_info
+                    .as_ref()
+                    .map(|info| info.authenticated)
+                    .unwrap_or(false);
+                if !validated && !path_config.allow_smtp_auth_plain_without_valid_certificate {
+                    anyhow::bail!(
+                        "TLS peer certificate was not validated and AUTH PLAIN \
+                         requires a valid certificate. Skipping ({address:?}:{port})"
+                    );
+                }
+            }
+
+            let password = if let Some(pw) = &path_config.smtp_auth_plain_password {
+                Some(SecretString::from(
+                    String::from_utf8(
+                        pw.get()
+                            .await
+                            .context("fetching smtp_auth_plain_password")?,
+                    )
+                    .context("smtp_auth_plain_password is not UTF8")?,
+                ))
+            } else {
+                None
+            };
+
+            dispatcher.set_detail("AUTH PLAIN");
+            client
+                .auth_plain(username, password.as_ref().map(|p| p.expose_secret()))
+                .await
+                .with_context(|| {
+                    format!(
+                        "authenticating as {username} via SMTP AUTH PLAIN to {address:?}:{port}"
+                    )
+                })?;
+        }
+
+        self.client
+            .replace(connection_wrapper.map_connection(client));
+        self.client_address.replace(address);
+        dispatcher.delivered_this_connection = 0;
+        Ok(AttemptConnectionDisposition::ConnectedNew)
+    }
+
+    /// Negotiate the TLS posture for a cleartext connection and, when the
+    /// policy calls for it, upgrade to TLS via STARTTLS. Returns whether TLS
+    /// ended up enabled on the session. DANE and MTA-STS policy may raise, but
+    /// never lower, the configured `enable_tls` before the decision.
+    async fn negotiate_tls(
+        &mut self,
+        dispatcher: &Dispatcher,
+        path_config: &EgressPathConfig,
+        client: &mut SmtpClient,
+        address: &ResolvedAddress,
+        port: u16,
+        ehlo_name: &str,
+        helo_verb: &str,
+        has_tls: bool,
+        mut enable_tls: Tls,
+    ) -> anyhow::Result<bool> {
         let broken_tls = self.has_broken_tls(&dispatcher.name);
 
         let mut dane_tlsa = vec![];
         let mut mta_sts_eligible = true;
-        // Set when DANE published TLSA records that turned out to be unusable:
-        // STARTTLS is then mandatory (the host committed to TLS) even though we
-        // cannot authenticate it, so MTA-STS may add authentication but must not
-        // relax the requirement back to opportunistic.
-        let mut dane_requires_starttls = false;
 
         let mut certificate_from_pem = None;
         let mut private_key_from_pem = None;
@@ -721,27 +879,23 @@ impl SmtpDispatcher {
                         self.tracer.diagnostic(Level::INFO, || {
                             format!("DANE records for {} are: {dane_tlsa:?}", address.name)
                         });
-                        enable_tls = Tls::Required;
+                        enable_tls = enable_tls.at_least(Tls::Required);
                         // Do not use MTA-STS when we have usable DANE records
                         mta_sts_eligible = false;
                     }
                     DaneStatus::Unusable => {
                         record_dane_result("unusable");
                         // RFC 7672 section 4.1: TLSA records are published
-                        // but none are usable; STARTTLS is required but we
-                        // cannot authenticate the peer. The domain has no
-                        // usable DANE policy, so MTA-STS may still apply as
-                        // an authentication fallback (but must not relax the
-                        // mandatory STARTTLS).
+                        // but none are usable. STARTTLS is required, but DANE
+                        // cannot authenticate the peer.
                         self.tracer.diagnostic(Level::INFO, || {
                             format!(
                                 "DANE TLSA records for {} exist but none are usable; \
-                                     requiring unauthenticated STARTTLS",
+                                     requiring STARTTLS without DANE authentication",
                                 address.name
                             )
                         });
-                        enable_tls = Tls::RequiredInsecure;
-                        dane_requires_starttls = true;
+                        enable_tls = enable_tls.at_least(Tls::RequiredInsecure);
                     }
                     DaneStatus::TempFail(reason) => {
                         record_dane_result("tempfail");
@@ -779,56 +933,30 @@ impl SmtpDispatcher {
                 .diagnostic(Level::INFO, || format!("DANE is not enabled for this path"));
         }
 
-        // Figure out MTA-STS policy.
+        // Apply the TLS posture from any MTA-STS policy that was resolved
+        // during MX resolution. Host gating is already structural: resolution
+        // pruned disallowed hosts and isolated impossible domains, so the
+        // pinned mx's policy is always satisfiable by the candidate hosts.
+        // We consult it here only for TLS posture, and only when this egress
+        // path opts in via enable_mta_sts. The `mta_sts_eligible` guard
+        // preserves DANE precedence (DANE clears it when TLSA is present).
         if mta_sts_eligible && path_config.enable_mta_sts {
-            if let Some(mx) = &dispatcher.mx {
-                match mta_sts::get_policy_for_domain(&mx.domain_name).await {
-                    Ok(policy) => {
-                        self.tracer.diagnostic(Level::INFO, || {
-                            format!("MTA-STS policy for {} is {:?}", mx.domain_name, policy.mode)
-                        });
-
-                        match policy.mode {
-                            PolicyMode::Enforce => {
-                                enable_tls = Tls::Required;
-                                if !policy.mx_name_matches(&address.name) {
-                                    anyhow::bail!(
-                                        "MTA-STS policy for {domain} is set to \
-                                     enforce but the current MX candidate \
-                                     {mx_host} does not match the list of allowed \
-                                     hosts. {policy:?}",
-                                        domain = mx.domain_name,
-                                        mx_host = address.name
-                                    );
-                                }
-                            }
-                            PolicyMode::Testing => {
-                                // Don't relax a mandatory STARTTLS established by
-                                // unusable DANE TLSA records.
-                                if !dane_requires_starttls {
-                                    enable_tls = Tls::OpportunisticInsecure;
-                                }
-                            }
-                            PolicyMode::None => {}
-                        }
-                    }
-                    Err(err) => {
-                        self.tracer.diagnostic(Level::INFO, || {
-                            format!("MTA-STS resolve error for {}: {err:#}", mx.domain_name)
-                        });
-                    }
+            match dispatcher.mx.as_ref().map(|mx| mx.mta_sts) {
+                Some(PolicyMode::Enforce) => {
+                    enable_tls = enable_tls.at_least(Tls::Required);
+                    self.tracer.diagnostic(Level::INFO, || {
+                        "MTA-STS enforce policy in effect; requiring TLS".to_string()
+                    });
                 }
-            } else {
-                self.tracer.diagnostic(Level::INFO, || {
-                    format!(
-                        "MTA-STS is enabled for this path, but it is not using MX records from DNS"
-                    )
-                });
+                Some(PolicyMode::Testing) => {
+                    // RFC 8461 section 5: a testing policy is reported but
+                    // must not change delivery.
+                    self.tracer.diagnostic(Level::INFO, || {
+                        "MTA-STS testing policy in effect; TLS posture unchanged".to_string()
+                    });
+                }
+                None | Some(PolicyMode::None) => {}
             }
-        } else {
-            self.tracer.diagnostic(Level::INFO, || {
-                format!("MTA-STS is not enabled for this path")
-            });
         }
 
         let prefer_openssl = path_config.tls_prefer_openssl;
@@ -853,7 +981,7 @@ impl SmtpDispatcher {
             BrokenTls::No
         };
 
-        let tls_enabled = match (enable_tls, has_tls, broken_tls) {
+        Ok(match (enable_tls, has_tls, broken_tls) {
             (Tls::Required | Tls::RequiredInsecure, AdvTls::No, _) => {
                 anyhow::bail!("tls policy is {enable_tls:?} but STARTTLS is not advertised by {address:?}:{port}");
             }
@@ -869,85 +997,12 @@ impl SmtpDispatcher {
                 // TLS is not advertised, don't try to use it
                 false
             }
-            (Tls::OpportunisticInsecure, AdvTls::Yes, BrokenTls::No) => {
-                dispatcher.set_detail("STARTTLS");
-                let (enabled, label) = match client
-                    .starttls(TlsOptions {
-                        insecure: enable_tls.allow_insecure(),
-                        prefer_openssl,
-                        alt_name: None,
-                        dane_tlsa,
-                        certificate_from_pem,
-                        private_key_from_pem,
-                        openssl_options,
-                        openssl_cipher_list,
-                        openssl_cipher_suites,
-                        rustls_cipher_suites,
-                    })
-                    .await?
-                {
-                    TlsStatus::FailedHandshake(handshake_error) => {
-                        tracing::debug!(
-                            "TLS handshake with {address}:{port} failed: \
-                        {handshake_error}, but continuing in clear text because \
-                        we are in OpportunisticInsecure mode"
-                        );
-
-                        self.remember_broken_tls(&dispatcher.name, &path_config)
-                            .await;
-
-                        if path_config.opportunistic_tls_reconnect_on_failed_handshake {
-                            self.addresses.push(address);
-                            anyhow::bail!(
-                                "TLS handshake failed: {handshake_error}, \
-                                will re-connect in the clear because \
-                                opportunistic_tls_reconnect_on_failed_handshake=true"
-                            );
-                        }
-
-                        // We did not enable TLS
-                        (false, format!("failed: {handshake_error}"))
-                    }
-                    TlsStatus::Info(info) => {
-                        // TLS is available
-                        tracing::trace!("TLS: {info:?}");
-                        self.tls_info.replace(info);
-                        (true, "OK".to_string())
-                    }
-                };
-                // Re-EHLO even if we didn't enable TLS, as some implementations
-                // incorrectly roll over failed TLS into the following command,
-                // and we want to consider those as connection errors rather than
-                // having them show up per-message in MAIL FROM
-                match client.ehlo_lhlo(&ehlo_name, path_config.use_lmtp).await {
-                    Ok(_) => enabled,
-                    Err(error) => {
-                        self.remember_broken_tls(&dispatcher.name, &path_config)
-                            .await;
-                        if path_config.opportunistic_tls_reconnect_on_failed_handshake {
-                            self.addresses.push(address);
-                            anyhow::bail!(
-                                "{helo_verb} after STARTLS failed: {error:#}, \
-                                will re-connect in the clear because \
-                                opportunistic_tls_reconnect_on_failed_handshake=true"
-                            );
-                        }
-
-                        return Err(OpportunisticInsecureTlsHandshakeError {
-                            error,
-                            address: format!("{address}:{port}"),
-                            label,
-                        }
-                        .into());
-                    }
-                }
-            }
             (
                 Tls::Required | Tls::RequiredInsecure,
                 AdvTls::Yes,
                 _, /* don't care if we think tls is broken when policy is required */
             )
-            | (Tls::Opportunistic, AdvTls::Yes, BrokenTls::No) => {
+            | (Tls::Opportunistic | Tls::OpportunisticInsecure, AdvTls::Yes, BrokenTls::No) => {
                 dispatcher.set_detail("STARTTLS");
                 match client
                     .starttls(TlsOptions {
@@ -965,7 +1020,7 @@ impl SmtpDispatcher {
                     .await?
                 {
                     TlsStatus::FailedHandshake(handshake_error) => {
-                        self.remember_broken_tls(&dispatcher.name, &path_config)
+                        self.remember_broken_tls(&dispatcher.name, path_config)
                             .await;
 
                         // Don't try too hard to send the quit here; the connection may
@@ -980,7 +1035,7 @@ impl SmtpDispatcher {
                         if enable_tls.is_opportunistic()
                             && path_config.opportunistic_tls_reconnect_on_failed_handshake
                         {
-                            self.addresses.push(address);
+                            self.addresses.push(address.clone());
                             anyhow::bail!(
                                 "TLS handshake failed: {handshake_error}, will \
                                 re-connect in the clear because \
@@ -1006,12 +1061,12 @@ impl SmtpDispatcher {
                 {
                     Ok(_) => true,
                     Err(err) => {
-                        self.remember_broken_tls(&dispatcher.name, &path_config)
+                        self.remember_broken_tls(&dispatcher.name, path_config)
                             .await;
                         if enable_tls.is_opportunistic()
                             && path_config.opportunistic_tls_reconnect_on_failed_handshake
                         {
-                            self.addresses.push(address);
+                            self.addresses.push(address.clone());
                             anyhow::bail!(
                                 "{helo_verb} after STARTLS failed {err:#}, \
                                 will re-connect in the clear because \
@@ -1022,61 +1077,7 @@ impl SmtpDispatcher {
                     }
                 }
             }
-        };
-
-        if let Some(username) = &path_config.smtp_auth_plain_username {
-            if !tls_enabled {
-                if !path_config.allow_smtp_auth_plain_without_tls {
-                    anyhow::bail!(
-                        "TLS is not enabled and AUTH PLAIN is required. Skipping ({address:?}:{port})"
-                    );
-                }
-            } else {
-                // The session is encrypted; refuse to send credentials unless
-                // the peer certificate was validated, otherwise an active
-                // attacker could capture them.
-                let validated = self
-                    .tls_info
-                    .as_ref()
-                    .map(|info| info.authenticated)
-                    .unwrap_or(false);
-                if !validated && !path_config.allow_smtp_auth_plain_without_valid_certificate {
-                    anyhow::bail!(
-                        "TLS peer certificate was not validated and AUTH PLAIN \
-                         requires a valid certificate. Skipping ({address:?}:{port})"
-                    );
-                }
-            }
-
-            let password = if let Some(pw) = &path_config.smtp_auth_plain_password {
-                Some(
-                    String::from_utf8(
-                        pw.get()
-                            .await
-                            .context("fetching smtp_auth_plain_password")?,
-                    )
-                    .context("smtp_auth_plain_password is not UTF8")?,
-                )
-            } else {
-                None
-            };
-
-            dispatcher.set_detail("AUTH PLAIN");
-            client
-                .auth_plain(username, password.as_deref())
-                .await
-                .with_context(|| {
-                    format!(
-                        "authenticating as {username} via SMTP AUTH PLAIN to {address:?}:{port}"
-                    )
-                })?;
-        }
-
-        self.client
-            .replace(connection_wrapper.map_connection(client));
-        self.client_address.replace(address);
-        dispatcher.delivered_this_connection = 0;
-        Ok(AttemptConnectionDisposition::ConnectedNew)
+        })
     }
 
     async fn resolve_cached_client_cert(
@@ -1108,18 +1109,100 @@ impl SmtpDispatcher {
         };
         if let Some(duration) = duration {
             self.site_has_broken_tls = true;
+            let expiration = kumo_chrono_helper::Instant::now().saturating_add(duration);
             BROKEN_TLS_BY_SITE
-                .insert(
-                    site_name.to_string(),
-                    (),
-                    tokio::time::Instant::now() + duration,
-                )
+                .insert(site_name.to_string(), (), expiration)
                 .await;
         }
     }
 
     fn has_broken_tls(&self, site_name: &str) -> bool {
         self.site_has_broken_tls || BROKEN_TLS_BY_SITE.get(site_name).is_some()
+    }
+
+    /// Checks whether the shared connection this message would be sent over can
+    /// meet the message's TLS requirements. Returns a TransientFailure response
+    /// to defer the message if it cannot, or `None` if delivery may proceed.
+    async fn tls_policy_veto(
+        &self,
+        dispatcher: &Dispatcher,
+        msg: &Message,
+    ) -> anyhow::Result<Option<Response>> {
+        let (enable_dane, enable_mta_sts) = {
+            let config = dispatcher.path_config.borrow();
+            (config.enable_dane, config.enable_mta_sts)
+        };
+
+        if enable_dane && !is_dane_enabled() {
+            return Ok(Some(Response {
+                code: 451,
+                enhanced_code: Some(EnhancedStatusCode {
+                    class: 4,
+                    subject: 7,
+                    detail: 0,
+                }),
+                content: "KumoMTA internal: enable_dane is set on this egress \
+                    path but kumo.dns.set_dane_enabled was not used to enable \
+                    MX-time safety checks, so DANE authentication cannot be \
+                    guaranteed. Either kumo.dns.set_dane_enabled(true) MUST be \
+                    configured to deliver with DANE, or you must set \
+                    enable_dane=false on this egress path if you \
+                    don't need to use DANE."
+                    .to_string(),
+                command: None,
+            }));
+        }
+
+        if !enable_mta_sts {
+            // No MTA-STS policy to enforce
+            return Ok(None);
+        }
+
+        if self.tls_info.is_some() {
+            // We're using TLS, which satisfies the policy
+            return Ok(None);
+        }
+
+        let queue_name = msg.get_queue_name().await?;
+        let components = QueueNameComponents::parse(&queue_name);
+        let routing_domain = components
+            .routing_domain
+            .as_deref()
+            .unwrap_or(&components.domain);
+
+        // `dispatcher.mx` may belong to a different domain than this message is
+        // routing to, since several domains can share one connection. Reuse it,
+        // without re-resolving, only when its domain matches this message's
+        // routing domain.
+        let pinned = dispatcher.mx.as_ref().filter(|mx| {
+            mx.domain_name
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(routing_domain.trim_end_matches('.'))
+        });
+        let mta_sts = match pinned {
+            Some(mx) => mx.mta_sts,
+            None => mta_sts_mode_for_domain(routing_domain, None).await,
+        };
+
+        if mta_sts != PolicyMode::Enforce {
+            return Ok(None);
+        }
+
+        Ok(Some(Response {
+            code: 451,
+            enhanced_code: Some(EnhancedStatusCode {
+                class: 4,
+                subject: 7,
+                detail: 0,
+            }),
+            content: format!(
+                "KumoMTA internal: {routing_domain} publishes an MTA-STS enforce policy \
+                 requiring TLS, but the connection to {site} is cleartext; deferring rather \
+                 than delivering without TLS",
+                site = dispatcher.name
+            ),
+            command: None,
+        }))
     }
 
     async fn log_disposition(
@@ -1144,7 +1227,7 @@ impl SmtpDispatcher {
             source_address: self.source_address.clone(),
             provider: dispatcher.path_config.borrow().provider_name.as_deref(),
             session_id: Some(dispatcher.session_id),
-            recipient_list: recipient_list,
+            recipient_list,
         })
         .await
     }
@@ -1316,38 +1399,21 @@ impl QueueDispatcher for SmtpDispatcher {
             }
         }
 
-        // Race protection: the load-shedding gate may have latched
-        // between obtain_message and here.  If so, do not start a
-        // new SMTP transaction -- log the hold against this message
-        // and let the dispatcher's normal "no more messages" path
-        // (obtain_message at the top of the next loop iteration)
-        // close the SMTP session.
-        if let Some(reason) = crate::spool::delivery_suspension_reason() {
-            let id = *msg.id();
-            if let Err(err) = crate::spool::log_and_requeue_for_unhealthy_spool(
-                msg,
-                &dispatcher.name,
-                Some(dispatcher.session_id),
-                reason,
-            )
-            .await
-            {
-                tracing::error!("failed to requeue {id} while spool is unhealthy: {err:#}");
-            }
-            return Ok(());
-        }
-
         dispatcher.set_detail(format!(
             "send msg with {} recip(s)",
             recipients_this_batch.len()
         ));
 
-        let send_result = self
-            .client
-            .as_mut()
-            .unwrap()
-            .send_mail_multi_recip(sender, recipients_this_batch.clone(), &*data)
-            .await;
+        let send_result = match self.tls_policy_veto(dispatcher, &msg).await? {
+            Some(response) => Err(ClientError::Rejected(response)),
+            None => {
+                self.client
+                    .as_mut()
+                    .unwrap()
+                    .send_mail_multi_recip(sender, recipients_this_batch.clone(), &*data)
+                    .await
+            }
+        };
 
         let mut result_per_rcpt = vec![];
         let mut rewrite_eligible = false;
@@ -1411,7 +1477,7 @@ impl QueueDispatcher for SmtpDispatcher {
                             detail: 2,
                         }),
                         content: reason.clone(),
-                        command: command.as_ref().map(|c| c.encode().to_string()),
+                        command: command.as_ref().map(|c| c.encode_for_logging().to_string()),
                     });
                 }
             }

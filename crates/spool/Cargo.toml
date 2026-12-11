@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-rocksdb = ["dep:rocksdb"]
+rocksdb = ["dep:rocksdb", "dep:parking_lot"]
 
 [dependencies]
 anyhow = {workspace=true}
@@ -13,11 +13,12 @@ chrono = {workspace=true, default-features=false, features=["now"]}
 dir-probe = {path="../dir-probe"}
 duration-serde = {path="../duration-serde"}
 flume = {workspace=true}
-getrandom = {workspace=true}
 jwalk = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-prometheus = {path="../kumo-prometheus"}
 libc = {workspace=true}
 linkme.workspace = true
+parking_lot = {workspace=true, optional=true}
 rocksdb = {workspace=true, optional=true}
 serde = {workspace=true}
 serde_json = {workspace=true}
@@ -28,3 +29,9 @@ tracing = {workspace=true}
 utoipa = {workspace=true}
 uuid = {workspace=true, features=["v1", "rng"]}
 uuid-helper = {path="../uuid-helper"}
+
+[dev-dependencies]
+k9.workspace = true
+
+[lints]
+workspace = true

@@ -13,6 +13,8 @@ clap-markdown = {workspace=true}
 colorgrad.workspace = true
 crossterm = {workspace=true}
 dns-resolver = {path="../dns-resolver"}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
+mailexchanger = {path="../mailexchanger"}
 futures = {workspace=true}
 futures-util = {workspace=true}
 human_bytes = {workspace=true}
@@ -26,6 +28,7 @@ ordermap = {workspace=true}
 kumo-api-types = {path="../kumo-api-types", default-features=false}
 kumo-api-client = {path="../kumo-api-client"}
 mod-serde = {path="../mod-serde"}
+kumo-http-client = {path="../kumo-http-client"}
 kumo-prometheus = {path="../kumo-prometheus"}
 ratatui = {workspace=true}
 reqwest = {workspace=true, default-features=false, features=["json", "rustls-tls", "stream"]}
@@ -43,3 +46,6 @@ version-info = {path="../version-info"}
 k9 = {workspace=true}
 throttle = {path="../throttle", default-features=false}
 indoc = {workspace=true}
+
+[lints]
+workspace = true

@@ -1,5 +1,6 @@
 use crate::mimepart::AttachmentOptions;
 use crate::{HeaderMap, MailParsingError, MimePart};
+use kumo_chrono_helper::DateTime;
 
 #[derive(Default)]
 pub struct MessageBuilder<'a> {
@@ -159,11 +160,11 @@ impl<'a> MessageBuilder<'a> {
         if root.headers().date()?.is_none() {
             if self.stable_content {
                 root.headers_mut().set_date(
-                    chrono::DateTime::parse_from_rfc2822("Tue, 1 Jul 2003 10:52:37 +0200")
+                    crate::parse_rfc2822_date("Tue, 1 Jul 2003 10:52:37 +0200")
                         .expect("test date to be valid"),
                 )?;
             } else {
-                root.headers_mut().set_date(chrono::Utc::now())?;
+                root.headers_mut().set_date(DateTime::now())?;
             };
         }
 
@@ -202,12 +203,12 @@ mod test {
         b.text_html("<b>this is html 🚀</b>");
         let msg = b.build().unwrap();
         k9::snapshot!(
-            BString::from(msg.to_message_bytes()),
+            BString::from(msg.to_message_bytes().unwrap()),
             r#"
 Content-Type: multipart/alternative;\r
 \tboundary="ma-boundary"\r
 Subject: =?UTF-8?q?Hello_there!_=F0=9F=8D=89?=\r
-Mime-Version: 1.0\r
+MIME-Version: 1.0\r
 Date: Tue, 1 Jul 2003 10:52:37 +0200\r
 \r
 --ma-boundary\r
@@ -252,12 +253,12 @@ Hello World in AMP!
         );
         let msg = b.build().unwrap();
         k9::snapshot!(
-            BString::from(msg.to_message_bytes()),
+            BString::from(msg.to_message_bytes().unwrap()),
             r#"
 Content-Type: multipart/alternative;\r
 \tboundary="ma-boundary"\r
 Subject: =?UTF-8?q?Hello_there!_=F0=9F=8D=89?=\r
-Mime-Version: 1.0\r
+MIME-Version: 1.0\r
 Date: Tue, 1 Jul 2003 10:52:37 +0200\r
 \r
 --ma-boundary\r
@@ -312,12 +313,12 @@ Content-Transfer-Encoding: quoted-printable\r
         .unwrap();
         let msg = b.build().unwrap();
         k9::snapshot!(
-            BString::from(msg.to_message_bytes()),
+            BString::from(msg.to_message_bytes().unwrap()),
             r#"
 Content-Type: multipart/mixed;\r
 \tboundary="mm-boundary"\r
 Subject: =?UTF-8?q?Hello_there!_=F0=9F=8D=89?=\r
-Mime-Version: 1.0\r
+MIME-Version: 1.0\r
 Date: Tue, 1 Jul 2003 10:52:37 +0200\r
 \r
 --mm-boundary\r
@@ -331,7 +332,7 @@ Content-Disposition: attachment;\r
 \tfilename*0*=UTF-8''%E6%97%A5%E6%9C%AC%E8%AA%9E%E3%81%AE%E6%B7%BB%E4%BB%98.;\r
 \tfilename*1*=txt\r
 Content-Type: text/plain;\r
-\tname="=?UTF-8?q?=E6=97=A5=E6=9C=AC=E8=AA=9E=E3=81=AE=E6=B7=BB=E4=BB=98.txt?="\r
+\tname="=?UTF-8?q?=E6=97=A5=E6=9C=AC=E8=AA=9E=E3=81=AE=E6=B7=BB=E4=BB=98=2Etxt?="\r
 Content-Transfer-Encoding: base64\r
 \r
 aGVsbG8=\r

@@ -290,9 +290,10 @@ pub async fn verify_email_with_resolver<'a>(
     let mut dkim_headers = vec![];
 
     for h in email.get_headers().iter_named(DKIM_SIGNATURE_HEADER_NAME) {
-        if results.len() > 10 {
-            // Limit DoS impact if a malicious message is filled
-            // with signatures
+        // Limit DoS impact if a malicious message is filled with signatures.
+        // Both failed parses (results) and successful ones (dkim_headers, each
+        // of which drives a DNS lookup and a verification) count against the cap.
+        if results.len() + dkim_headers.len() > 10 {
             break;
         }
 
@@ -323,22 +324,27 @@ pub async fn verify_email_with_resolver<'a>(
     /// relayed, and MUST be long enough to be unique among the results being
     /// reported.
     fn compute_header_b(b_tag: &str, headers: &[DKIMHeader]) -> String {
-        let mut len = 8;
+        let total = b_tag.chars().count();
 
-        'bigger: while len < b_tag.len() {
-            for h in headers {
-                let candidate = h.get_required_tag("b");
-                if candidate == b_tag {
-                    continue;
-                }
-                if b_tag[0..len] == candidate[0..len] {
-                    len += 2;
-                    continue 'bigger;
-                }
+        // At least the first eight characters, and never more than the whole tag.
+        let mut needed = total.min(8);
+
+        for h in headers {
+            let candidate = h.get_required_tag("b");
+            if candidate == b_tag {
+                continue;
             }
-            return b_tag[0..len].to_string();
+            // One character past the shared leading run distinguishes b_tag from
+            // this candidate; extend to cover it, up to the whole tag.
+            let shared = b_tag
+                .chars()
+                .zip(candidate.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            needed = needed.max((shared + 1).min(total));
         }
-        b_tag.to_string()
+
+        b_tag.chars().take(needed).collect()
     }
 
     for dkim_header in &dkim_headers {
@@ -459,24 +465,113 @@ b=dzdVyOfAKCdLXdJOc9G2q8LoXSlEniSbav+yuU4zGeeruD00lszZ
 
     #[test]
     fn test_validate_header_expired_in_drift() {
-        let mut now = chrono::Utc::now().naive_utc();
-        now -= chrono::Duration::try_seconds(1).expect("1 second to be valid");
+        let now =
+            kumo_chrono_helper::DateTime::now().saturating_sub(std::time::Duration::from_secs(1));
 
-        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.and_utc().timestamp());
+        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.timestamp());
 
         assert!(DKIMHeader::parse(&header).is_ok());
     }
 
     #[test]
     fn test_validate_header_expired() {
-        let mut now = chrono::Utc::now().naive_utc();
-        now -= chrono::Duration::try_hours(3).expect("3 hours to be legit");
+        let now = kumo_chrono_helper::DateTime::now()
+            .saturating_sub(std::time::Duration::from_secs(3 * 60 * 60));
 
-        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.and_utc().timestamp());
+        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.timestamp());
 
         assert_eq!(
             DKIMHeader::parse(&header).unwrap_err(),
             DKIMError::SignatureExpired
+        );
+    }
+
+    #[test]
+    fn test_validate_header_expiry_at_range_end() {
+        // The largest x= that parses, a value fully controlled by the remote
+        // signer: verification must not panic on the resulting overflow, and
+        // correctly treats it as not expired.
+        let header = format!(
+            "v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}",
+            kumo_chrono_helper::DateTime::MAX_UTC.timestamp()
+        );
+
+        assert!(DKIMHeader::parse(&header).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_short_b_tag_does_not_panic() {
+        // Two signatures whose b= tags don't share a common prefix, where one
+        // b= is shorter than the 8 character minimum that compute_header_b
+        // starts from. The shorter value must not be sliced past its length.
+        let raw_email = concat!(
+            "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=sel1; h=From; bh=AAAA; b=short\r\n",
+            "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=sel2; h=From; bh=AAAA; b=alongerbase64valuethatexceedseightbytes\r\n",
+            "From: user@example.com\r\n\r\nhello",
+        );
+
+        let email = ParsedEmail::parse(raw_email).unwrap();
+        let resolver = TestResolver::default();
+
+        let res = verify_email_with_resolver(&email, &resolver).await.unwrap();
+        assert_eq!(res.len(), 2);
+
+        // The short tag is reported whole. The long tag is trimmed to the eight
+        // character minimum since it doesn't share a prefix with the short one.
+        assert_eq!(
+            res[0].props.get("header.b").unwrap().to_str().unwrap(),
+            "short"
+        );
+        assert_eq!(
+            res[1].props.get("header.b").unwrap().to_str().unwrap(),
+            "alongerb"
+        );
+    }
+
+    async fn header_b_values(raw_email: &str) -> Vec<String> {
+        let email = ParsedEmail::parse(raw_email).unwrap();
+        let resolver = TestResolver::default();
+        verify_email_with_resolver(&email, &resolver)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.props
+                    .get("header.b")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_header_b_prefix_extension() {
+        // Two b= tags sharing exactly the eight character floor must each
+        // extend to nine to stay distinct, proving the floor is not a ceiling.
+        assert_eq!(
+            header_b_values(concat!(
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=s1; h=From; bh=AAAA; b=AAAAAAAAX\r\n",
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=s2; h=From; bh=AAAA; b=AAAAAAAAY\r\n",
+                "From: user@example.com\r\n\r\nhello",
+            ))
+            .await,
+            vec!["AAAAAAAAX", "AAAAAAAAY"]
+        );
+
+        // A long shared prefix drives the length past the floor. The length is
+        // the max across candidates (not the nearest one), capped at the tag
+        // itself when a tag is a strict prefix of another.
+        assert_eq!(
+            header_b_values(concat!(
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=s1; h=From; bh=AAAA; b=COMMONPREFIXAAAAAA\r\n",
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=s2; h=From; bh=AAAA; b=COMMONPREFIXAB\r\n",
+                "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.com; s=s3; h=From; bh=AAAA; b=COMMONXYZ\r\n",
+                "From: user@example.com\r\n\r\nhello",
+            ))
+            .await,
+            vec!["COMMONPREFIXAA", "COMMONPREFIXAB", "COMMONXY"]
         );
     }
 
@@ -518,7 +613,7 @@ b=dzdVyOfAKCdLXdJOc9G2q8LoXSlEniSbav+yuU4zGeeruD00lszZ
             result.props.get("header.x").unwrap().to_str().unwrap(),
             x_value
         );
-        assert!(result.props.get("header.b").is_none());
+        assert!(!result.props.contains_key("header.b"));
     }
 
     #[tokio::test]
@@ -616,8 +711,9 @@ Joe.
             .get_raw_value_string()
             .unwrap();
 
-        let resolver =
-            TestResolver::default().with_txt(NEW_ENGLAND_DKIM.0, NEW_ENGLAND_DKIM.1.to_owned());
+        let resolver = TestResolver::default()
+            .with_txt(NEW_ENGLAND_DKIM.0, NEW_ENGLAND_DKIM.1.to_owned())
+            .unwrap();
 
         verify_email_header(
             &resolver,

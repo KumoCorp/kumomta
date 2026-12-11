@@ -7,6 +7,7 @@ edition = "2021"
 anyhow = {workspace=true}
 data-encoding = {workspace=true}
 filenamegen = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-prometheus = {path="../kumo-prometheus"}
 linkme.workspace = true
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"]}
@@ -18,3 +19,9 @@ serde_json = {workspace=true}
 sha2 = {workspace=true}
 tokio = {workspace=true, features=["fs", "rt", "sync", "time"]}
 tracing = {workspace=true}
+
+[dev-dependencies]
+k9 = {workspace=true}
+
+[lints]
+workspace = true

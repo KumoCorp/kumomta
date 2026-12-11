@@ -9,6 +9,7 @@ pub use traits::*;
 
 use hickory_proto::rr::rdata::tlsa::{CertUsage, Matching, Selector};
 use hickory_proto::rr::rdata::TLSA;
+use kumo_chrono_helper::Instant;
 use openssl::pkey::PKey;
 use openssl::ssl::{DaneMatchType, DaneSelector, DaneUsage, SslOptions};
 use openssl::x509::X509;
@@ -17,7 +18,7 @@ use rustls_pemfile::certs;
 use std::io::BufReader;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 use tokio_rustls::rustls::client::danger::ServerCertVerifier;
 use tokio_rustls::rustls::crypto::{aws_lc_rs as provider, CryptoProvider};
 use tokio_rustls::rustls::{ClientConfig, SupportedCipherSuite};
@@ -97,17 +98,10 @@ impl RustlsCacheKey {
     }
 
     async fn set(self, value: Arc<ClientConfig>) {
-        RUSTLS_CACHE
-            .insert(
-                self,
-                value,
-                // We allow the state to be cached for up to 15 minutes at
-                // a time so that we have an opportunity to reload the
-                // system certificates within a reasonable time frame
-                // as/when they are updated by the system.
-                Instant::now() + Duration::from_secs(15 * 60),
-            )
-            .await;
+        // Cap the cache lifetime at 15 minutes to bound how long a reloaded
+        // system certificate can take to reach the cached client config.
+        let expiration = Instant::now().saturating_add(Duration::from_secs(15 * 60));
+        RUSTLS_CACHE.insert(self, value, expiration).await;
     }
 }
 
@@ -186,7 +180,6 @@ impl TlsOptions {
                 let data = pem.as_ref().clone().into_vec();
                 let mut reader = BufReader::new(data.as_slice());
                 let certs = certs(&mut reader)
-                    .into_iter()
                     .map(|r| r.map(CertificateDer::into_owned))
                     .collect::<Result<Vec<CertificateDer<'static>>, std::io::Error>>()?;
                 Ok(Some(Arc::new(certs)))
@@ -204,7 +197,6 @@ impl TlsOptions {
                 let pkcs8_keys: Vec<PrivateKeyDer<'static>> = {
                     let mut reader = BufReader::new(data.as_slice());
                     rustls_pemfile::pkcs8_private_keys(&mut reader)
-                        .into_iter()
                         .map(|r| r.map(PrivateKeyDer::Pkcs8))
                         .collect::<Result<Vec<PrivateKeyDer<'static>>, std::io::Error>>()?
                 };
@@ -217,7 +209,6 @@ impl TlsOptions {
                 let rsa_keys: Vec<PrivateKeyDer<'static>> = {
                     let mut reader = BufReader::new(data.as_slice());
                     rustls_pemfile::rsa_private_keys(&mut reader)
-                        .into_iter()
                         .map(|r| r.map(PrivateKeyDer::Pkcs1))
                         .collect::<Result<Vec<PrivateKeyDer<'static>>, std::io::Error>>()?
                 };
@@ -230,7 +221,6 @@ impl TlsOptions {
                 let ec_keys: Vec<PrivateKeyDer<'static>> = {
                     let mut reader = BufReader::new(data.as_slice());
                     rustls_pemfile::ec_private_keys(&mut reader)
-                        .into_iter()
                         .map(|r| r.map(PrivateKeyDer::Sec1))
                         .collect::<Result<Vec<PrivateKeyDer<'static>>, std::io::Error>>()?
                 };
@@ -262,7 +252,7 @@ impl TlsOptions {
             (&self.certificate_from_pem, &self.private_key_from_pem)
         {
             let certs = X509::stack_from_pem(cert_data)?;
-            let Some(leaf) = certs.get(0).map(Clone::clone) else {
+            let Some(leaf) = certs.first().cloned() else {
                 return Err(OpensslConnectorError::SslErrorStack(
                     "certificate PEM data is empty".to_string(),
                 ));

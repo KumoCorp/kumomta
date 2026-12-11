@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 default = ["lua"]
-lua = ["dep:config", "dep:mlua", "dep:reqwest"]
+lua = ["dep:config", "dep:mlua", "dep:reqwest", "dep:kumo-http-client"]
 
 [dependencies]
 anyhow = {workspace=true}
@@ -15,9 +15,12 @@ config = {path="../config", optional=true}
 data-encoding = {workspace=true}
 data-loader = {path="../data-loader", default-features=false}
 dns-resolver = {path="../dns-resolver"}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
+mailexchanger = {path="../mailexchanger"}
 duration-serde = {path="../duration-serde"}
 fancy-regex = {workspace=true}
 futures-util = {workspace=true}
+kumo-http-client = {path="../kumo-http-client", optional=true}
 kumo-log-types = {path="../kumo-log-types"}
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"], optional=true}
 mod-memoize = {path="../mod-memoize"}
@@ -45,3 +48,6 @@ k9 = {workspace=true}
 mod-serde = {path="../mod-serde"}
 tempfile.workspace = true
 tokio = {workspace=true, features=["full"]}
+
+[lints]
+workspace = true

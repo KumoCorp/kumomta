@@ -9,6 +9,8 @@ config = {path="../config"}
 duration-serde = {path="../duration-serde"}
 futures-util = {workspace=true}
 humantime = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
+kumo-http-client = {path="../kumo-http-client"}
 mail-builder = {workspace=true}
 mailparse = {workspace=true}
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize", "macros"]}
@@ -17,3 +19,9 @@ serde = {workspace=true}
 tokio = {workspace=true}
 tokio-tungstenite = {workspace=true}
 mod-aws-sigv4 = {path="../mod-aws-sigv4"}
+
+[dev-dependencies]
+k9 = {workspace=true}
+
+[lints]
+workspace = true

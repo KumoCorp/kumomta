@@ -3,12 +3,13 @@ use crate::http_server::auth::HttpEndpointResource;
 use async_trait::async_trait;
 use axum::extract::FromRequestParts;
 use axum::http::{StatusCode, Uri};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use cidr_map::CidrSet;
 use config::{
     any_err, get_or_create_sub_module, load_config, serialize_options, SerdeWrappedValue,
 };
 use data_loader::KeySource;
+use kumo_chrono_helper::DateTime;
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, LuaSerdeExt, UserDataFields, UserDataMethods, UserDataRef};
 use mod_memoize::Memoized;
@@ -96,6 +97,7 @@ pub struct Identity {
 pub enum IdentityContext {
     SmtpAuthPlainAuthentication,
     SmtpAuthPlainAuthorization,
+    SmtpAuthLogin,
     HttpBasicAuth,
     BearerToken,
     ProxyAuthRfc1929,
@@ -318,7 +320,7 @@ impl AuditRecord {
             rule,
             auth_info: info.clone(),
             considered_resources,
-            timestamp: Utc::now(),
+            timestamp: DateTime::now(),
         }
     }
 
@@ -405,7 +407,7 @@ impl AccessControlList {
             .map_err(|err| anyhow::anyhow!("{err:#}"))?;
 
         let mut audit_item = lookup.item.clone();
-        audit_item.timestamp = Utc::now();
+        audit_item.timestamp = DateTime::now();
         log_authz(audit_item).await?;
         Ok(lookup.item.disposition())
     }

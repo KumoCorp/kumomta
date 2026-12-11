@@ -797,10 +797,27 @@ pub enum Command {
     Unknown(BString),
 }
 
+/// Placeholder substituted for a secret when a command is rendered for logs
+/// or diagnostics rather than the wire.
+pub const REDACTED: &str = "[REDACTED]";
+
+/// Render an `AUTH` command line with its SASL initial-response
+/// masked as [`REDACTED`].  When `has_initial_response` is false,
+/// the returned line is just the verb and mechanism, matching the wire form
+/// for a command with no initial-response.
+pub fn redacted_auth_command(sasl_mech: &str, has_initial_response: bool) -> String {
+    if has_initial_response {
+        format!("AUTH {sasl_mech} {REDACTED}")
+    } else {
+        format!("AUTH {sasl_mech}")
+    }
+}
+
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Use Command::encode to get the wire format, then escape_bytes for Debug output
-        let encoded = self.encode();
+        // Route through encode_for_logging, not encode: the Debug of an AUTH
+        // command must not expose the credential in its SASL initial-response.
+        let encoded = self.encode_for_logging();
         write!(f, "Command(\"{}\")", encoded.escape_bytes())
     }
 }
@@ -1124,6 +1141,22 @@ impl Command {
         }
         buf.extend_from_slice(b"\r\n");
         BString::from(buf)
+    }
+
+    /// Encode the command for a log or diagnostic render,
+    /// and it will mask AUTH credentials.
+    pub fn encode_for_logging(&self) -> BString {
+        match self {
+            Self::Auth {
+                sasl_mech,
+                initial_response,
+            } => {
+                let mut line = redacted_auth_command(sasl_mech, initial_response.is_some());
+                line.push_str("\r\n");
+                BString::from(line)
+            }
+            _ => self.encode(),
+        }
     }
 
     /// Timeout for reading the response to this command.
@@ -1801,7 +1834,10 @@ fn parse_xclient(input: Span) -> IResult<Span, MaybePartialCommand> {
     .parse(input)
 }
 
-/// `mail = "MAIL FROM:" reverse-path [SP mail-parameters]`
+/// `mail = "MAIL FROM:" [WSP] reverse-path [SP mail-parameters]`
+///
+/// The `[WSP]` after the colon is a leniency for non-conforming clients;
+/// RFC 5321 places the reverse-path immediately after the colon.
 ///
 /// Returns `Full(Command::MailFrom { … })` on a complete successful parse.
 ///
@@ -1820,10 +1856,14 @@ fn parse_mail_from(input: Span) -> IResult<Span, MaybePartialCommand> {
                     tag_no_case("MAIL"),
                     wsp,
                     tag_no_case("FROM:"),
+                    // RFC 5321 has no space between the colon and the reverse-path,
+                    // but many legacy clients emit one (`MAIL FROM: <addr>`). Tolerate
+                    // and discard it rather than rejecting with 501 5.1.7.
+                    opt(wsp),
                     reverse_path,
                     opt(map((wsp, mail_parameters), |(_, p)| p)),
                 )),
-                |(_, _, _, address, parameters)| {
+                |(_, _, _, _, address, parameters)| {
                     MaybePartialCommand::Full(Command::MailFrom {
                         address,
                         parameters: parameters.unwrap_or_default(),
@@ -1836,11 +1876,12 @@ fn parse_mail_from(input: Span) -> IResult<Span, MaybePartialCommand> {
                     tag_no_case("MAIL"),
                     wsp,
                     tag_no_case("FROM:"),
+                    opt(wsp),
                     reverse_path,
                     wsp,
                     anything,
                 )),
-                |(_, _, _, _, _, remainder)| MaybePartialCommand::Partial {
+                |(_, _, _, _, _, _, remainder)| MaybePartialCommand::Partial {
                     verb: CommandVerb::Mail,
                     remainder: (*remainder).into(),
                     reason: PartialReason::Syntax,
@@ -1877,7 +1918,10 @@ fn parse_mail_from(input: Span) -> IResult<Span, MaybePartialCommand> {
     .parse(input)
 }
 
-/// `rcpt = "RCPT TO:" forward-path [SP mail-parameters]`
+/// `rcpt = "RCPT TO:" [WSP] forward-path [SP mail-parameters]`
+///
+/// The `[WSP]` after the colon is a leniency for non-conforming clients;
+/// RFC 5321 places the forward-path immediately after the colon.
 ///
 /// Returns `Full(Command::RcptTo { … })` on a complete successful parse.
 ///
@@ -1896,10 +1940,13 @@ fn parse_rcpt_to(input: Span) -> IResult<Span, MaybePartialCommand> {
                     tag_no_case("RCPT"),
                     wsp,
                     tag_no_case("TO:"),
+                    // Tolerate a stray space after the colon (`RCPT TO: <addr>`),
+                    // as emitted by some legacy clients; see MAIL FROM above.
+                    opt(wsp),
                     forward_path,
                     opt(map((wsp, mail_parameters), |(_, p)| p)),
                 )),
-                |(_, _, _, address, parameters)| {
+                |(_, _, _, _, address, parameters)| {
                     MaybePartialCommand::Full(Command::RcptTo {
                         address,
                         parameters: parameters.unwrap_or_default(),
@@ -1912,11 +1959,12 @@ fn parse_rcpt_to(input: Span) -> IResult<Span, MaybePartialCommand> {
                     tag_no_case("RCPT"),
                     wsp,
                     tag_no_case("TO:"),
+                    opt(wsp),
                     forward_path,
                     wsp,
                     anything,
                 )),
-                |(_, _, _, _, _, remainder)| MaybePartialCommand::Partial {
+                |(_, _, _, _, _, _, remainder)| MaybePartialCommand::Partial {
                     verb: CommandVerb::Rcpt,
                     remainder: (*remainder).into(),
                     reason: PartialReason::Syntax,
@@ -2070,6 +2118,7 @@ fn encode_xclient_params(params: &[XClientParameter]) -> Vec<u8> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use data_encoding::BASE64;
 
     #[test]
     fn test_string() {
@@ -2346,13 +2395,30 @@ Ok(
 
     #[test]
     fn test_auth_with_initial_response() {
+        let response = BASE64.encode(b"user:pass");
         k9::assert_equal!(
-            unwrapper(Command::parse("AUTH PLAIN dXNlcjpwYXNz")),
+            unwrapper(Command::parse(format!("AUTH PLAIN {response}"))),
             MaybePartialCommand::Full(Command::Auth {
                 sasl_mech: "PLAIN".into(),
-                initial_response: Some("dXNlcjpwYXNz".into()),
+                initial_response: Some(response),
             })
         );
+    }
+
+    #[test]
+    fn test_auth_trailing_garbage_is_partial_auth() {
+        // A malformed AUTH line still parses as Partial with the Auth verb
+        // and a non-empty `remainder`.
+        let response = BASE64.encode(b"user:pass");
+        match Command::parse(format!("AUTH PLAIN {response} garbage")) {
+            Ok(MaybePartialCommand::Partial {
+                verb, remainder, ..
+            }) => {
+                k9::assert_equal!(verb, CommandVerb::Auth);
+                assert!(!remainder.is_empty());
+            }
+            other => panic!("expected Partial AUTH, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2363,6 +2429,30 @@ Ok(
             MaybePartialCommand::Full(Command::Auth {
                 sasl_mech: "PLAIN".into(),
                 initial_response: Some("=".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn test_auth_login_mechanism_only() {
+        k9::assert_equal!(
+            unwrapper(Command::parse("AUTH LOGIN")),
+            MaybePartialCommand::Full(Command::Auth {
+                sasl_mech: "LOGIN".into(),
+                initial_response: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_auth_login_with_initial_response() {
+        // Some clients pass the username as the initial-response
+        let username = BASE64.encode(b"daniel");
+        k9::assert_equal!(
+            unwrapper(Command::parse(format!("AUTH LOGIN {username}"))),
+            MaybePartialCommand::Full(Command::Auth {
+                sasl_mech: "LOGIN".into(),
+                initial_response: Some(username),
             })
         );
     }
@@ -2650,6 +2740,47 @@ Ok(
     }
 
     #[test]
+    fn test_mail_from_space_before_path() {
+        // RFC 5321 forbids a space between the colon and the reverse-path, but
+        // some legacy clients emit one. We tolerate and discard it rather than
+        // rejecting with 501 5.1.7.
+        for cmd in [
+            "MAIL FROM: <user@host>",
+            "MAIL FROM:\t<user@host>",
+            "MAIL FROM:   <user@host>",
+        ] {
+            k9::assert_equal!(
+                unwrapper(Command::parse(cmd)),
+                MaybePartialCommand::Full(Command::MailFrom {
+                    address: mail_path("user", Domain::DomainName("host".parse().unwrap())),
+                    parameters: vec![],
+                })
+            );
+        }
+
+        // Null sender with a stray space.
+        k9::assert_equal!(
+            unwrapper(Command::parse("MAIL FROM: <>")),
+            MaybePartialCommand::Full(Command::MailFrom {
+                address: ReversePath::NullSender,
+                parameters: vec![],
+            })
+        );
+
+        // ESMTP parameters still parse after the relaxed leading space.
+        k9::assert_equal!(
+            unwrapper(Command::parse("MAIL FROM: <user@host> BODY=8BITMIME")),
+            MaybePartialCommand::Full(Command::MailFrom {
+                address: mail_path("user", Domain::DomainName("host".parse().unwrap())),
+                parameters: vec![EsmtpParameter {
+                    name: "BODY".into(),
+                    value: Some("8BITMIME".into()),
+                }],
+            })
+        );
+    }
+
+    #[test]
     fn test_mail_from_at_domain_list() {
         k9::assert_equal!(
             unwrapper(Command::parse(
@@ -2837,6 +2968,46 @@ Ok(
             MaybePartialCommand::Full(Command::RcptTo {
                 address: rcpt_path("user", Domain::DomainName("host".parse().unwrap())),
                 parameters: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn test_rcpt_to_space_before_path() {
+        // Tolerate a stray space after the colon (`RCPT TO: <addr>`), as emitted
+        // by some legacy clients.
+        for cmd in [
+            "RCPT TO: <user@host>",
+            "RCPT TO:\t<user@host>",
+            "RCPT TO:   <user@host>",
+        ] {
+            k9::assert_equal!(
+                unwrapper(Command::parse(cmd)),
+                MaybePartialCommand::Full(Command::RcptTo {
+                    address: rcpt_path("user", Domain::DomainName("host".parse().unwrap())),
+                    parameters: vec![],
+                })
+            );
+        }
+
+        // Postmaster with a stray space.
+        k9::assert_equal!(
+            unwrapper(Command::parse("RCPT TO: <Postmaster>")),
+            MaybePartialCommand::Full(Command::RcptTo {
+                address: ForwardPath::Postmaster,
+                parameters: vec![],
+            })
+        );
+
+        // ESMTP parameters still parse after the relaxed leading space.
+        k9::assert_equal!(
+            unwrapper(Command::parse("RCPT TO: <user@host> NOTIFY=SUCCESS")),
+            MaybePartialCommand::Full(Command::RcptTo {
+                address: rcpt_path("user", Domain::DomainName("host".parse().unwrap())),
+                parameters: vec![EsmtpParameter {
+                    name: "NOTIFY".into(),
+                    value: Some("SUCCESS".into()),
+                }],
             })
         );
     }
@@ -3193,7 +3364,50 @@ Ok(
 
     #[test]
     fn test_encode_auth_with_response() {
-        assert_encode("AUTH PLAIN dXNlcjpwYXNz", "AUTH PLAIN dXNlcjpwYXNz\r\n");
+        let response = BASE64.encode(b"user:pass");
+        let encoded = format!("AUTH PLAIN {response}\r\n");
+        assert_encode(&format!("AUTH PLAIN {response}"), &encoded);
+    }
+
+    #[test]
+    fn test_auth_redacts_for_logging_not_wire() {
+        let response = BASE64.encode(b"user:pass");
+        let cmd = Command::Auth {
+            sasl_mech: "PLAIN".to_string(),
+            initial_response: Some(response.clone()),
+        };
+        // encode is the wire form and must contain the real credential.
+        k9::assert_equal!(
+            cmd.encode(),
+            BString::from(format!("AUTH PLAIN {response}\r\n"))
+        );
+        // Logging and Debug must not.
+        k9::assert_equal!(
+            cmd.encode_for_logging(),
+            BString::from("AUTH PLAIN [REDACTED]\r\n")
+        );
+        k9::assert_equal!(
+            format!("{cmd:?}"),
+            r#"Command("AUTH\x20PLAIN\x20[REDACTED]\r\n")"#
+        );
+    }
+
+    #[test]
+    fn test_auth_no_response_has_nothing_to_redact() {
+        let cmd = Command::Auth {
+            sasl_mech: "PLAIN".to_string(),
+            initial_response: None,
+        };
+        k9::assert_equal!(cmd.encode_for_logging(), BString::from("AUTH PLAIN\r\n"));
+    }
+
+    #[test]
+    fn test_non_auth_logging_matches_wire() {
+        let cmd = Command::RcptTo {
+            address: ForwardPath::Postmaster,
+            parameters: vec![],
+        };
+        k9::assert_equal!(cmd.encode_for_logging(), cmd.encode());
     }
 
     #[test]
@@ -3605,7 +3819,7 @@ Ok(
             domain: Domain::DomainName("example.com".parse().unwrap()),
         };
         let path: MailPath = original.clone().into();
-        let mailbox: Mailbox = path.mailbox.into();
+        let mailbox: Mailbox = path.mailbox;
         k9::assert_equal!(original.local_part(), mailbox.local_part());
         k9::assert_equal!(original.domain, mailbox.domain);
     }

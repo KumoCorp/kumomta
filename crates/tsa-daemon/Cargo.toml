@@ -15,6 +15,7 @@ dashmap.workspace = true
 hex = {workspace=true}
 humansize.workspace = true
 kumo-api-types = {path="../kumo-api-types"}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-log-types = {path="../kumo-log-types"}
 kumo-server-common = {path="../kumo-server-common"}
 kumo-server-memory = {path="../kumo-server-memory"}
@@ -39,3 +40,11 @@ toml_edit = {workspace=true}
 tracing = {workspace=true}
 utoipa = {workspace=true}
 version-info = {path="../version-info"}
+
+[dev-dependencies]
+fancy-regex = {workspace=true}
+k9 = {workspace=true}
+uuid = {workspace=true, features=["serde"]}
+
+[lints]
+workspace = true

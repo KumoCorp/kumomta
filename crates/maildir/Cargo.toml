@@ -18,9 +18,13 @@ maintenance = { status = "passively-maintained" }
 chrono = {workspace=true, default-features=false}
 dir-probe = {path="../dir-probe"}
 gethostname = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 mailparsing = { path="../mailparsing" }
 
 [dev-dependencies]
 percent-encoding = {workspace=true}
 tempfile = {workspace=true}
 walkdir = {workspace=true}
+
+[lints]
+workspace = true

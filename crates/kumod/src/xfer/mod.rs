@@ -1,3 +1,4 @@
+use crate::egress_source::STICKY_EGRESS_SOURCE_META_KEY;
 use crate::http_server::inject_v1::activity_for_peer;
 use crate::logging::disposition::{log_disposition, LogDisposition};
 use crate::queue::{DeliveryProto, QueueConfig, QueueManager};
@@ -9,11 +10,12 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::Json;
 use axum_client_ip::ClientIp;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::{declare_event, load_config, SerdeWrappedValue};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kumo_api_types::xfer::XferProtocol;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::{RecordType, ResolvedAddress};
 use kumo_server_common::authn_authz::AuthInfo;
 use kumo_server_common::http_server::{AppError, AppState};
@@ -77,8 +79,12 @@ impl SavedQueueInfo {
         msg.unset_meta("routing_domain").await?;
         msg.unset_meta("tenant").await?;
         msg.unset_meta("campaign").await?;
+        // The receiving node has its own, independently configured pools. A
+        // sticky source name chosen on this node is not defined there.
+        msg.unset_meta(STICKY_EGRESS_SOURCE_META_KEY).await?;
         msg.set_scheduling(None).await?;
         msg.set_due(None).await?;
+        msg.set_num_attempts(0);
 
         Ok(())
     }
@@ -192,7 +198,7 @@ impl QueueDispatcher for XferDispatcher {
         let path_config = dispatcher.path_config.borrow();
         dispatcher.set_detail(format!("xfer POST {url}"));
 
-        let response = reqwest::Client::builder()
+        let response = kumo_http_client::builder()
             .timeout(path_config.client_timeouts.data_dot_timeout)
             .build()?
             .post(url.clone())

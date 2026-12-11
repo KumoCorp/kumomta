@@ -178,7 +178,7 @@ fn render_dispatchers(
     let mut dispatchers: Vec<&kumo_api_types::DispatcherSummary> = r.dispatchers.iter().collect();
     // Oldest first; long-lived dispatchers are the more interesting
     // ones when investigating wedges.
-    dispatchers.sort_by(|a, b| b.age.cmp(&a.age));
+    dispatchers.sort_by_key(|a| std::cmp::Reverse(a.age));
 
     let columns = [
         Column {
@@ -305,7 +305,6 @@ fn phase_label(p: &DispatcherPhase) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use kumo_api_types::egress_path::EgressPathConfig;
     use kumo_api_types::{
         DispatcherSummary, InspectReadyQV1Response, QueueState, ReadyQueueStateSnapshot,
@@ -313,9 +312,8 @@ mod tests {
     };
     use uuid::Uuid;
 
-    fn fixed_time() -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc
-            .with_ymd_and_hms(2026, 6, 19, 13, 42, 17)
+    fn fixed_time() -> kumo_chrono_helper::DateTime<chrono::Utc> {
+        kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2026, 6, 19, 13, 42, 17)
             .unwrap()
     }
 
@@ -545,10 +543,12 @@ connections: 4
         // A configuration that hits the K × C trap: max_message_rate
         // declared as 1000/s but reconnect cycling caps actual
         // throughput at 100/s. The annotation should surface.
-        let mut path_config = EgressPathConfig::default();
-        path_config.max_message_rate = Some(throttle::ThrottleSpec::try_from("1000/s").unwrap());
-        path_config.max_deliveries_per_connection = 10;
-        path_config.max_connection_rate = Some(throttle::ThrottleSpec::try_from("10/s").unwrap());
+        let path_config = EgressPathConfig {
+            max_message_rate: Some(throttle::ThrottleSpec::try_from("1000/s").unwrap()),
+            max_deliveries_per_connection: 10,
+            max_connection_rate: Some(throttle::ThrottleSpec::try_from("10/s").unwrap()),
+            ..Default::default()
+        };
         let constraints = path_config.compute_constraints(None);
         let mut r = build_response();
         r.path_config = path_config;

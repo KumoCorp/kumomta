@@ -22,7 +22,7 @@ struct UnboundResolverOptions {
 impl UnboundResolverOptions {
     fn from_public(opts: &crate::config::ResolverOptions) -> anyhow::Result<Self> {
         let value = serde_json::to_value(opts)
-            .expect("ResolverOptions Serialize impl should be infallible");
+            .map_err(|e| anyhow::anyhow!("failed to serialize resolver options: {e}"))?;
         serde_json::from_value(value)
             .map_err(|e| anyhow::anyhow!("option not supported by the unbound backend: {e}"))
     }

@@ -64,6 +64,21 @@ filesystem notification mechanism.
 *Boolean.* Optional. When `true`, ignores any existing checkpoints and starts
 reading from the most recent segment only. Defaults to `false`.
 
+### max_line_size
+
+{{since('2026.09.29-b90d8bc1')}}
+
+*Integer.* Optional. The largest a record may be, in bytes. A record larger
+than this is dropped, and the following records in the same segment continue to
+be read. Defaults to `134217728` (128 MiB), which matches the writers' default
+`max_record_size`, so any record they write can be read back. Setting it too
+low drops ordinary records.
+
+Before this option existed the buffer was fixed at roughly 128 KiB (a zstd
+output block) and could not be adjusted. A record larger than that stalled
+decompression and caused the rest of the segment to be skipped. Now only the
+oversized record itself is skipped.
+
 ### consumers
 
 *Array of consumer config tables.* Required. Each entry defines one consumer.

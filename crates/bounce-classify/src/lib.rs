@@ -123,6 +123,35 @@ pub struct BounceClassifierFile {
     pub rules: OrderMap<BounceClass, Vec<String>>,
 }
 
+impl BounceClassifierFile {
+    pub fn load_json(file_name: &str) -> Result<Self, String> {
+        let mut f = std::fs::File::open(file_name)
+            .map_err(|err| format!("reading file: {file_name}: {err:#}"))?;
+        serde_json::from_reader(&mut f)
+            .map_err(|err| format!("decoding {file_name} as BounceClassifierFile: {err:#}"))
+    }
+
+    pub fn load_toml(file_name: &str) -> Result<Self, String> {
+        let data = std::fs::read_to_string(file_name)
+            .map_err(|err| format!("reading file: {file_name}: {err:#}"))?;
+        toml::from_str(&data)
+            .map_err(|err| format!("decoding {file_name} as BounceClassifierFile: {err:#}"))
+    }
+
+    /// Loads `file_name` as JSON or TOML according to its filename extension.
+    pub fn load(file_name: &str) -> Result<Self, String> {
+        if file_name.ends_with(".json") {
+            Self::load_json(file_name)
+        } else if file_name.ends_with(".toml") {
+            Self::load_toml(file_name)
+        } else {
+            Err(format!(
+                "{file_name}: classifier files must have either .toml or .json filename extension"
+            ))
+        }
+    }
+}
+
 /// Holds state for compiling rules files into a classifier
 #[derive(Default)]
 pub struct BounceClassifierBuilder {
@@ -147,20 +176,18 @@ impl BounceClassifierBuilder {
     }
 
     pub fn merge_json_file(&mut self, file_name: &str) -> Result<(), String> {
-        let mut f = std::fs::File::open(file_name)
-            .map_err(|err| format!("reading file: {file_name}: {err:#}"))?;
-        let decoded: BounceClassifierFile = serde_json::from_reader(&mut f)
-            .map_err(|err| format!("decoding {file_name} as BounceClassifierFile: {err:#}"))?;
-        self.merge(decoded);
+        self.merge(BounceClassifierFile::load_json(file_name)?);
         Ok(())
     }
 
     pub fn merge_toml_file(&mut self, file_name: &str) -> Result<(), String> {
-        let data = std::fs::read_to_string(file_name)
-            .map_err(|err| format!("reading file: {file_name}: {err:#}"))?;
-        let decoded: BounceClassifierFile = toml::from_str(&data)
-            .map_err(|err| format!("decoding {file_name} as BounceClassifierFile: {err:#}"))?;
-        self.merge(decoded);
+        self.merge(BounceClassifierFile::load_toml(file_name)?);
+        Ok(())
+    }
+
+    /// Merges `file_name` as JSON or TOML according to its filename extension.
+    pub fn merge_file(&mut self, file_name: &str) -> Result<(), String> {
+        self.merge(BounceClassifierFile::load(file_name)?);
         Ok(())
     }
 
@@ -197,11 +224,14 @@ pub struct BounceClassifier {
 }
 
 impl BounceClassifier {
+    /// Returns the index of the first rule matching `s`, in the order rules
+    /// were added to the builder.
+    pub fn matching_rule(&self, s: &str) -> Option<usize> {
+        self.set.matches(s).into_iter().next()
+    }
+
     pub fn classify_str(&self, s: &str) -> BounceClass {
-        self.set
-            .matches(s)
-            .into_iter()
-            .next()
+        self.matching_rule(s)
             .and_then(|idx| self.pattern_to_class.get(idx))
             .cloned()
             .unwrap_or(BounceClass::PreDefined(
@@ -261,6 +291,11 @@ second_file = ["bbb", "ccc"]
             classifier.classify_str("ccc"),
             BounceClass::UserDefined("second_file".to_string()),
         );
+
+        k9::assert_equal!(classifier.matching_rule("woot"), Some(0));
+        k9::assert_equal!(classifier.matching_rule("bbb"), Some(4));
+        k9::assert_equal!(classifier.matching_rule("ccc"), Some(6));
+        k9::assert_equal!(classifier.matching_rule("zzz"), None);
     }
 
     #[test]
@@ -287,6 +322,14 @@ second_file = ["bbb", "ccc"]
             (
                 "352 5.2.2 mailbox is stuffed",
                 PreDefinedBounceClass::Uncategorized,
+            ),
+            (
+                "452 4.5.3 too many recipients",
+                PreDefinedBounceClass::TooManyRecipients,
+            ),
+            (
+                "550 5.5.1 invalid command",
+                PreDefinedBounceClass::ProtocolErrors,
             ),
             (
                 "525 4.7.13 user account is disabled",

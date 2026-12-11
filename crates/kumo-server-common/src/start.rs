@@ -1,8 +1,9 @@
 use crate::diagnostic_logging::LoggingConfig;
 use crate::nodeid::NodeId;
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::RegisterFunc;
+use kumo_chrono_helper::DateTime;
 use kumo_machine_info::MachineInfo;
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::LifeCycle;
@@ -12,7 +13,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::LazyLock;
 
-pub static ONLINE_SINCE: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
+pub static ONLINE_SINCE: LazyLock<DateTime<Utc>> = LazyLock::new(DateTime::now);
 pub static MACHINE_INFO: LazyLock<Mutex<Option<MachineInfo>>> = LazyLock::new(|| Mutex::new(None));
 
 pub struct StartConfig<'a> {
@@ -35,6 +36,7 @@ impl StartConfig<'_> {
         self.logging.init()?;
 
         start_cpu_usage_monitor();
+        crate::log_backlog::start_monitor();
 
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
@@ -83,6 +85,7 @@ impl StartConfig<'_> {
 
         // after waiting for those to idle out, shut down logging
         shutdown_future.await;
+        crate::acct::shutdown().await;
 
         tracing::info!("Shutdown completed OK!");
 
@@ -154,8 +157,8 @@ fn start_cpu_usage_monitor() {
     std::thread::spawn(|| {
         use std::time::Duration;
         use sysinfo::{
-            get_current_pid, CpuRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate,
-            RefreshKind, System,
+            get_current_pid, CpuRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+            System,
         };
 
         let mut sys = System::new_with_specifics(
@@ -185,7 +188,7 @@ fn start_cpu_usage_monitor() {
             SYS_CPU_USAGE.set(sys_usage);
             SYS_CPU_USAGE_NORM.set(sys_usage / num_cpus);
 
-            if let Some(p) = sys.process(Pid::from(my_pid)) {
+            if let Some(p) = sys.process(my_pid) {
                 let proc_usage = p.cpu_usage() as i64;
                 PROC_CPU_USAGE.set(proc_usage);
                 PROC_CPU_USAGE_NORM.set(proc_usage / num_cpus);

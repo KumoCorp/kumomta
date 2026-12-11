@@ -9,6 +9,7 @@ bstr.workspace = true
 chrono = { workspace = true }
 dns-resolver = { path = "../dns-resolver" }
 instant-xml = { workspace = true }
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-spf = { path = "../kumo-spf" }
 mailparsing = { path = "../mailparsing" }
 psl-utils = { workspace = true }
@@ -20,3 +21,6 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 [dev-dependencies]
 k9 = { workspace = true }
 tokio = { workspace = true, features = ["full", "tracing"] }
+
+[lints]
+workspace = true

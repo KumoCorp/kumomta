@@ -10,7 +10,6 @@ use crate::ready_queue::{AttemptConnectionDisposition, Dispatcher, QueueDispatch
 use crate::spool::SpoolManager;
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
-use chrono::Utc;
 use cidr_map::{CidrMap, CidrSet};
 use config::{
     any_err, declare_event, load_config, serialize_options, CallbackSignature, SerdeWrappedValue,
@@ -18,6 +17,8 @@ use config::{
 use data_encoding::BASE64;
 use data_loader::KeySource;
 use derive_where::derive_where;
+use kumo_api_types::egress_path::TlsMode;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::prometheus::HistogramTimer;
 use kumo_prometheus::{declare_metric, AtomicCounter};
@@ -25,7 +26,7 @@ use kumo_server_common::acct::{log_authn, AuthnAuditRecord};
 use kumo_server_common::authn_authz::{AuthInfo, Identity, IdentityContext};
 use kumo_server_common::http_server::auth::AuthKindResult;
 use kumo_server_lifecycle::{Activity, ShutdownSubcription, ShuttingDownError};
-use kumo_server_runtime::{spawn, Runtime};
+use kumo_server_runtime::{accept_error_pause, spawn, Runtime};
 use lruttl::declare_cache;
 use mailparsing::ConformanceDisposition;
 use memchr::memmem::Finder;
@@ -36,19 +37,21 @@ use openssl::x509::X509;
 use parking_lot::FairMutex as Mutex;
 use ppp::{HeaderResult, PartialResult};
 use rfc5321::parser::{
-    Command, EnvelopeAddress, MaybePartialCommand, PartialReason, XClientParameter,
+    redacted_auth_command, Command, CommandVerb, EnvelopeAddress, MaybePartialCommand,
+    PartialReason, XClientParameter, REDACTED,
 };
 use rfc5321::{subject_name, AsyncReadAndWrite, BoxedAsyncReadAndWrite, Response, TlsInformation};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use smallvec::{smallvec, SmallVec};
 use spool::SpoolId;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -113,7 +116,8 @@ static SMTP_SERVER_AUTH_PLAIN: Single(
     authz: &str,
     authc: &str,
     password: &str,
-    connection_metadata: ConnectionMetaData
+    connection_metadata: ConnectionMetaData,
+    mechanism: &str
 ) -> SerdeWrappedValue<AuthKindResult>;
 }
 
@@ -157,6 +161,77 @@ enum CommandDisposition {
     Terminate,
 }
 
+/// The result of one step of a SASL exchange
+enum AuthStep<T> {
+    Value(T),
+    Done(CommandDisposition),
+}
+
+/// The `smtp_auth_mechanisms` listener option. Its inline capacity covers
+/// every `AuthMech` variant, because duplicates are rejected at load.
+type AuthMechList = SmallVec<[AuthMech; 2]>;
+
+/// Deserializes the `smtp_auth_mechanisms` listener option, returning an error
+/// if it lists the same mechanism twice.
+fn deserialize_smtp_auth_mechanisms<'de, D>(
+    deserializer: D,
+) -> Result<Option<AuthMechList>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mechanisms: Option<AuthMechList> = config::deserialize_optional_list(deserializer)?;
+    if let Some(mechanisms) = &mechanisms {
+        for (idx, mech) in mechanisms.iter().enumerate() {
+            if mechanisms[..idx].contains(mech) {
+                return Err(serde::de::Error::custom(format!(
+                    "smtp_auth_mechanisms lists {} more than once",
+                    mech.as_str()
+                )));
+            }
+        }
+    }
+    Ok(mechanisms)
+}
+
+/// The SASL mechanisms that the ESMTP server implements
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMech {
+    #[serde(rename = "PLAIN")]
+    Plain,
+    #[serde(rename = "LOGIN")]
+    Login,
+}
+
+impl AuthMech {
+    /// Mechanism names are case insensitive (RFC 4422)
+    fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("PLAIN") {
+            Some(Self::Plain)
+        } else if name.eq_ignore_ascii_case("LOGIN") {
+            Some(Self::Login)
+        } else {
+            None
+        }
+    }
+
+    /// The canonical name, however the client spelled it
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Plain => "PLAIN",
+            Self::Login => "LOGIN",
+        }
+    }
+
+    /// Returns the context recorded for the identity that this mechanism
+    /// authenticates
+    fn authentication_context(&self) -> IdentityContext {
+        match self {
+            Self::Plain => IdentityContext::SmtpAuthPlainAuthentication,
+            Self::Login => IdentityContext::SmtpAuthLogin,
+        }
+    }
+}
+
 /// Indicates how we should handle an incoming report
 /// message, such as an OOB or Feedback report
 #[derive(Serialize, Clone, Copy, Debug, Default)]
@@ -174,9 +249,9 @@ pub enum LogReportDisposition {
     LogThenRelay,
 }
 
-impl Into<serde_json::Value> for LogReportDisposition {
-    fn into(self) -> serde_json::Value {
-        format!("{self:?}").into()
+impl From<LogReportDisposition> for serde_json::Value {
+    fn from(val: LogReportDisposition) -> Self {
+        format!("{val:?}").into()
     }
 }
 
@@ -375,8 +450,14 @@ impl TraceHeaders {
         }
 
         let value = BASE64.encode(serde_json::to_string(&object)?.as_bytes());
+
+        // The base64 payload is a single whitespace-free token, so the wrapper
+        // only ever breaks it at the hard width; pass SOFT_WIDTH as the hard
+        // width too to fold it at the same column as every other wrapped header.
+        let folded =
+            kumo_wrap::wrap_impl(value.as_str(), kumo_wrap::SOFT_WIDTH, kumo_wrap::SOFT_WIDTH);
         message
-            .prepend_header(Some(&self.header_name), value.as_bytes())
+            .prepend_header(Some(&self.header_name), &folded)
             .await?;
 
         Ok(())
@@ -405,10 +486,12 @@ pub struct ConcreteEsmtpListenerParams {
     pub tls_certificate: Option<KeySource>,
     pub tls_private_key: Option<KeySource>,
     pub tls_required_client_ca: Option<KeySource>,
+    pub tls_mode: TlsMode,
 
     pub deferred_spool: bool,
     pub deferred_queue: bool,
     pub allow_xclient: bool,
+    pub smtp_auth_mechanisms: AuthMechList,
     pub require_proxy_protocol: bool,
 
     pub trace_headers: TraceHeaders,
@@ -484,6 +567,9 @@ impl ConcreteEsmtpListenerParams {
         if let Some(tls_required_client_ca) = base.tls_required_client_ca {
             self.tls_required_client_ca.replace(tls_required_client_ca);
         }
+        if let Some(tls_mode) = base.tls_mode {
+            self.tls_mode = tls_mode;
+        }
         if let Some(deferred_spool) = base.deferred_spool {
             self.deferred_spool = deferred_spool;
         }
@@ -519,6 +605,9 @@ impl ConcreteEsmtpListenerParams {
         }
         if let Some(allow_xclient) = base.allow_xclient {
             self.allow_xclient = allow_xclient;
+        }
+        if let Some(smtp_auth_mechanisms) = &base.smtp_auth_mechanisms {
+            self.smtp_auth_mechanisms = smtp_auth_mechanisms.clone();
         }
         if let Some(require_proxy_protocol) = base.require_proxy_protocol {
             self.require_proxy_protocol = require_proxy_protocol;
@@ -557,6 +646,10 @@ pub fn connection_denied_counter() -> AtomicCounter {
     crate::metrics_helper::connection_denied_for_service("esmtp_listener")
 }
 
+pub fn accept_error_counter() -> AtomicCounter {
+    crate::metrics_helper::accept_errors_for_service("esmtp_listener")
+}
+
 pub fn default_hostname() -> String {
     gethostname::gethostname()
         .to_str()
@@ -574,6 +667,7 @@ impl Default for ConcreteEsmtpListenerParams {
             tls_certificate: None,
             tls_private_key: None,
             tls_required_client_ca: None,
+            tls_mode: TlsMode::default(),
             deferred_spool: false,
             deferred_queue: false,
             trace_headers: TraceHeaders::default(),
@@ -586,6 +680,7 @@ impl Default for ConcreteEsmtpListenerParams {
             invalid_line_endings: ConformanceDisposition::default(),
             line_length_hard_limit: MAX_LINE_LEN,
             allow_xclient: false,
+            smtp_auth_mechanisms: smallvec![AuthMech::Plain],
             require_proxy_protocol: false,
         }
     }
@@ -621,6 +716,9 @@ pub struct GenericEsmtpListenerParams {
     pub tls_private_key: Option<KeySource>,
     #[serde(default)]
     pub tls_required_client_ca: Option<KeySource>,
+
+    #[serde(default)]
+    pub tls_mode: Option<TlsMode>,
 
     #[serde(default)]
     pub deferred_spool: Option<bool>,
@@ -666,6 +764,9 @@ pub struct GenericEsmtpListenerParams {
     #[serde(default)]
     allow_xclient: Option<bool>,
 
+    #[serde(default, deserialize_with = "deserialize_smtp_auth_mechanisms")]
+    smtp_auth_mechanisms: Option<AuthMechList>,
+
     #[serde(default)]
     require_proxy_protocol: Option<bool>,
 }
@@ -687,6 +788,11 @@ pub struct EsmtpListenerParams {
 
     #[serde(default = "EsmtpListenerParams::default_max_connections")]
     max_connections: usize,
+
+    /// Accept-queue depth requested of the kernel. Defaults to the kernel
+    /// maximum (`net.core.somaxconn` on Linux).
+    #[serde(default)]
+    listen_backlog: Option<u32>,
 }
 
 impl EsmtpListenerParams {
@@ -701,9 +807,11 @@ impl EsmtpListenerParams {
     pub async fn run(self) -> anyhow::Result<()> {
         let connection_gauge = connection_gauge();
 
-        let listener = TcpListener::bind(&self.listen)
-            .await
-            .with_context(|| format!("failed to bind to {}", self.listen))?;
+        let listener =
+            kumo_server_common::listener::bind_with_backlog(&self.listen, self.listen_backlog)
+                .with_context(|| format!("failed to bind to {}", self.listen))?;
+        let listener = TcpListener::from_std(listener)
+            .with_context(|| format!("wrapping listener for {}", self.listen))?;
 
         let addr = listener.local_addr()?;
         tracing::info!("smtp listener on {addr:?}");
@@ -712,6 +820,7 @@ impl EsmtpListenerParams {
         let connection_limiter = Arc::new(tokio::sync::Semaphore::new(self.max_connections));
         spawn(format!("esmtp_listener {addr:?}"), async move {
             let denied = connection_denied_counter();
+            let accept_errors = accept_error_counter();
             loop {
                 tokio::select! {
                     _ = shutting_down.shutting_down() => {
@@ -723,7 +832,38 @@ impl EsmtpListenerParams {
                         return Ok::<(), anyhow::Error>(());
                     }
                     result = listener.accept() => {
-                        let (mut socket, peer_address) = result?;
+                        let (mut socket, peer_address) = match result {
+                            Ok(accepted) => accepted,
+                            Err(err) => {
+                                // Keep looping instead of returning: exiting here
+                                // would silently stop serving this port while the
+                                // process stays alive, which looks healthy to any
+                                // supervisor watching it.
+                                match accept_error_pause(&err) {
+                                    Some(pause) => {
+                                        // Non-connection-level errors such as
+                                        // EMFILE are rare and significant: count
+                                        // them and log at error level.
+                                        accept_errors.inc();
+                                        tracing::error!("smtp listener on {addr:?} accept failed: {err:#}");
+                                        // Pause before the next accept() to avoid
+                                        // spinning the loop while the condition
+                                        // persists.
+                                        tokio::time::sleep(pause).await;
+                                    }
+                                    None => {
+                                        // A peer that reset between the kernel
+                                        // queuing the connection and our
+                                        // accepting it. Any peer can trigger
+                                        // this on demand. Report it only at
+                                        // debug level to deny a hostile peer a
+                                        // way to flood the logs.
+                                        tracing::debug!("smtp listener on {addr:?} accept: {err:#}");
+                                    }
+                                }
+                                continue;
+                            }
+                        };
                         let Ok(permit) = connection_limiter.clone().try_acquire_owned() else {
                             // We're over the limit. We make a "best effort" to respond;
                             // don't strain too hard here, as the purpose of the limit is
@@ -760,8 +900,17 @@ impl EsmtpListenerParams {
                         };
 
                         // No need for Nagle with SMTP request/response
-                        socket.set_nodelay(true)?;
-                        let my_address = socket.local_addr()?;
+                        if let Err(err) = socket.set_nodelay(true) {
+                            tracing::error!("failed to set_nodelay for {peer_address:?}: {err:#}");
+                            continue;
+                        }
+                        let my_address = match socket.local_addr() {
+                            Ok(my_address) => my_address,
+                            Err(err) => {
+                                tracing::error!("failed to get local_addr for {peer_address:?}: {err:#}");
+                                continue;
+                            }
+                        };
                         let params = self.clone();
                         SMTPSRV.spawn(
                             format!("SmtpServerSession {peer_address:?}"),
@@ -994,7 +1143,7 @@ impl SmtpServerSession {
         SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
             conn_meta: server.meta.clone_inner(),
             payload: SmtpServerTraceEventPayload::Connected,
-            when: Utc::now(),
+            when: DateTime::now(),
         });
 
         if let Err(err) = server.process().await {
@@ -1032,7 +1181,7 @@ impl SmtpServerSession {
         SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
             conn_meta: server.meta.clone_inner(),
             payload: SmtpServerTraceEventPayload::Closed,
-            when: Utc::now(),
+            when: DateTime::now(),
         });
 
         Ok(())
@@ -1078,7 +1227,7 @@ impl SmtpServerSession {
                         result: serde_json::to_value(&v).ok(),
                         error: None,
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
                 v
             }
@@ -1090,7 +1239,7 @@ impl SmtpServerSession {
                         result: None,
                         error: Some(format!("{err:#}")),
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
                 return Err(err);
             }
@@ -1244,7 +1393,7 @@ impl SmtpServerSession {
                 SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                     conn_meta: self.meta.clone_inner(),
                     payload: SmtpServerTraceEventPayload::Write(text.clone()),
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
 
                 tracing::trace!("writing response line: {text}");
@@ -1311,7 +1460,7 @@ impl SmtpServerSession {
                             level: Level::ERROR,
                             message: "Data too big".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                     return Ok(ReadData::TooBig);
                 }
@@ -1322,14 +1471,22 @@ impl SmtpServerSession {
 
                 let data = unstuff(tail);
 
-                if !check_line_lengths(&data, self.params.line_length_hard_limit) {
+                let split_bare_line_endings = matches!(
+                    self.params.invalid_line_endings,
+                    ConformanceDisposition::Allow | ConformanceDisposition::Fix
+                );
+                if !check_line_lengths(
+                    &data,
+                    self.params.line_length_hard_limit,
+                    split_bare_line_endings,
+                ) {
                     SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                         conn_meta: self.meta.clone_inner(),
                         payload: SmtpServerTraceEventPayload::Diagnostic {
                             level: Level::ERROR,
                             message: "Line too long".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                     return Ok(ReadData::TooLong);
                 }
@@ -1362,7 +1519,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: format!("error reading: {err:#}"),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadData::Disconnected);
                         }
@@ -1373,7 +1530,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: "Peer Disconnected".to_string(),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadData::Disconnected);
                         }
@@ -1381,7 +1538,7 @@ impl SmtpServerSession {
                             SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                                 conn_meta: self.meta.clone_inner(),
                                 payload: SmtpServerTraceEventPayload::Read(data[0..size].to_vec()),
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             self.read_buffer.extend_from_slice(&data[0..size]);
                         }
@@ -1413,7 +1570,7 @@ impl SmtpServerSession {
                             level: Level::ERROR,
                             message: "Line too long".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                     return Ok(ReadLine::TooLong);
                 }
@@ -1453,7 +1610,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: format!("error reading: {err:#}"),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadLine::Disconnected);
                         }
@@ -1464,7 +1621,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: "Peer Disconnected".to_string(),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             return Ok(ReadLine::Disconnected);
                         }
@@ -1472,7 +1629,7 @@ impl SmtpServerSession {
                             SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                                 conn_meta: self.meta.clone_inner(),
                                 payload: SmtpServerTraceEventPayload::Read(data[0..size].to_vec()),
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             self.read_buffer.extend_from_slice(&data[0..size]);
                         }
@@ -1505,7 +1662,7 @@ impl SmtpServerSession {
                         result: serde_json::to_value(&r).ok(),
                         error: None,
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
 
                 Ok(Ok(r))
@@ -1518,7 +1675,7 @@ impl SmtpServerSession {
                         result: None,
                         error: Some(format!("{err:#}")),
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
                 if let Some(rej) = RejectError::from_anyhow(&err) {
                     Ok(Err(rej))
@@ -1545,6 +1702,34 @@ impl SmtpServerSession {
 
     #[instrument(skip(self))]
     async fn process(&mut self) -> anyhow::Result<()> {
+        let mut proxy_header_consumed = false;
+        if self.params.tls_mode == TlsMode::ImplicitTls {
+            if self.params.require_proxy_protocol {
+                if let Err(err) = self.process_proxy_protocol().await {
+                    tracing::error!("Error processing PROXY protocol: {err:#}");
+                    return Ok(());
+                }
+                proxy_header_consumed = true;
+            }
+            // Bytes read together with the PROXY header are the start of the
+            // client's TLS handshake.
+            let already_read: Vec<u8> = self.read_buffer.drain(..).collect();
+            // The peer speaks only TLS and cannot read a cleartext 421. Treat
+            // an acceptor-build failure (bad cert or key) the same as a failed
+            // handshake: drop the connection silently instead of replying.
+            let handshake = match self.perform_tls_handshake_after(already_read).await {
+                Ok(succeeded) => succeeded,
+                Err(err) => {
+                    tracing::error!("TLS acceptor setup failed: {err:#}");
+                    false
+                }
+            };
+            if !handshake {
+                return Ok(());
+            }
+            self.meta.set_meta("tls_implicit", true);
+        }
+
         let activity = match Activity::get_opt(format!(
             "smtp_server process client {:?} -> {:?}",
             self.peer_address, self.my_address
@@ -1631,7 +1816,7 @@ impl SmtpServerSession {
             return Ok(());
         }
 
-        if self.params.require_proxy_protocol {
+        if self.params.require_proxy_protocol && !proxy_header_consumed {
             if let Err(err) = self.process_proxy_protocol().await {
                 tracing::error!("Error processing PROXY protocol: {err:#}");
                 return Ok(());
@@ -1738,7 +1923,11 @@ impl SmtpServerSession {
                     )
                     .await?;
                 }
-                Ok(MaybePartialCommand::Partial { reason, .. }) => {
+                Ok(MaybePartialCommand::Partial {
+                    reason,
+                    verb,
+                    remainder,
+                }) => {
                     let msg = match reason {
                         PartialReason::InvalidRecipientAddress => {
                             "5.1.3 Invalid recipient address syntax"
@@ -1748,7 +1937,21 @@ impl SmtpServerSession {
                         }
                         PartialReason::Syntax => "Syntax error in command or arguments",
                     };
-                    self.write_response(501, msg, Some(line), RejectDisconnect::If421)
+                    // The bytes that failed to parse can still contain the SASL
+                    // initial-response of the client, the credential, when AUTH
+                    // parsing only got partway through. Log a redacted stand-in
+                    // instead of the raw line to keep that credential out of the
+                    // Rejection log.
+                    let command = if verb == CommandVerb::Auth {
+                        Some(if remainder.is_empty() {
+                            "AUTH".to_string()
+                        } else {
+                            format!("AUTH {REDACTED}")
+                        })
+                    } else {
+                        Some(line)
+                    };
+                    self.write_response(501, msg, command, RejectDisconnect::If421)
                         .await?;
                 }
                 Ok(MaybePartialCommand::Full(Command::Quit)) => {
@@ -1774,67 +1977,15 @@ impl SmtpServerSession {
                     }
                     self.write_response(220, "Ready to Start TLS", None, RejectDisconnect::If421)
                         .await?;
-                    let acceptor = self.params.build_tls_acceptor().await?;
-                    let socket: BoxedAsyncReadAndWrite = match acceptor
-                        .accept(self.socket.take().unwrap())
-                        .into_fallible()
-                        .await
-                    {
-                        Ok(stream) => {
-                            let (_io, conn) = stream.get_ref();
-                            let mut tls_info = TlsInformation::default();
-
-                            tls_info.provider_name = "rustls".to_string();
-                            tls_info.cipher = match conn.negotiated_cipher_suite() {
-                                Some(suite) => {
-                                    suite.suite().as_str().unwrap_or("UNKNOWN").to_string()
-                                }
-                                None => String::new(),
-                            };
-                            tls_info.protocol_version = match conn.protocol_version() {
-                                Some(version) => version.as_str().unwrap_or("UNKNOWN").to_string(),
-                                None => String::new(),
-                            };
-
-                            if let Some(certs) = conn.peer_certificates() {
-                                let peer_cert = &certs[0];
-                                if let Ok(cert) = X509::from_der(peer_cert.as_ref()) {
-                                    tls_info.subject_name = subject_name(&cert);
-                                }
-                            }
-
-                            if !tls_info.cipher.is_empty() {
-                                self.meta.set_meta("tls_cipher", tls_info.cipher.clone());
-                            }
-                            if !tls_info.protocol_version.is_empty() {
-                                self.meta.set_meta(
-                                    "tls_protocol_version",
-                                    tls_info.protocol_version.clone(),
-                                );
-                            }
-                            if !tls_info.subject_name.is_empty() {
-                                self.meta.set_meta(
-                                    "tls_peer_subject_name",
-                                    tls_info.subject_name.clone(),
-                                );
-                            }
-
-                            self.tls_active = Some(tls_info);
-
-                            Box::new(stream)
-                        }
-                        Err((err, stream)) => {
-                            tracing::debug!("TLS handshake failed: {err:#}");
-                            stream
-                        }
-                    };
-                    self.socket.replace(socket);
+                    if !self.perform_tls_handshake().await? {
+                        return Ok(());
+                    }
                 }
                 Ok(MaybePartialCommand::Full(Command::Auth {
                     sasl_mech,
                     initial_response,
                 })) => {
-                    if self.process_auth(line, sasl_mech, initial_response).await?
+                    if self.process_auth(sasl_mech, initial_response).await?
                         == CommandDisposition::Terminate
                     {
                         return Ok(());
@@ -1843,15 +1994,23 @@ impl SmtpServerSession {
                 Ok(MaybePartialCommand::Full(Command::Ehlo(domain))) => {
                     let domain = domain.to_string();
 
-                    let mut extensions =
-                        vec!["PIPELINING", "ENHANCEDSTATUSCODES", "8BITMIME", "SMTPUTF8"];
+                    let mut extensions: Vec<String> =
+                        ["PIPELINING", "ENHANCEDSTATUSCODES", "8BITMIME", "SMTPUTF8"]
+                            .into_iter()
+                            .map(String::from)
+                            .collect();
                     if self.tls_active.is_none() {
-                        extensions.push("STARTTLS");
-                    } else {
-                        extensions.push("AUTH PLAIN");
+                        extensions.push("STARTTLS".to_string());
+                    } else if !self.params.smtp_auth_mechanisms.is_empty() {
+                        let mut auth = String::from("AUTH");
+                        for mech in &self.params.smtp_auth_mechanisms {
+                            auth.push(' ');
+                            auth.push_str(mech.as_str());
+                        }
+                        extensions.push(auth);
                     }
                     if self.params.allow_xclient {
-                        extensions.push("XCLIENT ADDR PORT DESTADDR DESTPORT");
+                        extensions.push("XCLIENT ADDR PORT DESTADDR DESTPORT".to_string());
                     }
 
                     let extensions = match self
@@ -2180,6 +2339,100 @@ impl SmtpServerSession {
         }
     }
 
+    /// Perform the TLS handshake on the current socket.
+    ///
+    /// Returns whether the handshake succeeded. A failed handshake consumes the
+    /// socket, leaving the session with none. The caller must drop the
+    /// connection.
+    async fn perform_tls_handshake(&mut self) -> anyhow::Result<bool> {
+        self.perform_tls_handshake_after(Vec::new()).await
+    }
+
+    /// Performs the TLS handshake, first feeding it `already_read`: handshake
+    /// bytes already pulled off the socket by an earlier read.
+    ///
+    /// Returns whether the handshake succeeded, with the same socket ownership
+    /// rules as `perform_tls_handshake`.
+    #[instrument(skip(self, already_read))]
+    async fn perform_tls_handshake_after(&mut self, already_read: Vec<u8>) -> anyhow::Result<bool> {
+        let acceptor = self.params.build_tls_acceptor().await?;
+        let mut feed_error = None;
+        let accept = acceptor.accept_with(self.socket.take().unwrap(), |conn| {
+            let mut bytes = already_read.as_slice();
+            while !bytes.is_empty() {
+                match conn.read_tls(&mut bytes) {
+                    Ok(0) => {
+                        feed_error = Some(std::io::Error::other(
+                            "TLS session accepted no buffered handshake bytes",
+                        ));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        feed_error = Some(err);
+                        return;
+                    }
+                }
+            }
+            // The bytes may hold the whole ClientHello: process them now, or
+            // the handshake would wait for more from the socket. An error
+            // stays in the session and fails the handshake below.
+            let _ = conn.process_new_packets();
+        });
+        if let Some(err) = feed_error {
+            // The handshake is missing some of its bytes and cannot succeed.
+            // Fail it.
+            tracing::debug!("TLS handshake failed: buffered handshake bytes: {err:#}");
+            return Ok(false);
+        }
+        match accept.await {
+            Ok(stream) => {
+                let (_io, conn) = stream.get_ref();
+                let mut tls_info = TlsInformation {
+                    provider_name: "rustls".to_string(),
+                    cipher: match conn.negotiated_cipher_suite() {
+                        Some(suite) => suite.suite().as_str().unwrap_or("UNKNOWN").to_string(),
+                        None => String::new(),
+                    },
+                    protocol_version: match conn.protocol_version() {
+                        Some(version) => version.as_str().unwrap_or("UNKNOWN").to_string(),
+                        None => String::new(),
+                    },
+                    ..Default::default()
+                };
+
+                if let Some(certs) = conn.peer_certificates() {
+                    let peer_cert = &certs[0];
+                    if let Ok(cert) = X509::from_der(peer_cert.as_ref()) {
+                        tls_info.subject_name = subject_name(&cert);
+                    }
+                }
+
+                if !tls_info.cipher.is_empty() {
+                    self.meta.set_meta("tls_cipher", tls_info.cipher.clone());
+                }
+                if !tls_info.protocol_version.is_empty() {
+                    self.meta
+                        .set_meta("tls_protocol_version", tls_info.protocol_version.clone());
+                }
+                if !tls_info.subject_name.is_empty() {
+                    self.meta
+                        .set_meta("tls_peer_subject_name", tls_info.subject_name.clone());
+                }
+
+                self.tls_active = Some(tls_info);
+
+                self.socket
+                    .replace(Box::new(stream) as BoxedAsyncReadAndWrite);
+                Ok(true)
+            }
+            Err(err) => {
+                tracing::debug!("TLS handshake failed: {err:#}");
+                Ok(false)
+            }
+        }
+    }
+
     #[instrument(skip(self))]
     async fn process_proxy_protocol(&mut self) -> anyhow::Result<()> {
         if self.socket.is_none() {
@@ -2202,7 +2455,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: format!("error reading: {err:#}"),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             anyhow::bail!("error reading proxy protocol header: {err:#}");
                         }
@@ -2213,7 +2466,7 @@ impl SmtpServerSession {
                                     level: Level::ERROR,
                                     message: "Peer Disconnected".to_string(),
                                 },
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             anyhow::bail!("peer disconnected while reading proxy protocol header");
                         }
@@ -2221,7 +2474,7 @@ impl SmtpServerSession {
                             SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
                                 conn_meta: self.meta.clone_inner(),
                                 payload: SmtpServerTraceEventPayload::Read(data[0..size].to_vec()),
-                                when: Utc::now(),
+                                when: DateTime::now(),
                             });
                             self.read_buffer.extend_from_slice(&data[0..size]);
                         }
@@ -2288,10 +2541,10 @@ impl SmtpServerSession {
         }
         self.read_buffer.drain(0..consumed_bytes);
 
-        if addr.is_some() {
-            let old_peer = self.peer_address.clone();
+        if let Some(addr) = addr {
+            let old_peer = self.peer_address;
 
-            self.peer_address = addr.unwrap();
+            self.peer_address = addr;
             self.meta
                 .set_meta("orig_received_from", self.orig_peer_address.to_string());
             self.meta
@@ -2306,13 +2559,13 @@ impl SmtpServerSession {
                         self.peer_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
-        if dest_addr.is_some() {
-            let old_via = self.my_address.clone();
+        if let Some(dest_addr) = dest_addr {
+            let old_via = self.my_address;
 
-            self.my_address = dest_addr.unwrap();
+            self.my_address = dest_addr;
             self.meta
                 .set_meta("orig_received_via", self.orig_my_address.to_string());
             self.meta
@@ -2327,7 +2580,7 @@ impl SmtpServerSession {
                         self.my_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
 
@@ -2425,7 +2678,7 @@ impl SmtpServerSession {
         }
 
         if addr.is_some() || port.is_some() {
-            let old_peer = self.peer_address.clone();
+            let old_peer = self.peer_address;
 
             let new_addr = addr.unwrap_or(old_peer.ip());
             let new_port = port.unwrap_or(old_peer.port());
@@ -2446,12 +2699,12 @@ impl SmtpServerSession {
                         self.peer_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
 
         if dest_addr.is_some() || dest_port.is_some() {
-            let old_via = self.my_address.clone();
+            let old_via = self.my_address;
 
             let new_addr = dest_addr.unwrap_or(old_via.ip());
             let new_port = dest_port.unwrap_or(old_via.port());
@@ -2471,7 +2724,7 @@ impl SmtpServerSession {
                         self.my_address
                     ),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
         }
 
@@ -2523,12 +2776,244 @@ impl SmtpServerSession {
         Ok(())
     }
 
+    /// Read a single continuation line of a SASL exchange
+    async fn read_auth_line(&mut self, line: &str) -> anyhow::Result<AuthStep<String>> {
+        let raw = match self.read_line(Some(MAX_AUTH_LINE_LEN)).await? {
+            ReadLine::Disconnected => return Ok(AuthStep::Done(CommandDisposition::Terminate)),
+            ReadLine::Line(raw) => raw,
+            ReadLine::InvalidUtf8 => {
+                self.write_response(
+                    501,
+                    "5.5.2 Invalid UTF-8 in authentication exchange",
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Continue));
+            }
+            ReadLine::TimedOut => {
+                self.write_response(
+                    421,
+                    format!("4.3.2 {} idle too long", self.params.hostname),
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Terminate));
+            }
+            ReadLine::ShuttingDown => {
+                self.write_response(
+                    421,
+                    format!("4.3.2 {} shutting down", self.params.hostname),
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Terminate));
+            }
+            ReadLine::TooLong => {
+                self.write_response(
+                    500,
+                    "5.5.6 authentication exchange line too long",
+                    Some(line.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Continue));
+            }
+        };
+
+        if raw == "*" {
+            self.write_response(
+                501,
+                "5.5.0 AUTH cancelled by client",
+                Some(line.to_string()),
+                RejectDisconnect::If421,
+            )
+            .await?;
+            return Ok(AuthStep::Done(CommandDisposition::Continue));
+        }
+
+        Ok(AuthStep::Value(raw))
+    }
+
+    /// Collect the credential from an `AUTH PLAIN` exchange, a single base64
+    /// response holding `[authzid] NUL authcid NUL passwd` (RFC 4616)
+    async fn collect_plain_credentials(
+        &mut self,
+        initial_response: Option<String>,
+        line: &str,
+        redacted_response: &str,
+    ) -> anyhow::Result<AuthStep<(String, String, String)>> {
+        let raw_response = match initial_response {
+            Some(raw) => raw,
+            None => {
+                self.write_response(334, " ", None, RejectDisconnect::If421)
+                    .await?;
+                match self.read_auth_line(line).await? {
+                    AuthStep::Value(raw) => raw,
+                    AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+                }
+            }
+        };
+
+        let Ok(payload) = BASE64.decode(raw_response.as_bytes()) else {
+            self.write_response(
+                501,
+                "5.5.2 Invalid base64 response",
+                Some(redacted_response.to_string()),
+                RejectDisconnect::If421,
+            )
+            .await?;
+            return Ok(AuthStep::Done(CommandDisposition::Continue));
+        };
+
+        let mut fields = payload.split(|&b| b == 0);
+        let (authz, authc, pass) =
+            match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(authz), Some(authc), Some(pass), None) => (
+                    std::str::from_utf8(authz),
+                    std::str::from_utf8(authc),
+                    std::str::from_utf8(pass),
+                ),
+                _ => {
+                    self.write_response(
+                        501,
+                        "5.5.2 Invalid decoded PLAIN response",
+                        Some(redacted_response.to_string()),
+                        RejectDisconnect::If421,
+                    )
+                    .await?;
+                    return Ok(AuthStep::Done(CommandDisposition::Continue));
+                }
+            };
+
+        let (authz, authc, pass) = match (authz, authc, pass) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            _ => {
+                self.write_response(
+                    501,
+                    "5.5.2 Invalid UTF8 in decoded PLAIN response",
+                    Some(redacted_response.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                return Ok(AuthStep::Done(CommandDisposition::Continue));
+            }
+        };
+
+        // If no authorization id was set, assume the same as
+        // the authenticated id
+        let authz = if authz.is_empty() { authc } else { authz };
+
+        Ok(AuthStep::Value((
+            authz.to_string(),
+            authc.to_string(),
+            pass.to_string(),
+        )))
+    }
+
+    /// Collect the credential from an `AUTH LOGIN` exchange: unspecified, but
+    /// de-facto a `Username:` then `Password:` pair of base64 challenges
+    async fn collect_login_credentials(
+        &mut self,
+        initial_response: Option<String>,
+        line: &str,
+        redacted_response: &str,
+    ) -> anyhow::Result<AuthStep<(String, String)>> {
+        let raw_user = match initial_response {
+            Some(raw) => raw,
+            None => {
+                self.write_response(
+                    334,
+                    BASE64.encode(b"Username:"),
+                    None,
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                match self.read_auth_line(line).await? {
+                    AuthStep::Value(raw) => raw,
+                    AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+                }
+            }
+        };
+        let user = match self
+            .decode_login_field(&raw_user, redacted_response)
+            .await?
+        {
+            AuthStep::Value(user) => user,
+            AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+        };
+
+        self.write_response(
+            334,
+            BASE64.encode(b"Password:"),
+            None,
+            RejectDisconnect::If421,
+        )
+        .await?;
+        let raw_pass = match self.read_auth_line(line).await? {
+            AuthStep::Value(raw) => raw,
+            AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+        };
+        let pass = match self
+            .decode_login_field(&raw_pass, redacted_response)
+            .await?
+        {
+            AuthStep::Value(pass) => pass,
+            AuthStep::Done(disposition) => return Ok(AuthStep::Done(disposition)),
+        };
+
+        Ok(AuthStep::Value((user, pass)))
+    }
+
+    /// Decodes one base64 field of an `AUTH LOGIN` exchange, replying 501 if it
+    /// is not valid base64 or does not decode to UTF-8.
+    async fn decode_login_field(
+        &mut self,
+        raw: &str,
+        redacted_response: &str,
+    ) -> anyhow::Result<AuthStep<String>> {
+        let Ok(payload) = BASE64.decode(raw.as_bytes()) else {
+            self.write_response(
+                501,
+                "5.5.2 Invalid base64 response",
+                Some(redacted_response.to_string()),
+                RejectDisconnect::If421,
+            )
+            .await?;
+            return Ok(AuthStep::Done(CommandDisposition::Continue));
+        };
+
+        match String::from_utf8(payload) {
+            Ok(decoded) => Ok(AuthStep::Value(decoded)),
+            Err(_) => {
+                self.write_response(
+                    501,
+                    "5.5.2 Invalid UTF8 in decoded LOGIN response",
+                    Some(redacted_response.to_string()),
+                    RejectDisconnect::If421,
+                )
+                .await?;
+                Ok(AuthStep::Done(CommandDisposition::Continue))
+            }
+        }
+    }
+
     async fn process_auth(
         &mut self,
-        line: String,
         sasl_mech: String,
         initial_response: Option<String>,
     ) -> anyhow::Result<CommandDisposition> {
+        let had_initial_response = initial_response.is_some();
+        // Masks the credential for failures reported against this command line.
+        let line = redacted_auth_command(&sasl_mech, had_initial_response);
+        let redacted_response = if had_initial_response {
+            line.clone()
+        } else {
+            REDACTED.to_string()
+        };
+
         if self.authentication_id.is_some() {
             self.write_response(
                 503,
@@ -2549,7 +3034,9 @@ impl SmtpServerSession {
             .await?;
             return Ok(CommandDisposition::Continue);
         }
-        if sasl_mech != "PLAIN" {
+        let mech = AuthMech::from_name(&sasl_mech)
+            .filter(|mech| self.params.smtp_auth_mechanisms.contains(mech));
+        let Some(mech) = mech else {
             self.write_response(
                 504,
                 format!("5.5.4 AUTH {sasl_mech} not supported"),
@@ -2558,7 +3045,7 @@ impl SmtpServerSession {
             )
             .await?;
             return Ok(CommandDisposition::Continue);
-        }
+        };
         if self.tls_active.is_none() {
             self.write_response(
                 524,
@@ -2570,122 +3057,33 @@ impl SmtpServerSession {
             return Ok(CommandDisposition::Continue);
         }
 
-        let response = if let Some(r) = initial_response {
-            r
-        } else {
-            self.write_response(334, " ", None, RejectDisconnect::If421)
-                .await?;
-            match self.read_line(Some(16384)).await? {
-                ReadLine::Disconnected => return Ok(CommandDisposition::Terminate),
-                ReadLine::Line(line) => line,
-                ReadLine::InvalidUtf8 => {
-                    self.write_response(
-                        501,
-                        "5.5.2 Invalid UTF-8 in authentication exchange",
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Continue);
-                }
-                ReadLine::TimedOut => {
-                    self.write_response(
-                        421,
-                        format!("4.3.2 {} idle too long", self.params.hostname),
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Terminate);
-                }
-                ReadLine::ShuttingDown => {
-                    self.write_response(
-                        421,
-                        format!("4.3.2 {} shutting down", self.params.hostname),
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Terminate);
-                }
-                ReadLine::TooLong => {
-                    self.write_response(
-                        500,
-                        "5.5.6 authentication exchange line too long",
-                        Some(line),
-                        RejectDisconnect::If421,
-                    )
-                    .await?;
-                    return Ok(CommandDisposition::Continue);
-                }
-            }
+        // From here on, log the redacted stand-in, not what the client sends
+        let response = redacted_response;
+
+        let (authz, authc, pass) = match mech {
+            AuthMech::Plain => match self
+                .collect_plain_credentials(initial_response, &line, &response)
+                .await?
+            {
+                AuthStep::Value(credentials) => credentials,
+                AuthStep::Done(disposition) => return Ok(disposition),
+            },
+            AuthMech::Login => match self
+                .collect_login_credentials(initial_response, &line, &response)
+                .await?
+            {
+                // LOGIN only supplies a username and password. We reuse the
+                // username as the authorization identity too.
+                AuthStep::Value((authc, pass)) => (authc.clone(), authc, pass),
+                AuthStep::Done(disposition) => return Ok(disposition),
+            },
         };
-
-        if response == "*" {
-            self.write_response(
-                501,
-                "5.5.0 AUTH cancelled by client",
-                Some(line),
-                RejectDisconnect::If421,
-            )
-            .await?;
-            return Ok(CommandDisposition::Continue);
-        }
-
-        let Ok(payload) = BASE64.decode(response.as_bytes()) else {
-            self.write_response(
-                501,
-                "5.5.2 Invalid base64 response",
-                Some(response),
-                RejectDisconnect::If421,
-            )
-            .await?;
-            return Ok(CommandDisposition::Continue);
-        };
-
-        // RFC 4616 says that the message is:
-        // [authzid] NUL authcid NUL passwd
-        let fields: Vec<_> = payload.split(|&b| b == 0).collect();
-        let (authz, authc, pass) = match fields.len() {
-            3 => (
-                std::str::from_utf8(&fields[0]),
-                std::str::from_utf8(&fields[1]),
-                std::str::from_utf8(&fields[2]),
-            ),
-            _ => {
-                self.write_response(
-                    501,
-                    "5.5.2 Invalid decoded PLAIN response",
-                    Some(response),
-                    RejectDisconnect::If421,
-                )
-                .await?;
-                return Ok(CommandDisposition::Continue);
-            }
-        };
-
-        let (authz, authc, pass) = match (authz, authc, pass) {
-            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-            _ => {
-                self.write_response(
-                    501,
-                    "5.5.2 Invalid UTF8 in decoded PLAIN response",
-                    Some(response),
-                    RejectDisconnect::If421,
-                )
-                .await?;
-                return Ok(CommandDisposition::Continue);
-            }
-        };
-
-        // If no authorization id was set, assume the same as
-        // the authenticated id
-        let authz = if authz.is_empty() { authc } else { authz };
+        let (authz, authc, pass) = (authz.as_str(), authc.as_str(), pass.as_str());
 
         let wrapped = match self
             .call_callback_sig(
                 &SMTP_SERVER_AUTH_PLAIN,
-                (authz, authc, pass, self.meta.clone()),
+                (authz, authc, pass, self.meta.clone(), mech.as_str()),
             )
             .await?
         {
@@ -2699,7 +3097,7 @@ impl SmtpServerSession {
 
         let attempted_identity = Identity {
             identity: authc.to_string(),
-            context: IdentityContext::SmtpAuthPlainAuthentication,
+            context: mech.authentication_context(),
         };
 
         let (success, auth_info) = match wrapped {
@@ -2714,23 +3112,25 @@ impl SmtpServerSession {
                 self.meta.set_meta("authn_id", authc);
 
                 let mut auth_info = self.meta.auth_info.lock();
-                auth_info.add_identity(Identity {
-                    identity: authz.to_string(),
-                    context: IdentityContext::SmtpAuthPlainAuthorization,
-                });
+                match mech {
+                    AuthMech::Plain => {
+                        auth_info.add_identity(Identity {
+                            identity: authz.to_string(),
+                            context: IdentityContext::SmtpAuthPlainAuthorization,
+                        });
+                    }
+                    // LOGIN's authz and authc are the same value. There isn't a
+                    // separate identity to add here.
+                    AuthMech::Login => {}
+                }
                 auth_info.add_identity(Identity {
                     identity: authc.to_string(),
-                    context: IdentityContext::SmtpAuthPlainAuthentication,
+                    context: mech.authentication_context(),
                 });
 
                 (true, auth_info.clone())
             }
             AuthKindResult::AuthInfo(info) => {
-                // Reconcile what they returned.
-                // In particular, they may not have explicitly
-                // populated identities with SmtpAuthPlainAuthentication or
-                // SmtpAuthPlainAuthorization contexts so we may
-                // need to infer something reasonable
                 let mut seen_authc = false;
                 let mut seen_authz = false;
 
@@ -2743,7 +3143,8 @@ impl SmtpServerSession {
 
                 for ident in &info.identities {
                     match ident.context {
-                        IdentityContext::SmtpAuthPlainAuthentication => {
+                        IdentityContext::SmtpAuthPlainAuthentication
+                        | IdentityContext::SmtpAuthLogin => {
                             seen_authc = true;
                             self.authentication_id.replace(ident.identity.to_string());
                         }
@@ -2755,6 +3156,8 @@ impl SmtpServerSession {
                     }
                 }
 
+                // When nothing is tagged as authentication, treat the callback's
+                // first identity as the one that authenticated.
                 if !seen_authc {
                     self.authentication_id = info
                         .identities
@@ -2762,6 +3165,8 @@ impl SmtpServerSession {
                         .map(|ident| ident.identity.to_string());
                 }
 
+                // When no identity is tagged as authorization, the authorization
+                // identity takes the value of the authentication identity.
                 if !seen_authz {
                     self.authorization_id = self.authentication_id.clone();
                 }
@@ -2795,7 +3200,7 @@ impl SmtpServerSession {
             attempted_identity,
             success,
             auth_info,
-            timestamp: Utc::now(),
+            timestamp: DateTime::now(),
         })
         .await?;
 
@@ -2803,8 +3208,8 @@ impl SmtpServerSession {
     }
 
     async fn process_data(&mut self, mut data: Vec<u8>, activity: &Activity) -> anyhow::Result<()> {
-        let start = Instant::now();
-        let deadline = start + self.params.data_processing_timeout;
+        let deadline =
+            kumo_chrono_helper::Instant::now().saturating_add(self.params.data_processing_timeout);
 
         self.reception_count.inc();
         self.global_reception_count.inc();
@@ -2835,7 +3240,7 @@ impl SmtpServerSession {
                             level: Level::INFO,
                             message: "Allowing invalid line endings in DATA".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
                 }
                 ConformanceDisposition::Fix => {
@@ -2845,10 +3250,10 @@ impl SmtpServerSession {
                             level: Level::INFO,
                             message: "Fixed line endings in DATA".to_string(),
                         },
-                        when: Utc::now(),
+                        when: DateTime::now(),
                     });
 
-                    mailparsing::normalize_crlf_in_place(&mut data);
+                    data = mailparsing::normalize_crlf(&data);
                 }
             }
         }
@@ -2911,7 +3316,7 @@ impl SmtpServerSession {
         // any real work
         let mut accepted_messages = vec![];
 
-        let datestamp = Utc::now().to_rfc2822();
+        let datestamp = mailparsing::format_rfc2822_date(DateTime::now());
 
         // For multiple recipient messages, `batches` holds how we will
         // split and track delivery.
@@ -2952,14 +3357,11 @@ impl SmtpServerSession {
                         for recip in base_message.recipient_list().await? {
                             by_domain
                                 .entry(recip.domain().to_lowercase())
-                                .or_insert_with(Vec::new)
+                                .or_default()
                                 .push(recip);
                         }
 
-                        batches = by_domain
-                            .into_iter()
-                            .map(|(_keys, values)| values)
-                            .collect();
+                        batches = by_domain.into_values().collect();
                     }
                 }
             }
@@ -3179,14 +3581,14 @@ impl SmtpServerSession {
                     log_arf: relay_disposition.log_arf,
                     log_oob: relay_disposition.log_oob,
                     will_enqueue: relay_this_one,
-                    was_arf_or_oob: was_arf_or_oob,
+                    was_arf_or_oob,
                     queue: queue_name.clone(),
                     meta: meta_obj,
                     sender,
                     recipient,
                     id: *message.id(),
                 },
-                when: Utc::now(),
+                when: DateTime::now(),
             });
 
             if relay_this_one && queue_name != "null" && !self.params.deferred_spool {
@@ -3323,7 +3725,7 @@ impl SmtpServerSession {
                         level: Level::ERROR,
                         message: format!("QueueManager::insert failed for {}: {err:#}", msg.id()),
                     },
-                    when: Utc::now(),
+                    when: DateTime::now(),
                 });
 
                 if err.root_cause().is::<tokio::time::error::Elapsed>() {
@@ -3446,6 +3848,11 @@ struct WriteError;
 /// This does not include the CRLF.
 const MAX_LINE_LEN: usize = 998;
 
+/// The maximum length of a SASL response line during `AUTH`. These lines are
+/// not SMTP commands and may exceed `MAX_LINE_LEN`. RFC 4954 section 4
+/// considers 12288 octets enough for deployed mechanisms.
+const MAX_AUTH_LINE_LEN: usize = 16384;
+
 #[derive(PartialEq)]
 enum ReadLine {
     Line(String),
@@ -3483,13 +3890,31 @@ fn unstuff(data: Vec<u8>) -> Vec<u8> {
     data
 }
 
-fn check_line_lengths(data: &[u8], limit: usize) -> bool {
+/// Check that every line in `data` is within `limit` bytes, excluding the line
+/// terminator.
+///
+/// When `split_bare_line_endings` is false, only CRLF terminates a line. When
+/// true, a bare CR or LF also terminates a line. Without that, a message using
+/// bare LF between lines looks like one oversized line to the CRLF-only scan.
+fn check_line_lengths(data: &[u8], limit: usize, split_bare_line_endings: bool) -> bool {
     let mut last_index = 0;
-    for idx in CRLF.find_iter(data) {
-        if idx - last_index > limit {
-            return false;
+    if split_bare_line_endings {
+        // A CRLF yields a zero-length segment between the CR and the LF, which
+        // is within any limit, so treating each byte as a terminator measures
+        // CRLF, bare CR, and bare LF lines alike.
+        for idx in memchr::memchr2_iter(b'\r', b'\n', data) {
+            if idx - last_index > limit {
+                return false;
+            }
+            last_index = idx + 1;
         }
-        last_index = idx + 2 /* CRLF */;
+    } else {
+        for idx in CRLF.find_iter(data) {
+            if idx - last_index > limit {
+                return false;
+            }
+            last_index = idx + 2 /* CRLF */;
+        }
     }
     data.len() - last_index <= limit
 }
@@ -3703,18 +4128,65 @@ mod test {
 
     #[test]
     fn line_lengths() {
-        assert!(check_line_lengths(b"hello", 78));
-        assert!(check_line_lengths(b"hello", 5));
-        assert!(!check_line_lengths(b"hello", 4));
+        assert!(check_line_lengths(b"hello", 78, false));
+        assert!(check_line_lengths(b"hello", 5, false));
+        assert!(!check_line_lengths(b"hello", 4, false));
 
         assert!(check_line_lengths(
             b"hello there\r\nanother line over there\r\n",
-            78
+            78,
+            false
         ));
         assert!(!check_line_lengths(
             b"hello there\r\nanother line over there\r\n",
-            12
+            12,
+            false
         ));
-        assert!(check_line_lengths(b"hello there\r\nhello there\r\n", 12));
+        assert!(check_line_lengths(
+            b"hello there\r\nhello there\r\n",
+            12,
+            false
+        ));
+
+        // With the CRLF-only scan, bare-LF lines read as one long line and are
+        // rejected. Splitting on bare line endings measures them per line.
+        assert!(!check_line_lengths(
+            b"hello there\nhello there\n",
+            12,
+            false
+        ));
+        assert!(check_line_lengths(b"hello there\nhello there\n", 12, true));
+        // A truly long line is still rejected in both modes.
+        assert!(!check_line_lengths(b"hello there\nhello there\n", 4, true));
+        // Bare CR is a line terminator when splitting.
+        assert!(check_line_lengths(b"hello there\rhello there\r", 12, true));
+    }
+
+    #[test]
+    fn smtp_auth_mechanisms_config() {
+        let params: GenericEsmtpListenerParams =
+            serde_json::from_str(r#"{"smtp_auth_mechanisms": ["LOGIN", "PLAIN"]}"#).unwrap();
+        k9::assert_equal!(
+            params.smtp_auth_mechanisms,
+            Some(smallvec![AuthMech::Login, AuthMech::Plain])
+        );
+
+        let params: GenericEsmtpListenerParams =
+            serde_json::from_str(r#"{"smtp_auth_mechanisms": {}}"#).unwrap();
+        k9::assert_equal!(params.smtp_auth_mechanisms, Some(smallvec![]));
+
+        serde_json::from_str::<GenericEsmtpListenerParams>(
+            r#"{"smtp_auth_mechanisms": ["CRAM-MD5"]}"#,
+        )
+        .unwrap_err();
+
+        let err = serde_json::from_str::<GenericEsmtpListenerParams>(
+            r#"{"smtp_auth_mechanisms": ["PLAIN", "LOGIN", "PLAIN"]}"#,
+        )
+        .unwrap_err();
+        k9::assert_equal!(
+            err.to_string(),
+            "smtp_auth_mechanisms lists PLAIN more than once at line 1 column 53"
+        );
     }
 }

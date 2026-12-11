@@ -6,9 +6,11 @@ use config::any_err;
 #[cfg(feature = "lua")]
 use config::serialize_options;
 #[cfg(feature = "lua")]
-use dns_resolver::{fully_qualify, MailExchanger};
+use dns_resolver::fully_qualify;
 #[cfg(feature = "lua")]
 use kumo_log_types::JsonLogRecord;
+#[cfg(feature = "lua")]
+use mailexchanger::MailExchanger;
 #[cfg(feature = "lua")]
 use mlua::prelude::LuaUserData;
 #[cfg(feature = "lua")]
@@ -200,6 +202,7 @@ pub enum Action {
     SuspendTenant,
     SuspendCampaign,
     SetDomainConfig(EgressPathConfigValue),
+    SetProviderConfig(EgressPathConfigValue),
     Bounce,
     BounceTenant,
     BounceCampaign,
@@ -230,9 +233,6 @@ pub struct Rule {
     #[serde(with = "duration_serde")]
     pub duration: Duration,
 
-    #[serde(skip)]
-    pub was_rollup: bool,
-
     /// if true, this rule can match kumomta internally generated
     /// Response messages, otherwise, the rule will skip testing
     /// against those.
@@ -249,11 +249,36 @@ impl Rule {
             .iter()
             .any(|r| r.is_match(response).unwrap_or(false))
     }
+}
 
-    pub fn clone_and_set_rollup(&self) -> Self {
-        let mut result = self.clone();
-        result.was_rollup = true;
-        result
+/// Which kind of shaping block a [`Rule`] was reached through while
+/// matching one record.
+#[cfg(feature = "lua")]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub enum MatchScope {
+    /// The `default` block or a site-name block, applying across the whole
+    /// site_name rollup.
+    Rollup,
+    /// A specific domain block.
+    Domain,
+    /// A provider block, named by the provider.
+    Provider(String),
+}
+
+/// Pairs a [`Rule`] with the [`MatchScope`] it was found in while matching.
+#[cfg(feature = "lua")]
+#[derive(Debug, Clone)]
+pub struct MatchedRule {
+    pub rule: Rule,
+    pub scope: MatchScope,
+}
+
+#[cfg(feature = "lua")]
+impl MatchedRule {
+    /// Writes a hash of the rule and its [`MatchScope`] together.
+    pub fn hash_into<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        self.rule.hash(hasher);
+        self.scope.hash(hasher);
     }
 }
 
@@ -341,7 +366,7 @@ impl ShapingInner {
         params
     }
 
-    pub async fn match_rules(&self, record: &JsonLogRecord) -> anyhow::Result<Vec<Rule>> {
+    pub async fn match_rules(&self, record: &JsonLogRecord) -> anyhow::Result<Vec<MatchedRule>> {
         use rfc5321::parser::ForwardPath;
         // Extract the domain from the recipient.
         let recipient = ForwardPath::try_from(
@@ -391,7 +416,7 @@ impl ShapingInner {
         record: &JsonLogRecord,
         domain: &str,
         site_name: &str,
-    ) -> Vec<Rule> {
+    ) -> Vec<MatchedRule> {
         let mut result = vec![];
         let response = record.response.to_single_line();
         tracing::trace!("Consider rules for {response}");
@@ -408,7 +433,10 @@ impl ShapingInner {
                     // true, you should avoid using `default` for
                     // automation.  Honestly, it's best to avoid
                     // using `default` for automation.
-                    result.push(rule.clone_and_set_rollup());
+                    result.push(MatchedRule {
+                        rule: rule.clone(),
+                        scope: MatchScope::Rollup,
+                    });
                 }
             }
         }
@@ -421,7 +449,10 @@ impl ShapingInner {
                         prov.provider_name
                     );
                     if rule.matches(is_internal, &response) {
-                        result.push(rule.clone());
+                        result.push(MatchedRule {
+                            rule: rule.clone(),
+                            scope: MatchScope::Provider(prov.provider_name.clone()),
+                        });
                     }
                 }
             }
@@ -432,7 +463,10 @@ impl ShapingInner {
             for rule in &by_site.automation {
                 tracing::trace!("Consider \"{site_name}\" rule {rule:?} for {response}");
                 if rule.matches(is_internal, &response) {
-                    result.push(rule.clone_and_set_rollup());
+                    result.push(MatchedRule {
+                        rule: rule.clone(),
+                        scope: MatchScope::Rollup,
+                    });
                 }
             }
         }
@@ -442,7 +476,10 @@ impl ShapingInner {
             for rule in &by_domain.automation {
                 tracing::trace!("Consider \"{domain}\" rule {rule:?} for {response}");
                 if rule.matches(is_internal, &response) {
-                    result.push(rule.clone());
+                    result.push(MatchedRule {
+                        rule: rule.clone(),
+                        scope: MatchScope::Domain,
+                    });
                 }
             }
         }
@@ -514,6 +551,25 @@ impl Collector {
     }
 }
 
+/// Reject a `SetProviderConfig` action found outside a provider block.
+/// The override it generates is attached to the provider that matched the
+/// rule, and a rule outside a provider block never matches one.
+#[cfg(feature = "lua")]
+fn reject_provider_only_actions(automation: &[Rule], scope: &str, collector: &mut Collector) {
+    for rule in automation {
+        if rule
+            .action
+            .iter()
+            .any(|action| matches!(action, Action::SetProviderConfig(_)))
+        {
+            collector.push(
+                CheckLevel::Error,
+                format!("SetProviderConfig is only valid within a provider block, but was used in {scope}"),
+            );
+        }
+    }
+}
+
 #[cfg(feature = "lua")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde_as]
@@ -577,7 +633,7 @@ impl Shaping {
 
                 async fn http_get(url: &str, timeout: Duration) -> anyhow::Result<String> {
                     tokio::time::timeout(timeout, async {
-                        let response = reqwest::Client::builder()
+                        let response = kumo_http_client::builder()
                             .timeout(timeout)
                             .connect_timeout(timeout)
                             .read_timeout(timeout)
@@ -701,6 +757,11 @@ impl Shaping {
             if let Some(mut partial) = item.default.take() {
                 let domain = "default";
                 partial.domain_name.replace(domain.to_string());
+                reject_provider_only_actions(
+                    &partial.automation,
+                    "the default block",
+                    &mut collector,
+                );
                 match by_domain.get_mut(domain) {
                     Some(existing) => {
                         existing.merge_from(partial);
@@ -713,6 +774,11 @@ impl Shaping {
 
             for (domain, mut partial) in item.domains {
                 partial.domain_name.replace(domain.clone());
+                reject_provider_only_actions(
+                    &partial.automation,
+                    &format!("domain '{domain}'"),
+                    &mut collector,
+                );
 
                 if let Ok(name) = fully_qualify(&domain) {
                     if name.num_labels() == 1 {
@@ -745,6 +811,11 @@ impl Shaping {
                     let mx = match mx.get(&domain) {
                         Some(Ok(mx)) => mx,
                         Some(Err(err)) => {
+                            tracing::debug!(
+                                target: "shaping_load",
+                                %domain,
+                                "dropping domain from shaping: MX resolve failed: {err:#}"
+                            );
                             collector.push(
                                 options.dns_fail,
                                 format!(
@@ -755,6 +826,11 @@ impl Shaping {
                             continue;
                         }
                         None => {
+                            tracing::debug!(
+                                target: "shaping_load",
+                                %domain,
+                                "dropping domain from shaping: MX was not resolved"
+                            );
                             collector.push(
                                 options.dns_fail,
                                 format!(
@@ -775,6 +851,13 @@ impl Shaping {
                         );
                         continue;
                     }
+
+                    tracing::trace!(
+                        target: "shaping_load",
+                        %domain,
+                        site_name = %mx.site_name,
+                        "domain resolved to site_name"
+                    );
 
                     site_aliases
                         .entry(mx.site_name.to_string())
@@ -883,16 +966,23 @@ impl Shaping {
             ctx.update(provider);
             prov.hash_into(&mut ctx);
         }
-        ctx.update("warnings");
-        for warn in &collector.warnings {
-            ctx.update(warn);
-        }
-        ctx.update("errors");
-        for err in &collector.errors {
-            ctx.update(err);
-        }
+        // collector.warnings and collector.errors are deliberately left out of
+        // the hash: we want hash() to identify the configuration, not this
+        // particular load of it. Some diagnostic text includes details such as
+        // elapsed query time that vary between otherwise-identical loads.
         let hash = ctx.finalize();
         let hash = data_encoding::HEXLOWER.encode(&hash);
+
+        tracing::debug!(
+            target: "shaping_load",
+            %hash,
+            sites = by_site.len(),
+            domains = by_domain.len(),
+            providers = by_provider.len(),
+            warnings = collector.warnings.len(),
+            errors = collector.errors.len(),
+            "merged shaping config"
+        );
 
         Ok(Self {
             inner: Arc::new(ShapingInner {
@@ -937,7 +1027,7 @@ impl Shaping {
         &self.inner.warnings
     }
 
-    pub async fn match_rules(&self, record: &JsonLogRecord) -> anyhow::Result<Vec<Rule>> {
+    pub async fn match_rules(&self, record: &JsonLogRecord) -> anyhow::Result<Vec<MatchedRule>> {
         self.inner.match_rules(record).await
     }
 
@@ -1001,8 +1091,10 @@ impl LuaUserData for Shaping {
             let record: JsonLogRecord = lua.from_value(record)?;
             let rules = this.match_rules(&record).await.map_err(any_err)?;
             let mut result = vec![];
-            for rule in rules {
-                result.push(lua.to_value(&rule)?);
+            for matched in rules {
+                // Only the rule, in its original shape, crosses into lua. The
+                // match-time scope stays internal to Rust.
+                result.push(lua.to_value(&matched.rule)?);
             }
             Ok(result)
         });
@@ -1562,6 +1654,62 @@ mod test {
     }
 
     #[tokio::test]
+    async fn hash_excludes_diagnostics() {
+        let content = r#"
+["example.com"]
+mx_rollup = false
+connection_limit = 5
+"#;
+        let mut file = NamedTempFile::with_prefix("shaping").unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        let path = file.path().to_str().unwrap().to_string();
+
+        // skip_remote records a warning for a remote source without fetching
+        // it, giving a warning whose presence is independent of the merged
+        // content. This isolates the warning from the by_site/by_domain/
+        // by_provider data the hash is computed over.
+        let options = ShapingMergeOptions {
+            skip_remote: true,
+            ..ShapingMergeOptions::default()
+        };
+
+        let without_warning = Shaping::merge_files(std::slice::from_ref(&path), &options)
+            .await
+            .unwrap();
+        let with_warning = Shaping::merge_files(
+            &[
+                path.clone(),
+                "https://example.invalid/shaping.toml".to_string(),
+            ],
+            &options,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            without_warning.get_warnings().is_empty(),
+            "the content-only load should record no warnings"
+        );
+        assert!(
+            !with_warning.get_warnings().is_empty(),
+            "the skipped remote source should record a warning"
+        );
+        // Identical merged content with and without a warning must hash the
+        // same: the hash covers configuration only.
+        k9::assert_equal!(without_warning.hash(), with_warning.hash());
+
+        // A real content change must still change the hash.
+        let changed = content.replace("connection_limit = 5", "connection_limit = 6");
+        let mut changed_file = NamedTempFile::with_prefix("shaping").unwrap();
+        changed_file.write_all(changed.as_bytes()).unwrap();
+        let changed_path = changed_file.path().to_str().unwrap().to_string();
+        let changed = Shaping::merge_files(&[changed_path], &options)
+            .await
+            .unwrap();
+        assert_ne!(without_warning.hash(), changed.hash());
+    }
+
+    #[tokio::test]
     async fn test_merge_additional() {
         let shaping = make_shaping_configs(&[
             r#"
@@ -1648,6 +1796,43 @@ enable_tls = "Required"
     }
 
     #[tokio::test]
+    async fn test_set_provider_config_rejected_outside_provider() {
+        // SetProviderConfig attaches its override to the matched provider.
+        let shaping = make_shaping_configs(&[r#"
+["example.com"]
+mx_rollup = false
+
+[["example.com".automation]]
+regex = "x"
+action = {SetProviderConfig={name="connection_limit", value=3}}
+duration = "1hr"
+"#])
+        .await;
+
+        k9::assert_equal!(
+            shaping.get_errors(),
+            ["SetProviderConfig is only valid within a provider block, but was used in domain 'example.com'".to_string()]
+                .as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_provider_config_accepted_in_provider() {
+        let shaping = make_shaping_configs(&[r#"
+[provider."acme"]
+match=[{DomainSuffix=".acme"}]
+
+[[provider."acme".automation]]
+regex = "x"
+action = {SetProviderConfig={name="connection_limit", value=3}}
+duration = "1hr"
+"#])
+        .await;
+
+        k9::assert_equal!(shaping.get_errors(), ([] as [String; 0]).as_slice());
+    }
+
+    #[tokio::test]
     async fn test_provider() {
         let shaping = make_shaping_configs(&[r#"
 [provider."Office 365"]
@@ -1724,6 +1909,19 @@ regex="fake_rollup"
 action = {SetConfig={name="connection_limit", value=2}}
 duration = "1hr"
 
+["((a|b).x|c.y).targets.test"]
+_treat_domain_name_as_site_name = true
+connection_limit = 11
+
+[["((a|b).x|c.y).targets.test".automation]]
+regex="nested_rollup"
+action = {SetConfig={name="connection_limit", value=3}}
+duration = "1hr"
+
+["((a|c).x|b.y).targets.test"]
+_treat_domain_name_as_site_name = true
+connection_limit = 22
+
 ["woot.provider"]
 mx_rollup = false
 
@@ -1788,7 +1986,7 @@ match_internal = true
             .await
             .unwrap();
         k9::assert_equal!(
-            matches[0].regex[0].to_string(),
+            matches[0].rule.regex[0].to_string(),
             "default",
             "matches against default automation rule"
         );
@@ -1812,7 +2010,7 @@ match_internal = true
             .await
             .unwrap();
         k9::assert_equal!(
-            matches[0].regex[0].to_string(),
+            matches[0].rule.regex[0].to_string(),
             "woot_domain",
             "matches against domain rule with mx_rollup=false"
         );
@@ -1822,19 +2020,54 @@ match_internal = true
             .await
             .unwrap();
         k9::assert_equal!(
-            matches[0].regex[0].to_string(),
+            matches[0].rule.regex[0].to_string(),
             "fake_rollup",
             "matches against domain rule with mx_rollup=true"
         );
+
+        let nested_a = "((a|b).x|c.y).targets.test";
+        let nested_b = "((a|c).x|b.y).targets.test";
+        for (site, expected) in [(nested_a, 11), (nested_b, 22)] {
+            let config = shaping
+                .get_egress_path_config("example.test", "unspecified", site)
+                .await
+                .finish()
+                .unwrap();
+            assert_eq!(config.params.connection_limit.limit, expected);
+        }
+        let matches = shaping
+            .match_rules(&make_record(
+                "nested_rollup",
+                "user@example.test",
+                &format!("unspecified->{nested_a}@smtp_client"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].rule.regex[0].to_string(), "nested_rollup");
+        assert!(shaping
+            .match_rules(&make_record(
+                "nested_rollup",
+                "user@example.test",
+                &format!("unspecified->{nested_b}@smtp_client")
+            ))
+            .await
+            .unwrap()
+            .is_empty());
 
         let matches = shaping
             .match_rules(&make_record("provider", "user@woot.provider", "dummy_site"))
             .await
             .unwrap();
         k9::assert_equal!(
-            matches[0].regex[0].to_string(),
+            matches[0].rule.regex[0].to_string(),
             "provider",
             "matches against provider rule"
+        );
+        k9::assert_equal!(
+            matches[0].scope,
+            MatchScope::Provider("provider".to_string()),
+            "provider rule's scope names the matched provider"
         );
 
         let matches = shaping
@@ -1846,7 +2079,7 @@ match_internal = true
             .await
             .unwrap();
         k9::assert_equal!(
-            matches[0].regex[0].to_string(),
+            matches[0].rule.regex[0].to_string(),
             "provider",
             "internal response matches against provider rule"
         );
@@ -1854,8 +2087,7 @@ match_internal = true
 
     #[tokio::test]
     async fn test_defaults() {
-        let shaping = make_shaping_configs(&[
-            r#"
+        let shaping = make_shaping_configs(&[r#"
 ["default"]
 connection_limit = 10
 max_connection_rate = "100/min"
@@ -1880,11 +2112,6 @@ action = [
         {SetConfig={name="connection_limit", value=1}}
 ]
 duration = "90m"
-
-[["default".automation]]
-regex="KumoMTA internal: failed to connect to any candidate hosts: All failures are related to OpportunisticInsecure STARTTLS. Consider setting enable_tls=Disabled for this site"
-action = {SetConfig={name="enable_tls", value="Disabled"}}
-duration = "30 days"
 
 ["gmail.com"]
 max_deliveries_per_connection = 50
@@ -1924,8 +2151,7 @@ connection_limit = 3
 
 ["example.com".sources."my source name"]
 connection_limit = 5
-        "#,
-        ])
+        "#])
         .await;
 
         let default = shaping
@@ -1941,6 +2167,7 @@ MergedEntry {
         connection_limit: 10,
         additional_connection_limits: {},
         enable_tls: Opportunistic,
+        tls_mode: StartTls,
         enable_mta_sts: true,
         enable_dane: false,
         enable_pipelining: true,
@@ -1991,6 +2218,8 @@ MergedEntry {
         },
         skip_hosts: {},
         ip_lookup_strategy: Ipv4AndIpv6,
+        max_mx_plan_size: 50,
+        max_mx_addresses_per_host: 10,
         ehlo_domain: None,
         aggressive_connection_opening: false,
         refresh_interval: 60s,
@@ -2053,30 +2282,6 @@ MergedEntry {
             ],
             trigger: Immediate,
             duration: 5400s,
-            was_rollup: false,
-            match_internal: false,
-        },
-        Rule {
-            regex: [
-                Regex(
-                    KumoMTA internal: failed to connect to any candidate hosts: All failures are related to OpportunisticInsecure STARTTLS. Consider setting enable_tls=Disabled for this site,
-                ),
-            ],
-            action: [
-                SetConfig(
-                    EgressPathConfigValue {
-                        name: "enable_tls",
-                        value: HashableTomlValue {
-                            value: String(
-                                "Disabled",
-                            ),
-                        },
-                    },
-                ),
-            ],
-            trigger: Immediate,
-            duration: 2592000s,
-            was_rollup: false,
             match_internal: false,
         },
     ],
@@ -2097,6 +2302,7 @@ MergedEntry {
         connection_limit: 3,
         additional_connection_limits: {},
         enable_tls: Opportunistic,
+        tls_mode: StartTls,
         enable_mta_sts: true,
         enable_dane: false,
         enable_pipelining: true,
@@ -2147,6 +2353,8 @@ MergedEntry {
         },
         skip_hosts: {},
         ip_lookup_strategy: Ipv4AndIpv6,
+        max_mx_plan_size: 50,
+        max_mx_addresses_per_host: 10,
         ehlo_domain: None,
         aggressive_connection_opening: false,
         refresh_interval: 60s,
@@ -2170,6 +2378,7 @@ MergedEntry {
             connection_limit: 5,
             additional_connection_limits: {},
             enable_tls: Opportunistic,
+            tls_mode: StartTls,
             enable_mta_sts: true,
             enable_dane: false,
             enable_pipelining: true,
@@ -2216,6 +2425,8 @@ MergedEntry {
             },
             skip_hosts: {},
             ip_lookup_strategy: Ipv4AndIpv6,
+            max_mx_plan_size: 50,
+            max_mx_addresses_per_host: 10,
             ehlo_domain: None,
             aggressive_connection_opening: false,
             refresh_interval: 60s,
@@ -2278,30 +2489,6 @@ MergedEntry {
             ],
             trigger: Immediate,
             duration: 5400s,
-            was_rollup: false,
-            match_internal: false,
-        },
-        Rule {
-            regex: [
-                Regex(
-                    KumoMTA internal: failed to connect to any candidate hosts: All failures are related to OpportunisticInsecure STARTTLS. Consider setting enable_tls=Disabled for this site,
-                ),
-            ],
-            action: [
-                SetConfig(
-                    EgressPathConfigValue {
-                        name: "enable_tls",
-                        value: HashableTomlValue {
-                            value: String(
-                                "Disabled",
-                            ),
-                        },
-                    },
-                ),
-            ],
-            trigger: Immediate,
-            duration: 2592000s,
-            was_rollup: false,
             match_internal: false,
         },
     ],
@@ -2328,6 +2515,7 @@ MergedEntry {
         connection_limit: 10,
         additional_connection_limits: {},
         enable_tls: Opportunistic,
+        tls_mode: StartTls,
         enable_mta_sts: true,
         enable_dane: false,
         enable_pipelining: true,
@@ -2378,6 +2566,8 @@ MergedEntry {
         },
         skip_hosts: {},
         ip_lookup_strategy: Ipv4AndIpv6,
+        max_mx_plan_size: 50,
+        max_mx_addresses_per_host: 10,
         ehlo_domain: None,
         aggressive_connection_opening: false,
         refresh_interval: 60s,
@@ -2440,30 +2630,6 @@ MergedEntry {
             ],
             trigger: Immediate,
             duration: 5400s,
-            was_rollup: false,
-            match_internal: false,
-        },
-        Rule {
-            regex: [
-                Regex(
-                    KumoMTA internal: failed to connect to any candidate hosts: All failures are related to OpportunisticInsecure STARTTLS. Consider setting enable_tls=Disabled for this site,
-                ),
-            ],
-            action: [
-                SetConfig(
-                    EgressPathConfigValue {
-                        name: "enable_tls",
-                        value: HashableTomlValue {
-                            value: String(
-                                "Disabled",
-                            ),
-                        },
-                    },
-                ),
-            ],
-            trigger: Immediate,
-            duration: 2592000s,
-            was_rollup: false,
             match_internal: false,
         },
         Rule {
@@ -2477,7 +2643,6 @@ MergedEntry {
             ],
             trigger: Immediate,
             duration: 7200s,
-            was_rollup: false,
             match_internal: false,
         },
     ],

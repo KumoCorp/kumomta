@@ -1,6 +1,6 @@
 use crate::kumod::{generate_message_text, DaemonWithTsa, MailGenParams};
-use chrono::Utc;
 use kumo_api_types::SuspendReadyQueueV1ListEntry;
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::RecordType::{Delivery, TransientFailure};
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ DeliverySummary {
     assert_eq!(status[0].name, "unspecified->localhost@smtp_client");
     let reason = &status[0].reason;
     assert!(reason.contains("you said"), "{reason}");
-    let remaining = status[0].expires - Utc::now();
+    let remaining = status[0].expires.signed_duration_since(DateTime::now());
     assert!(
         remaining.num_minutes() > 50,
         "expiration should be about an hour remaining, {remaining:?}"

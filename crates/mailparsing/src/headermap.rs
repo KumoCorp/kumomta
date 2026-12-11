@@ -3,7 +3,8 @@ use crate::{
     MimeParameters, Result, SharedString,
 };
 use bstr::BString;
-use chrono::{DateTime, FixedOffset, TimeZone};
+use chrono::{FixedOffset, TimeZone};
+use kumo_chrono_helper::DateTime;
 use pastey::paste;
 
 /// Represents an ordered list of headers.
@@ -60,7 +61,7 @@ where
     <T as TimeZone>::Offset: std::fmt::Display,
 {
     fn encode_value(&self) -> SharedString<'static> {
-        (*self).to_rfc2822().into()
+        crate::format_rfc2822_date(self.clone()).into()
     }
 }
 
@@ -210,7 +211,7 @@ impl<'a> HeaderMap<'a> {
         MimeParameters,
         as_content_transfer_encoding
     );
-    accessor!(mime_version, "Mime-Version", BString, as_unstructured);
+    accessor!(mime_version, "MIME-Version", BString, as_unstructured);
     accessor!(
         content_disposition,
         "Content-Disposition",

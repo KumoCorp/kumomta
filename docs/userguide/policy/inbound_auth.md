@@ -77,6 +77,16 @@ kumo.on('smtp_server_auth_plain', function(authz, authc, password)
 end)
 ```
 
+## AUTH LOGIN
+
+{{since('dev')}}
+
+KumoMTA uses `AUTH PLAIN` by default. `AUTH LOGIN` is a legacy mechanism and
+should be avoided. It is enabled by listing it in the listener's
+[smtp_auth_mechanisms](../../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms.md),
+and is validated by the same `smtp_server_auth_plain` event. See
+[AUTH LOGIN](../../reference/events/smtp_server_auth_plain.md#auth-login).
+
 ## Enhancing Tenant Security Through SMTP Authentication
 
 When using SMTP authentication a certain amount of trust is put in the injecting client, and there are ways this can be abused.

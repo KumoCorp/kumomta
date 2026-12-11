@@ -1,7 +1,6 @@
 #![cfg(test)]
 
 use crate::{verify_email_with_resolver, DkimPrivateKey, ParsedEmail, SignerBuilder};
-use chrono::TimeZone;
 use dns_resolver::{Resolver, TestResolver};
 use mailparsing::AuthenticationResult;
 
@@ -20,7 +19,8 @@ pub(crate) fn load_rsa_key() -> DkimPrivateKey {
 
 fn sign(domain: &str, raw_email: &str) -> String {
     let email = ParsedEmail::parse(raw_email).unwrap();
-    let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+    let time =
+        kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1).unwrap();
 
     let signer = SignerBuilder::new()
         .with_signed_headers(["From", "Subject"])
@@ -68,7 +68,9 @@ async fn verify(resolver: &dyn Resolver, raw_email: &str) -> Vec<AuthenticationR
 async fn test_roundtrip() {
     let resolver = TestResolver::default()
         .with_txt("2022._domainkey.cloudflare.com", TEST_ZONE)
-        .with_txt("2022._domainkey.not.cloudflare.com", TEST_ZONE);
+        .unwrap()
+        .with_txt("2022._domainkey.not.cloudflare.com", TEST_ZONE)
+        .unwrap();
     let from_domain = "cloudflare.com";
 
     {

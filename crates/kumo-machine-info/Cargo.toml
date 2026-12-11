@@ -8,8 +8,9 @@ anyhow.workspace = true
 chrono.workspace = true
 gethostname.workspace = true
 in-container.workspace = true
-libc.workspace = true
-mac_address.workspace = true
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
+kumo-http-client = {path="../kumo-http-client"}
+kumo-mac-address = {path="../kumo-mac-address"}
 machine-uid.workspace = true
 num_cpus.workspace = true
 reqwest.workspace = true
@@ -22,3 +23,6 @@ tokio.workspace = true
 [dev-dependencies]
 mockito.workspace = true
 tokio = { workspace=true, features = ["full"] }
+
+[lints]
+workspace = true

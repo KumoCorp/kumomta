@@ -1,7 +1,6 @@
-use chrono::TimeZone;
+use kumo_chrono_helper::Instant;
 use kumo_dkim::canonicalization::Type;
 use kumo_dkim::{DkimPrivateKey, ParsedEmail, SignerBuilder};
-use std::time::Instant;
 
 fn email_text() -> String {
     r#"Subject: subject
@@ -57,7 +56,9 @@ fn main() {
     for canon in [Type::Simple, Type::Relaxed] {
         let data = std::fs::read("./crates/dkim/test/keys/2022.private").unwrap();
         let pkey = openssl::rsa::Rsa::private_key_from_pem(&data).unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
@@ -78,7 +79,7 @@ fn main() {
         }
         println!(
             "openssl {canon:?}: Did {num_iters} iters in {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 }

@@ -147,7 +147,8 @@ mod tests {
             .with_txt(
                 "dkim._domainkey.cloudflare.com",
                 "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6gmVDBSBJ0l1/33uAF0gwIsrjQV6nnYjL9DMX6+ez4NNJ2um0InYy128Rd+OlIhmdSld6g3tj3O6R+BwsYsQgU8RWE8VJaRybvPw2P3Asgms4uPrFWHSFiWMPH0P9i/oPwnUO9jZKHiz4+MzFC3bG8BacX7YIxCuWnDU8XNmNsRaLmrv9CHX4/3GHyoHSmDA1ETtyz9JHRCOC8ho8C7b4f2Auwedlau9Lid9LGBhozhgRFhrFwFMe93y34MO1clPbY6HwxpudKWBkMQCTlmXVRnkKxHlJ+fYCyC2jjpCIbGWj2oLxBtFOASWMESR4biW0ph2bsZXslcUSPMTVTkFxQIDAQAB".to_owned(),
-            );
+            )
+.unwrap();
 
         retrieve_public_keys(&resolver, "cloudflare.com", "dkim")
             .await
@@ -156,10 +157,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_retrieve_public_key_incompatible_version() {
-        let resolver = TestResolver::default().with_txt(
-            "dkim._domainkey.cloudflare.com",
-            "v=DKIM6; p=key".to_owned(),
-        );
+        let resolver = TestResolver::default()
+            .with_txt(
+                "dkim._domainkey.cloudflare.com",
+                "v=DKIM6; p=key".to_owned(),
+            )
+            .unwrap();
 
         let key = retrieve_public_keys(&resolver, "cloudflare.com", "dkim")
             .await
@@ -169,10 +172,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_retrieve_public_key_inappropriate_key_algorithm() {
-        let resolver = TestResolver::default().with_txt(
-            "dkim._domainkey.cloudflare.com",
-            "v=DKIM1; p=key; k=foo".to_owned(),
-        );
+        let resolver = TestResolver::default()
+            .with_txt(
+                "dkim._domainkey.cloudflare.com",
+                "v=DKIM1; p=key; k=foo".to_owned(),
+            )
+            .unwrap();
 
         let key = retrieve_public_keys(&resolver, "cloudflare.com", "dkim")
             .await
