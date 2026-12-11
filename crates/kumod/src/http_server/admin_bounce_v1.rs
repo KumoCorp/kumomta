@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use config::get_or_create_sub_module;
 use kumo_api_types::{BounceV1CancelRequest, BounceV1ListEntry, BounceV1Request, BounceV1Response};
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{Instant, SaturatingSum};
 use kumo_server_common::http_server::AppError;
 use kumo_server_runtime::rt_spawn;
 use message::message::QueueNameComponents;
@@ -60,7 +60,7 @@ impl AdminBounceEntry {
             .into_iter()
             .filter_map(|entry| {
                 let bounced = entry.bounced.lock().clone();
-                let total_bounced = bounced.values().sum();
+                let total_bounced = bounced.values().copied().saturating_sum();
                 entry
                     .expires
                     .checked_duration_since(now)

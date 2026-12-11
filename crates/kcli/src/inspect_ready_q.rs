@@ -1,6 +1,7 @@
 use clap::Parser;
 use kumo_api_client::KumoApiClient;
 use kumo_api_types::{DispatcherPhase, InspectReadyQV1Request, InspectReadyQV1Response};
+use kumo_chrono_helper::duration_mul_f64;
 use num_format::{Locale, ToFormattedString};
 use reqwest::Url;
 use std::io::Write;
@@ -232,7 +233,7 @@ fn render_dispatchers(
         .max()
         .unwrap_or(0);
 
-    let stalled_threshold = threshold.mul_f64(0.75);
+    let stalled_threshold = duration_mul_f64(threshold, 0.75)?;
     let rows: Vec<Vec<String>> = dispatchers
         .iter()
         .map(|d| {

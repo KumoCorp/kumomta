@@ -1,5 +1,6 @@
 use config::{any_err, get_or_create_sub_module};
 use dashmap::DashMap;
+use kumo_chrono_helper::duration_from_secs_f64;
 use mlua::prelude::*;
 use mlua::{Lua, UserDataMethods};
 use mod_memoize::CacheValue;
@@ -148,7 +149,10 @@ impl LuaUserData for QueueHandle {
                 this.get_sender()
                     .await
                     .ok_or_else(|| LuaError::external("cannot send to closed channel"))?
-                    .send_timeout(value, Duration::from_secs_f32(timeout_seconds))
+                    .send_timeout(
+                        value,
+                        duration_from_secs_f64(f64::from(timeout_seconds)).map_err(any_err)?,
+                    )
                     .await
                     .map_err(any_err)?;
                 Ok(())

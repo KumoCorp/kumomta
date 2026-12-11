@@ -29,7 +29,7 @@ use dashmap::DashMap;
 use kumo_api_types::egress_path::{
     ConfigRefreshStrategy, EgressPathConfig, MemoryReductionPolicy, WakeupStrategy,
 };
-use kumo_chrono_helper::{DateTime, Instant};
+use kumo_chrono_helper::{duration_from_secs_f64, DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use kumo_server_common::hashable_weak::HashableWeak;
@@ -591,7 +591,9 @@ impl ReadyQueueManager {
                 if let Some(remaining) = earliest_remaining {
                     let jitter_range = (remaining.as_secs_f32() * 0.1).max(0.5);
                     let jitter = rand::random::<f32>() * jitter_range;
-                    let wake_in = remaining + Duration::from_secs_f32(jitter);
+                    let jitter = duration_from_secs_f64(f64::from(jitter))
+                        .expect("jitter is the product of finite non-negative values");
+                    let wake_in = remaining.saturating_add(jitter);
                     let watchdog_wake = Instant::now().saturating_add(wake_in);
                     if watchdog_wake < age_out_time {
                         age_out_time = watchdog_wake;

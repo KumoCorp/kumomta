@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 kumo-server-memory = {path="../kumo-server-memory"}
 kumo-prometheus = {path="../kumo-prometheus"}
 linkme.workspace = true

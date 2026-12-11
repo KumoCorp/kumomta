@@ -79,9 +79,8 @@ impl DateTime<Utc> {
     /// Returns this date and time minus `duration`, clamped as
     /// [`Self::saturating_add_signed`] clamps.
     pub fn saturating_sub(self, duration: Duration) -> Self {
-        self.saturating_add_signed(
-            -TimeDelta::from_std(duration.min(FAR_FUTURE)).unwrap_or(FAR_FUTURE_DELTA),
-        )
+        let delta = TimeDelta::from_std(duration.min(FAR_FUTURE)).unwrap_or(FAR_FUTURE_DELTA);
+        self.checked_sub_signed(delta).unwrap_or(Self::MIN_UTC)
     }
 
     /// Returns the date and time `secs` seconds after the Unix epoch, or

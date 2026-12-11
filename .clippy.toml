@@ -30,6 +30,28 @@ disallowed-methods = [
   # The path does not resolve inside kumo-chrono-helper itself, which names
   # the type as `crate::DateTime`; allow-invalid covers that crate.
   { path = "kumo_chrono_helper::DateTime::naive_utc", reason = "returns a chrono::NaiveDateTime, whose + and - panic on overflow", allow-invalid = true },
+  # Summing Durations panics on overflow in every build; summing integers
+  # panics in debug builds and wraps silently in release builds.
+  { path = "std::iter::Iterator::sum", reason = "panics or wraps on overflow; use kumo_chrono_helper::SaturatingSum::saturating_sum" },
+  { path = "std::iter::Iterator::product", reason = "panics or wraps on overflow; fold with checked/saturating arithmetic" },
+  { path = "std::time::Duration::from_secs_f32", reason = "panics on negative, NaN or overflowing input; use kumo_chrono_helper::duration_from_secs_f64" },
+  { path = "std::time::Duration::from_secs_f64", reason = "panics on negative, NaN or overflowing input; use kumo_chrono_helper::duration_from_secs_f64" },
+  { path = "std::time::Duration::mul_f32", reason = "panics on negative, NaN or overflowing results; use kumo_chrono_helper::duration_mul_f64" },
+  { path = "std::time::Duration::mul_f64", reason = "panics on negative, NaN or overflowing results; use kumo_chrono_helper::duration_mul_f64" },
+  { path = "std::time::Duration::div_f32", reason = "panics on negative, NaN or overflowing results; use kumo_chrono_helper::duration_mul_f64" },
+  { path = "std::time::Duration::div_f64", reason = "panics on negative, NaN or overflowing results; use kumo_chrono_helper::duration_mul_f64" },
+  { path = "std::time::Duration::new", reason = "panics on overflow; use Duration::from_secs plus Duration::from_nanos with saturating_add" },
+  { path = "std::time::Duration::from_mins", reason = "panics on overflow; use Duration::from_secs with saturating arithmetic" },
+  { path = "std::time::Duration::from_hours", reason = "panics on overflow; use Duration::from_secs with saturating arithmetic" },
+]
+
+# Integer overflow is out of scope for clippy::arithmetic_side_effects here; the
+# lint is enabled to catch the panicking operators on Duration and
+# chrono::TimeDelta.
+arithmetic-side-effects-allowed = [
+  "u8", "u16", "u32", "u64", "u128", "usize",
+  "i8", "i16", "i32", "i64", "i128", "isize",
+  "f32", "f64",
 ]
 
 disallowed-types = [

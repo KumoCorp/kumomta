@@ -2,13 +2,12 @@ use chrono::format::StrftimeItems;
 use chrono::{LocalResult, Utc};
 use config::{any_err, get_or_create_module, get_or_create_sub_module};
 use humantime::format_duration;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{duration_from_secs_f64, DateTime};
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::HistogramTimer;
 use mlua::{
     FromLua, IntoLua, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef,
 };
-use tokio::time::Duration;
 
 declare_metric! {
 /// How many seconds something user-defined took to run in your lua policy.
@@ -92,7 +91,7 @@ impl UserData for Timer {
 }
 
 async fn sleep(_lua: Lua, seconds: f64) -> mlua::Result<()> {
-    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    tokio::time::sleep(duration_from_secs_f64(seconds).map_err(any_err)?).await;
     Ok(())
 }
 
@@ -254,7 +253,7 @@ impl TimeDelta {
             mlua::Value::Integer(seconds) => chrono::TimeDelta::try_seconds(seconds)
                 .ok_or_else(|| mlua::Error::external("seconds out of range"))?,
             mlua::Value::Number(n) => {
-                let d = Duration::from_secs_f64(n);
+                let d = duration_from_secs_f64(n).map_err(any_err)?;
                 chrono::TimeDelta::from_std(d).map_err(any_err)?
             }
             mlua::Value::String(s) => {

@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 mod datetime;
@@ -44,6 +45,80 @@ pub fn days(days: i64) -> anyhow::Result<chrono::Duration> {
 /// delays overflow the clock on some platforms (100 years does on FreeBSD, 1000
 /// years on macOS). Tokio clamps its sleeps to the same bound.
 pub const FAR_FUTURE: Duration = Duration::from_secs(86400 * 365 * 30);
+
+/// Converts a number of seconds to a `Duration`, clamping a value too large
+/// to represent to `Duration::MAX`. Returns an error for a negative or NaN
+/// value.
+pub fn duration_from_secs_f64(secs: f64) -> anyhow::Result<Duration> {
+    if secs.is_nan() {
+        anyhow::bail!("duration of NaN seconds is invalid");
+    }
+    if secs < 0.0 {
+        anyhow::bail!("duration of {secs} seconds is invalid because it is negative");
+    }
+    Ok(Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX))
+}
+
+/// Returns `duration` scaled by `factor`, clamped to `Duration::MAX`.
+/// Returns an error for a negative or NaN `factor`.
+pub fn duration_mul_f64(duration: Duration, factor: f64) -> anyhow::Result<Duration> {
+    duration_from_secs_f64(duration.as_secs_f64() * factor)
+}
+
+/// Returns `duration` divided by `divisor`, rounded down to the nanosecond.
+pub fn duration_div(duration: Duration, divisor: NonZeroU64) -> Duration {
+    let nanos = duration.as_nanos() / u128::from(divisor.get());
+    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+    let subsec_nanos = (nanos % 1_000_000_000) as u64;
+    Duration::from_secs(secs).saturating_add(Duration::from_nanos(subsec_nanos))
+}
+
+/// Addition that cannot panic or wrap: it saturates at the minimum and
+/// maximum of the type instead.
+pub trait SaturatingAdd: Default {
+    fn add_saturating(self, rhs: Self) -> Self;
+}
+
+macro_rules! saturating_add_inherent {
+    ($($t:ty),*) => {
+        $(
+            impl SaturatingAdd for $t {
+                fn add_saturating(self, rhs: Self) -> Self {
+                    self.saturating_add(rhs)
+                }
+            }
+        )*
+    };
+}
+
+saturating_add_inherent!(Duration, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+
+// IEEE 754 arithmetic clamps float overflow to infinity, so plain `+` is
+// already saturating.
+impl SaturatingAdd for f32 {
+    fn add_saturating(self, rhs: Self) -> Self {
+        self + rhs
+    }
+}
+
+impl SaturatingAdd for f64 {
+    fn add_saturating(self, rhs: Self) -> Self {
+        self + rhs
+    }
+}
+
+/// Sums an iterator without the overflow panic of `Iterator::sum`.
+pub trait SaturatingSum: Iterator {
+    fn saturating_sum(self) -> Self::Item
+    where
+        Self: Sized,
+        Self::Item: SaturatingAdd,
+    {
+        self.fold(Self::Item::default(), SaturatingAdd::add_saturating)
+    }
+}
+
+impl<I: Iterator> SaturatingSum for I {}
 
 /// A monotonic clock instant whose arithmetic cannot panic.
 ///
@@ -147,6 +222,101 @@ mod instant_interop {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn duration_from_secs_f64_converts_in_range_values() {
+        k9::assert_equal!(
+            duration_from_secs_f64(1.5).unwrap(),
+            Duration::from_millis(1500)
+        );
+        k9::assert_equal!(duration_from_secs_f64(0.0).unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn duration_from_secs_f64_clamps_large_values() {
+        k9::assert_equal!(duration_from_secs_f64(1e30).unwrap(), Duration::MAX);
+        k9::assert_equal!(
+            duration_from_secs_f64(f64::INFINITY).unwrap(),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn duration_from_secs_f64_rejects_negative_and_nan() {
+        k9::assert_equal!(
+            duration_from_secs_f64(-1.0).unwrap_err().to_string(),
+            "duration of -1 seconds is invalid because it is negative"
+        );
+        k9::assert_equal!(
+            duration_from_secs_f64(f64::NEG_INFINITY)
+                .unwrap_err()
+                .to_string(),
+            "duration of -inf seconds is invalid because it is negative"
+        );
+        k9::assert_equal!(
+            duration_from_secs_f64(f64::NAN).unwrap_err().to_string(),
+            "duration of NaN seconds is invalid"
+        );
+    }
+
+    #[test]
+    fn duration_mul_f64_scales() {
+        k9::assert_equal!(
+            duration_mul_f64(Duration::from_secs(60), 0.75).unwrap(),
+            Duration::from_secs(45)
+        );
+        k9::assert_equal!(duration_mul_f64(Duration::MAX, 2.0).unwrap(), Duration::MAX);
+        k9::assert_equal!(
+            duration_mul_f64(Duration::from_secs(1), -1.0)
+                .unwrap_err()
+                .to_string(),
+            "duration of -1 seconds is invalid because it is negative"
+        );
+    }
+
+    #[test]
+    fn duration_div_divides() {
+        let three = NonZeroU64::new(3).unwrap();
+        k9::assert_equal!(
+            duration_div(Duration::from_secs(1), three),
+            Duration::from_nanos(333_333_333)
+        );
+        k9::assert_equal!(
+            duration_div(Duration::from_secs(86400), NonZeroU64::new(50).unwrap()),
+            Duration::from_secs(1728)
+        );
+        k9::assert_equal!(duration_div(Duration::MAX, NonZeroU64::MIN), Duration::MAX);
+        k9::assert_equal!(
+            duration_div(Duration::MAX, NonZeroU64::MAX),
+            Duration::from_nanos(1_000_000_000)
+        );
+    }
+
+    #[test]
+    fn saturating_sum_saturates() {
+        k9::assert_equal!(
+            [Duration::from_secs(1), Duration::from_secs(2)]
+                .into_iter()
+                .saturating_sum(),
+            Duration::from_secs(3)
+        );
+        k9::assert_equal!(
+            [Duration::MAX, Duration::from_secs(1)]
+                .into_iter()
+                .saturating_sum(),
+            Duration::MAX
+        );
+        k9::assert_equal!(
+            std::iter::empty::<Duration>().saturating_sum(),
+            Duration::ZERO
+        );
+        k9::assert_equal!([u64::MAX, 1].into_iter().saturating_sum(), u64::MAX);
+        k9::assert_equal!([i8::MIN, -1].into_iter().saturating_sum(), i8::MIN);
+        k9::assert_equal!(
+            [f32::MAX, f32::MAX].into_iter().saturating_sum(),
+            f32::INFINITY
+        );
+    }
 
     #[test]
     fn saturating_add_within_range_matches_checked_add() {

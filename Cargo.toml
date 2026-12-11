@@ -62,6 +62,9 @@ opt-level = 3
 debug = 1 # include line tables for more meaningful backtraces
 
 [workspace.lints.clippy]
+# Operators on Duration and chrono::TimeDelta panic on overflow. Primitive
+# numeric types are exempted in .clippy.toml.
+arithmetic_side_effects = "deny"
 # Lints we have decided are not worth their churn for this codebase.
 assertions_on_constants = "allow"
 # The &* deref-to-str at the charset call sites is deliberate.

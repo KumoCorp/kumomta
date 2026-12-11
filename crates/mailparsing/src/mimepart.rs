@@ -1160,7 +1160,7 @@ impl<'a> MimePart<'a> {
         let conformance = msg.deep_conformance_check();
 
         // Don't raise errors for things that we're going to fix anyway
-        let check = check - fix;
+        let check = check.difference(fix);
 
         if check.intersects(conformance) {
             let problems = check.intersection(conformance);
