@@ -4,6 +4,10 @@
 
 ## Other Changes and Enhancements
 
+ * New
+   [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
+   listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail`

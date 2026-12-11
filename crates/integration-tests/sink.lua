@@ -3,11 +3,10 @@ local kumo = require 'kumo'
 
 local TEST_DIR = os.getenv 'KUMOD_TEST_DIR'
 
---- Returns the list of SMTP auth mechanisms from the JSON list in the
---- KUMOD_SMTP_AUTH_MECHANISMS environment variable, or nil if that
---- variable is not set.
-function smtp_auth_mechanisms()
-  local value = os.getenv 'KUMOD_SMTP_AUTH_MECHANISMS'
+--- Returns the JSON list held in environment variable `name`, or nil if
+--- that variable is not set.
+function json_list_from_env(name)
+  local value = os.getenv(name)
   if value == nil then
     return nil
   end
@@ -24,7 +23,8 @@ kumo.on('init', function()
   kumo.start_esmtp_listener {
     listen = '127.0.0.1:0',
     relay_hosts = { '0.0.0.0/0' },
-    smtp_auth_mechanisms = smtp_auth_mechanisms(),
+    smtp_auth_mechanisms = json_list_from_env 'KUMOD_SMTP_AUTH_MECHANISMS',
+    smtp_auth_mechanisms_without_tls = json_list_from_env 'KUMOD_SMTP_AUTH_MECHANISMS_WITHOUT_TLS',
   }
 
   kumo.configure_local_logs {
