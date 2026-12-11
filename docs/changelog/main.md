@@ -291,7 +291,9 @@
    @terrorobe! #674
 
  * For normal MX delivery, KumoMTA uses each message's TLS requirements when
-   opening a connection.
+   opening or reusing a connection. If a shared connection doesn't meet the
+   message's MTA-STS or DANE requirements, KumoMTA can retry the same MX and
+   other eligible MX hosts, including ones already tried for an earlier message.
 
  * DANE: new
    [kumo.dns.set_dane_enabled](../reference/kumo.dns/set_dane_enabled.md)
