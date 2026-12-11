@@ -20,7 +20,7 @@ async fn scheduling_header_expiry() -> anyhow::Result<()> {
         restriction: None,
         first_attempt: None,
         expires: Some(
-            now.checked_add_signed(chrono::Duration::seconds(10))
+            now.checked_add_signed(chrono::Duration::try_seconds(10).unwrap())
                 .unwrap()
                 .into(),
         ),
@@ -87,7 +87,7 @@ async fn already_expired_on_receipt() -> anyhow::Result<()> {
         restriction: None,
         first_attempt: None,
         expires: Some(
-            now.checked_sub_signed(chrono::Duration::seconds(10))
+            now.checked_sub_signed(chrono::Duration::try_seconds(10).unwrap())
                 .unwrap()
                 .into(),
         ),
@@ -154,11 +154,11 @@ async fn expired_while_spooled_is_not_delivered_after_restart() -> anyhow::Resul
     // waiting in the scheduled queue, not yet due, when we stop the daemon
     // a few lines down.
     let first_attempt = now
-        .checked_add_signed(chrono::Duration::seconds(15))
+        .checked_add_signed(chrono::Duration::try_seconds(15).unwrap())
         .unwrap();
     // Still in the future at receipt.
     let expires = now
-        .checked_add_signed(chrono::Duration::seconds(17))
+        .checked_add_signed(chrono::Duration::try_seconds(17).unwrap())
         .unwrap();
     let schedule = Scheduling {
         restriction: None,
@@ -202,7 +202,7 @@ Hello
 
     // Wait until the per-message expiry has elapsed before restarting.
     let wake = expires
-        .checked_add_signed(chrono::Duration::seconds(3))
+        .checked_add_signed(chrono::Duration::try_seconds(3).unwrap())
         .unwrap();
     let remaining = wake
         .signed_duration_since(DateTime::now())

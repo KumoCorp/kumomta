@@ -1005,7 +1005,7 @@ async fn spool_unhealthy_delays_without_expiring_scheduled_messages() -> anyhow:
     // 300s: short enough to catch a requeue that wrongly advances the
     // retry due time by a full backoff interval instead of a brief delay.
     let expires = DateTime::now()
-        .checked_add_signed(chrono::Duration::seconds(300))
+        .checked_add_signed(chrono::Duration::try_seconds(300).unwrap())
         .unwrap()
         .to_rfc3339();
     let content = format!("X-Schedule: {{\"expires\":\"{expires}\"}}\r\n\r\nspool delay test\r\n");

@@ -43,6 +43,14 @@ disallowed-methods = [
   { path = "std::time::Duration::new", reason = "panics on overflow; use Duration::from_secs plus Duration::from_nanos with saturating_add" },
   { path = "std::time::Duration::from_mins", reason = "panics on overflow; use Duration::from_secs with saturating arithmetic" },
   { path = "std::time::Duration::from_hours", reason = "panics on overflow; use Duration::from_secs with saturating arithmetic" },
+  { path = "tokio::time::interval", reason = "panics on a zero period; use kumo_chrono_helper::interval" },
+  { path = "tokio::time::interval_at", reason = "panics on a zero period; use kumo_chrono_helper::interval_at" },
+  { path = "chrono::TimeDelta::weeks", reason = "panics when out of range; use TimeDelta::try_weeks" },
+  { path = "chrono::TimeDelta::days", reason = "panics when out of range; use TimeDelta::try_days" },
+  { path = "chrono::TimeDelta::hours", reason = "panics when out of range; use TimeDelta::try_hours" },
+  { path = "chrono::TimeDelta::minutes", reason = "panics when out of range; use TimeDelta::try_minutes" },
+  { path = "chrono::TimeDelta::seconds", reason = "panics when out of range; use TimeDelta::try_seconds" },
+  { path = "chrono::TimeDelta::milliseconds", reason = "panics when out of range; use TimeDelta::try_milliseconds" },
 ]
 
 # Integer overflow is out of scope for clippy::arithmetic_side_effects here; the

@@ -15,14 +15,21 @@ pub use datetime::{ts_seconds, DateTime};
 // This little crate exposes a few constants for infallible cases
 // and wrapper functions that explain the error condition for the others.
 
-#[allow(deprecated)]
-pub const MINUTE: chrono::Duration = chrono::Duration::minutes(1);
+// Only called from `const` initializers below, where Rust evaluates the
+// panic at compile time, so an out-of-range literal fails the build
+// instead of panicking at runtime.
+const fn const_delta(delta: Option<chrono::Duration>) -> chrono::Duration {
+    match delta {
+        Some(delta) => delta,
+        None => panic!("constant TimeDelta is out of range"),
+    }
+}
 
-#[allow(deprecated)]
-pub const SECOND: chrono::Duration = chrono::Duration::seconds(1);
+pub const MINUTE: chrono::Duration = const_delta(chrono::Duration::try_minutes(1));
 
-#[allow(deprecated)]
-pub const HOUR: chrono::Duration = chrono::Duration::hours(1);
+pub const SECOND: chrono::Duration = const_delta(chrono::Duration::try_seconds(1));
+
+pub const HOUR: chrono::Duration = const_delta(chrono::Duration::try_hours(1));
 
 pub fn seconds(seconds: i64) -> anyhow::Result<chrono::Duration> {
     chrono::Duration::try_seconds(seconds).ok_or_else(|| {
@@ -65,6 +72,26 @@ pub fn duration_mul_f64(duration: Duration, factor: f64) -> anyhow::Result<Durat
     duration_from_secs_f64(duration.as_secs_f64() * factor)
 }
 
+/// Returns an interval that ticks immediately and then every `period`.
+/// Returns an error for a zero `period`.
+#[allow(clippy::disallowed_methods)]
+pub fn interval(period: Duration) -> anyhow::Result<tokio::time::Interval> {
+    if period.is_zero() {
+        anyhow::bail!("interval period must be non-zero");
+    }
+    Ok(tokio::time::interval(period))
+}
+
+/// Returns an interval that first ticks at `start` and then every `period`.
+/// Returns an error for a zero `period`.
+#[allow(clippy::disallowed_methods)]
+pub fn interval_at(start: Instant, period: Duration) -> anyhow::Result<tokio::time::Interval> {
+    if period.is_zero() {
+        anyhow::bail!("interval period must be non-zero");
+    }
+    Ok(tokio::time::interval_at(start.into(), period))
+}
+
 /// Returns `duration` divided by `divisor`, rounded down to the nanosecond.
 pub fn duration_div(duration: Duration, divisor: NonZeroU64) -> Duration {
     let nanos = duration.as_nanos() / u128::from(divisor.get());
@@ -73,8 +100,7 @@ pub fn duration_div(duration: Duration, divisor: NonZeroU64) -> Duration {
     Duration::from_secs(secs).saturating_add(Duration::from_nanos(subsec_nanos))
 }
 
-/// Addition that cannot panic or wrap: it saturates at the minimum and
-/// maximum of the type instead.
+/// Addition that saturates at the minimum and maximum of the type.
 pub trait SaturatingAdd: Default {
     fn add_saturating(self, rhs: Self) -> Self;
 }
@@ -107,7 +133,7 @@ impl SaturatingAdd for f64 {
     }
 }
 
-/// Sums an iterator without the overflow panic of `Iterator::sum`.
+/// Sums an iterator, saturating at the minimum and maximum of the item type.
 pub trait SaturatingSum: Iterator {
     fn saturating_sum(self) -> Self::Item
     where
@@ -272,6 +298,37 @@ mod test {
                 .to_string(),
             "duration of -1 seconds is invalid because it is negative"
         );
+    }
+
+    #[tokio::test]
+    async fn interval_rejects_zero_period() {
+        k9::assert_equal!(
+            interval(Duration::ZERO).unwrap_err().to_string(),
+            "interval period must be non-zero"
+        );
+        k9::assert_equal!(
+            interval_at(Instant::now(), Duration::ZERO)
+                .unwrap_err()
+                .to_string(),
+            "interval period must be non-zero"
+        );
+        k9::assert_equal!(
+            interval(Duration::from_secs(1)).unwrap().period(),
+            Duration::from_secs(1)
+        );
+        k9::assert_equal!(
+            interval_at(Instant::now(), Duration::from_secs(1))
+                .unwrap()
+                .period(),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn constants_have_expected_values() {
+        k9::assert_equal!(SECOND.num_seconds(), 1);
+        k9::assert_equal!(MINUTE.num_seconds(), 60);
+        k9::assert_equal!(HOUR.num_seconds(), 3600);
     }
 
     #[test]
