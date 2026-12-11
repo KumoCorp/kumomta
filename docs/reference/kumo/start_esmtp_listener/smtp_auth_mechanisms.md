@@ -11,7 +11,8 @@ list with a `504` reply.  Setting the list to `{}` turns off SMTP `AUTH` for
 the listener entirely.  Listing a mechanism more than once is a configuration
 error.
 
-The session must be encrypted before any mechanism is advertised or accepted.
+The session must be encrypted before any mechanism is advertised or accepted,
+unless [allow_smtp_auth_without_tls](allow_smtp_auth_without_tls.md) is set.
 See [tls_mode](tls_mode.md).
 
 |Mechanism|Validated by|Notes|

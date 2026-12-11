@@ -492,6 +492,7 @@ pub struct ConcreteEsmtpListenerParams {
     pub deferred_queue: bool,
     pub allow_xclient: bool,
     pub smtp_auth_mechanisms: AuthMechList,
+    pub allow_smtp_auth_without_tls: bool,
     pub require_proxy_protocol: bool,
 
     pub trace_headers: TraceHeaders,
@@ -609,6 +610,9 @@ impl ConcreteEsmtpListenerParams {
         if let Some(smtp_auth_mechanisms) = &base.smtp_auth_mechanisms {
             self.smtp_auth_mechanisms = smtp_auth_mechanisms.clone();
         }
+        if let Some(allow_smtp_auth_without_tls) = base.allow_smtp_auth_without_tls {
+            self.allow_smtp_auth_without_tls = allow_smtp_auth_without_tls;
+        }
         if let Some(require_proxy_protocol) = base.require_proxy_protocol {
             self.require_proxy_protocol = require_proxy_protocol;
         }
@@ -681,6 +685,7 @@ impl Default for ConcreteEsmtpListenerParams {
             line_length_hard_limit: MAX_LINE_LEN,
             allow_xclient: false,
             smtp_auth_mechanisms: smallvec![AuthMech::Plain],
+            allow_smtp_auth_without_tls: false,
             require_proxy_protocol: false,
         }
     }
@@ -766,6 +771,9 @@ pub struct GenericEsmtpListenerParams {
 
     #[serde(default, deserialize_with = "deserialize_smtp_auth_mechanisms")]
     smtp_auth_mechanisms: Option<AuthMechList>,
+
+    #[serde(default)]
+    allow_smtp_auth_without_tls: Option<bool>,
 
     #[serde(default)]
     require_proxy_protocol: Option<bool>,
@@ -2001,7 +2009,10 @@ impl SmtpServerSession {
                             .collect();
                     if self.tls_active.is_none() {
                         extensions.push("STARTTLS".to_string());
-                    } else if !self.params.smtp_auth_mechanisms.is_empty() {
+                    }
+                    if (self.tls_active.is_some() || self.params.allow_smtp_auth_without_tls)
+                        && !self.params.smtp_auth_mechanisms.is_empty()
+                    {
                         let mut auth = String::from("AUTH");
                         for mech in &self.params.smtp_auth_mechanisms {
                             auth.push(' ');
@@ -3046,7 +3057,7 @@ impl SmtpServerSession {
             .await?;
             return Ok(CommandDisposition::Continue);
         };
-        if self.tls_active.is_none() {
+        if self.tls_active.is_none() && !self.params.allow_smtp_auth_without_tls {
             self.write_response(
                 524,
                 format!("5.7.11 AUTH {sasl_mech} requires an encrypted channel"),

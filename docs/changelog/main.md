@@ -108,6 +108,10 @@
    support the legacy `LOGIN` mechanism, which you can enable using this
    option. Thanks to @ewandennis! #694
 
+ * New
+   [allow_smtp_auth_without_tls](../reference/kumo/start_esmtp_listener/allow_smtp_auth_without_tls.md)
+   listener option to accept SMTP `AUTH` before TLS.
+
  * You may now monitor the status of your log consumers via kumod metrics. For
    [configure_local_logs](../reference/kumo/configure_local_logs/index.md) and
    [kumo.jsonl.new_writer](../reference/kumo.jsonl/new_writer.md), the status of

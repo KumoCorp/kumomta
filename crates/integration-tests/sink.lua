@@ -25,6 +25,8 @@ kumo.on('init', function()
     listen = '127.0.0.1:0',
     relay_hosts = { '0.0.0.0/0' },
     smtp_auth_mechanisms = smtp_auth_mechanisms(),
+    allow_smtp_auth_without_tls = os.getenv 'KUMOD_ALLOW_SMTP_AUTH_WITHOUT_TLS'
+      ~= nil,
   }
 
   kumo.configure_local_logs {
