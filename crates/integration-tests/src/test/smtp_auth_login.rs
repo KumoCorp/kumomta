@@ -201,6 +201,48 @@ async fn auth_login_requires_tls() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn auth_without_tls_opt_in() -> anyhow::Result<()> {
+    let mut daemon = KumoDaemon::spawn(KumoArgs {
+        policy_file: "sink.lua".to_string(),
+        env: vec![
+            (
+                "KUMOD_SMTP_AUTH_MECHANISMS".to_string(),
+                serde_json::to_string(&["PLAIN", "LOGIN"])?,
+            ),
+            (
+                "KUMOD_ALLOW_SMTP_AUTH_WITHOUT_TLS".to_string(),
+                "1".to_string(),
+            ),
+        ],
+    })
+    .await
+    .context("spawn sink")?;
+
+    let mut client = daemon.smtp_client("localhost").await?;
+    k9::assert_equal!(
+        client
+            .capabilities()
+            .get("AUTH")
+            .and_then(|cap| cap.param.as_deref()),
+        Some("PLAIN LOGIN")
+    );
+    assert!(client.capabilities().contains_key("STARTTLS"));
+    client
+        .auth_plain("daniel", Some("tiger"))
+        .await
+        .context("auth_plain")?;
+
+    let mut client = daemon.smtp_client("localhost").await?;
+    client
+        .auth_login("daniel", Some("tiger"))
+        .await
+        .context("auth_login")?;
+
+    daemon.stop().await?;
+    Ok(())
+}
+
 /// Tests that a list without PLAIN advertises only LOGIN and refuses PLAIN
 #[tokio::test]
 async fn smtp_auth_login_only() -> anyhow::Result<()> {
