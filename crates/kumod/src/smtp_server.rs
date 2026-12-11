@@ -18,7 +18,7 @@ use data_encoding::BASE64;
 use data_loader::KeySource;
 use derive_where::derive_where;
 use kumo_api_types::egress_path::TlsMode;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, NonZeroDuration};
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::prometheus::HistogramTimer;
 use kumo_prometheus::{declare_metric, AtomicCounter};
@@ -3922,7 +3922,7 @@ fn check_line_lengths(data: &[u8], limit: usize, split_bare_line_endings: bool) 
 pub fn make_deferred_queue_config() -> anyhow::Result<QueueConfig> {
     Ok(QueueConfig {
         protocol: DeliveryProto::DeferredSmtpInjection,
-        retry_interval: Duration::from_secs(60),
+        retry_interval: NonZeroDuration::from_secs::<60>(),
         ..QueueConfig::default()
     })
 }

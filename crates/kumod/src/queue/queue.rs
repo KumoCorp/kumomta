@@ -26,7 +26,7 @@ use config::{declare_event, load_config, LuaConfig};
 use humantime::format_duration;
 use kumo_api_types::egress_path::{ConfigRefreshStrategy, MemoryReductionPolicy};
 use kumo_api_types::xfer::XferProtocol;
-use kumo_chrono_helper::{DateTime, Instant};
+use kumo_chrono_helper::{DateTime, Instant, NonZeroDuration};
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use kumo_server_lifecycle::{is_shutting_down, Activity, ShutdownSubcription};
@@ -85,8 +85,8 @@ impl Queue {
         if name == "null" {
             return Ok(QueueConfig {
                 protocol: DeliveryProto::Null,
-                retry_interval: Duration::from_secs(10),
-                max_retry_interval: Some(Duration::from_secs(10)),
+                retry_interval: NonZeroDuration::from_secs::<10>(),
+                max_retry_interval: Some(NonZeroDuration::from_secs::<10>()),
                 ..QueueConfig::default()
             });
         }
@@ -760,10 +760,17 @@ impl Queue {
         // that to allowing up to 1/20th of the retry_interval as jitter, but we
         // cap it to 1 minute so that it doesn't result in excessive divergence
         // for very large intervals.
-        let jitter_magnitude =
-            (self.queue_config.borrow().retry_interval.as_secs_f32() / 20.0).min(60.0);
+        let jitter_magnitude = (self
+            .queue_config
+            .borrow()
+            .retry_interval
+            .get()
+            .as_secs_f32()
+            / 20.0)
+            .min(60.0);
         let jitter = (rand::random::<f32>() * jitter_magnitude) - (jitter_magnitude / 2.0);
-        let delay = kumo_chrono_helper::seconds(delay.num_seconds() + jitter as i64)?;
+        let jitter = chrono::Duration::microseconds((jitter * 1_000_000.0) as i64);
+        let delay = delay.checked_add(&jitter).unwrap_or(delay);
         msg.delay_by(delay).await
     }
 

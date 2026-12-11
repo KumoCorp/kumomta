@@ -2,7 +2,7 @@
 //! which is made available under the terms of the Apache 2.0 License.
 //! This implementation allows for deserializing from integer and
 //! floating point values; they are assumed to represent seconds.
-use kumo_chrono_helper::duration_from_secs_f64;
+use kumo_chrono_helper::{duration_from_secs_f64, NonZeroDuration};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::time::Duration;
 
@@ -100,6 +100,50 @@ impl<'de> Deserialize<'de> for Wrap<Option<Duration>> {
     }
 }
 
+impl<'de> Deserialize<'de> for Wrap<NonZeroDuration> {
+    fn deserialize<D>(d: D) -> Result<Wrap<NonZeroDuration>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Wrap(duration) = Wrap::<Duration>::deserialize(d)?;
+        NonZeroDuration::new(duration)
+            .map(Wrap)
+            .ok_or_else(|| serde::de::Error::custom("duration must be greater than zero"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Wrap<Option<NonZeroDuration>> {
+    fn deserialize<D>(d: D) -> Result<Wrap<Option<NonZeroDuration>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Wrap(
+            Option::<Wrap<NonZeroDuration>>::deserialize(d)?.map(|Wrap(dur)| dur),
+        ))
+    }
+}
+
+impl Serialize for Wrap<&NonZeroDuration> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        Wrap(self.0.get()).serialize(serializer)
+    }
+}
+
+impl Serialize for Wrap<&Option<NonZeroDuration>> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match *self.0 {
+            Some(dur) => serializer.serialize_some(&Wrap(dur.get())),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
 impl Serialize for Wrap<&Duration> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -186,6 +230,42 @@ mod test {
         let json = r#"{"time": 15.0}"#;
         let foo = serde_json::from_str::<Foo>(json).unwrap();
         assert_eq!(foo.time, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn non_zero() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Foo {
+            #[serde(with = "super")]
+            time: NonZeroDuration,
+            #[serde(default, with = "super")]
+            cap: Option<NonZeroDuration>,
+        }
+
+        let foo = serde_json::from_str::<Foo>(r#"{"time": "500ms", "cap": "2s"}"#).unwrap();
+        assert_eq!(foo.time.get(), Duration::from_millis(500));
+        assert_eq!(
+            foo.cap.map(NonZeroDuration::get),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            serde_json::to_string(&foo).unwrap(),
+            r#"{"time":"500ms","cap":"2s"}"#
+        );
+
+        let foo = serde_json::from_str::<Foo>(r#"{"time": 1}"#).unwrap();
+        assert_eq!(foo.cap, None);
+
+        let err = serde_json::from_str::<Foo>(r#"{"time": "0s"}"#).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "duration must be greater than zero at line 1 column 14"
+        );
+        let err = serde_json::from_str::<Foo>(r#"{"time": 1, "cap": 0}"#).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "duration must be greater than zero at line 1 column 21"
+        );
     }
 
     #[test]
