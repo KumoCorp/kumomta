@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["cidr_map",[["impl&lt;'a, V&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"cidr_map/struct.Iter.html\" title=\"struct cidr_map::Iter\">Iter</a>&lt;'a, V&gt;<div class=\"where\">where\n    V: <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/clone/trait.Clone.html\" title=\"trait core::clone::Clone\">Clone</a>,</div>",0]]],["maildir",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"maildir/struct.MailEntries.html\" title=\"struct maildir::MailEntries\">MailEntries</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"maildir/struct.MaildirEntries.html\" title=\"struct maildir::MaildirEntries\">MaildirEntries</a>",0]]],["message",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.100.1/core/iter/traits/iterator/trait.Iterator.html\" title=\"trait core::iter::traits::iterator::Iterator\">Iterator</a> for <a class=\"struct\" href=\"message/message/struct.MessageListIter.html\" title=\"struct message::message::MessageListIter\">MessageListIter</a>",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[503,635,349]}
