@@ -3,6 +3,7 @@ use crate::queue::strategy::QueueStrategy;
 use kumo_api_types::egress_path::{
     ConfigRefreshStrategy, EffectiveCeiling, EffectiveConstraints, MemoryReductionPolicy,
 };
+use kumo_chrono_helper::{duration_from_nanos, NonZeroDuration, SaturatingSum};
 use mlua::prelude::*;
 use mlua::UserDataMethods;
 use serde::{Deserialize, Serialize};
@@ -20,13 +21,13 @@ pub struct QueueConfig {
         default = "QueueConfig::default_retry_interval",
         with = "duration_serde"
     )]
-    pub retry_interval: Duration,
+    pub retry_interval: NonZeroDuration,
 
     /// Optional cap on the computed retry interval.
     /// Set to the same number as retry_interval to
     /// prevent using exponential backoff
     #[serde(default, with = "duration_serde")]
-    pub max_retry_interval: Option<Duration>,
+    pub max_retry_interval: Option<NonZeroDuration>,
 
     /// Limits how long a message can remain in the queue
     #[serde(default = "QueueConfig::default_max_age", with = "duration_serde")]
@@ -118,10 +119,6 @@ impl Default for QueueConfig {
     }
 }
 
-/// The largest seconds value that can be passed to chrono::Duration::try_seconds
-/// before it returns None.
-pub(crate) const MAX_CHRONO_SECONDS: i64 = i64::MAX / 1_000;
-
 impl QueueConfig {
     /// Compute the throughput ceilings implied by the queue config.
     /// Currently surfaces `max_message_rate`, which gates promotion
@@ -159,8 +156,8 @@ impl QueueConfig {
         }
     }
 
-    fn default_retry_interval() -> Duration {
-        Duration::from_secs(60 * 20) // 20 minutes
+    fn default_retry_interval() -> NonZeroDuration {
+        NonZeroDuration::from_secs::<{ 20 * 60 }>()
     }
 
     fn default_max_age() -> Duration {
@@ -181,16 +178,29 @@ impl QueueConfig {
         chrono::Duration::from_std(self.max_age).unwrap_or(chrono::Duration::MAX)
     }
 
+    /// Returns the number of attempts a message of the given `age` has had,
+    /// assuming that each attempt waited out its full backoff delay.
     pub fn infer_num_attempts(&self, age: chrono::Duration) -> u16 {
-        let mut elapsed = chrono::Duration::zero();
-        let mut num_attempts = 0;
+        let age = age.to_std().unwrap_or_default();
+        let mut elapsed = Duration::ZERO;
+        let mut num_attempts: u16 = 0;
 
         loop {
-            let delay = self.delay_for_attempt(num_attempts);
-            match elapsed.checked_add(&delay) {
+            let delay = self.backoff_delay(num_attempts);
+            if delay == self.backoff_delay(num_attempts.saturating_add(1)) {
+                // Every remaining attempt waits the same delay, so count them
+                // by division rather than one at a time.
+                let remaining = age
+                    .saturating_sub(elapsed)
+                    .as_nanos()
+                    .checked_div(delay.as_nanos())
+                    .unwrap_or(u128::MAX);
+                return num_attempts.saturating_add(u16::try_from(remaining).unwrap_or(u16::MAX));
+            }
+            match elapsed.checked_add(delay) {
                 Some(next) if next <= age => {
                     elapsed = next;
-                    num_attempts += 1;
+                    num_attempts = num_attempts.saturating_add(1);
                 }
                 _ => return num_attempts,
             }
@@ -198,18 +208,19 @@ impl QueueConfig {
     }
 
     pub fn delay_for_attempt(&self, attempt: u16) -> chrono::Duration {
-        let delay = self
-            .retry_interval
-            .as_secs()
-            .saturating_mul(2u64.saturating_pow(attempt as u32));
+        chrono::Duration::from_std(self.backoff_delay(attempt)).unwrap_or(chrono::Duration::MAX)
+    }
 
-        let delay = match self.max_retry_interval.map(|d| d.as_secs()) {
+    /// Returns `retry_interval` doubled `attempt` times, capped at
+    /// `max_retry_interval`.
+    fn backoff_delay(&self, attempt: u16) -> Duration {
+        let backoff = 1u128.checked_shl(u32::from(attempt)).unwrap_or(u128::MAX);
+        let delay =
+            duration_from_nanos(self.retry_interval.get().as_nanos().saturating_mul(backoff));
+        match self.max_retry_interval {
+            Some(limit) => delay.min(limit.get()),
             None => delay,
-            Some(limit) => delay.min(limit),
-        };
-
-        let delay = delay.min(MAX_CHRONO_SECONDS as u64) as i64;
-        chrono::Duration::try_seconds(delay).expect("seconds to always be <= MAX_CHRONO_SECONDS")
+        }
     }
 
     /// Compute the delay from the current point in time until
@@ -236,11 +247,9 @@ impl QueueConfig {
 
         // Compute the delay from the creation time of the message
         // based on the number of attempts
-        let overall_delay: i64 = (1..num_attempts)
-            .map(|i| self.delay_for_attempt(i).num_seconds())
-            .fold(0, i64::saturating_add);
-        let overall_delay = chrono::Duration::try_seconds(overall_delay.min(MAX_CHRONO_SECONDS))
-            .expect("seconds to always be <= MAX_CHRONO_SECONDS");
+        let overall_delay = (1..num_attempts)
+            .map(|i| self.delay_for_attempt(i))
+            .saturating_sum();
 
         if overall_delay >= max_age {
             // It would be outside the permitted age
@@ -271,11 +280,9 @@ impl QueueConfig {
         num_attempts: u16,
         age: chrono::Duration,
     ) -> chrono::Duration {
-        let overall_delay: i64 = (1..num_attempts)
-            .map(|i| self.delay_for_attempt(i).num_seconds())
-            .fold(0, i64::saturating_add);
-        let overall_delay = chrono::Duration::try_seconds(overall_delay.min(MAX_CHRONO_SECONDS))
-            .expect("seconds to always be <= MAX_SECONDS");
+        let overall_delay = (1..num_attempts)
+            .map(|i| self.delay_for_attempt(i))
+            .saturating_sum();
 
         // adjust to be relative to the `now` time implied by `age`,
         // and ensure that it cannot be negative

@@ -1,5 +1,6 @@
 #![cfg(test)]
 use super::*;
+use kumo_chrono_helper::NonZeroDuration;
 
 /// Returns the list of delays up until the max_age would be reached
 fn compute_schedule(config: &QueueConfig) -> Vec<i64> {
@@ -18,22 +19,24 @@ fn compute_schedule(config: &QueueConfig) -> Vec<i64> {
 
 #[test]
 fn delay_for_attempt_saturates() {
-    // With no max_retry_interval, delay_for_attempt doubles the interval
-    // every attempt without bound. Every attempt must still produce a
-    // clamped, non-negative delay.
+    // The delays must never decrease, and must saturate at
+    // chrono::Duration::MAX.
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(10),
+        retry_interval: NonZeroDuration::from_secs::<10>(),
         max_retry_interval: None,
         ..Default::default()
     };
 
+    let mut previous = chrono::Duration::zero();
     for attempt in 0..=u16::MAX {
-        let delay = config.delay_for_attempt(attempt).num_seconds();
+        let delay = config.delay_for_attempt(attempt);
         assert!(
-            (0..=config::MAX_CHRONO_SECONDS).contains(&delay),
-            "attempt {attempt} produced out-of-range delay {delay}"
+            delay >= previous,
+            "attempt {attempt} produced {delay}, less than the previous delay {previous}"
         );
+        previous = delay;
     }
+    k9::assert_equal!(previous, chrono::Duration::MAX);
 
     // The sum of all per-attempt delays must saturate, not overflow or go
     // negative, for both the max_age-aware and ignoring variants.
@@ -54,7 +57,7 @@ fn delay_for_attempt_saturates() {
 #[test]
 fn calc_due() {
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(2),
+        retry_interval: NonZeroDuration::from_secs::<2>(),
         max_retry_interval: None,
         max_age: Duration::from_secs(1024),
         ..Default::default()
@@ -69,8 +72,8 @@ fn calc_due() {
 #[test]
 fn calc_due_capped() {
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(2),
-        max_retry_interval: Some(Duration::from_secs(8)),
+        retry_interval: NonZeroDuration::from_secs::<2>(),
+        max_retry_interval: Some(NonZeroDuration::from_secs::<8>()),
         max_age: Duration::from_secs(128),
         ..Default::default()
     };
@@ -84,7 +87,7 @@ fn calc_due_capped() {
 #[test]
 fn calc_due_defaults() {
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(60 * 20),
+        retry_interval: NonZeroDuration::from_secs::<{ 60 * 20 }>(),
         max_retry_interval: None,
         max_age: Duration::from_secs(86400),
         ..Default::default()
@@ -96,10 +99,98 @@ fn calc_due_defaults() {
     );
 }
 
+/// Returns the number of retry attempts that fit within `age`, given the
+/// configured backoff delays.
+fn count_attempts(config: &QueueConfig, age: chrono::Duration) -> u16 {
+    let mut elapsed = chrono::Duration::zero();
+    let mut num_attempts = 0;
+    loop {
+        match elapsed.checked_add(&config.delay_for_attempt(num_attempts)) {
+            Some(next) if next <= age => {
+                elapsed = next;
+                num_attempts += 1;
+            }
+            _ => return num_attempts,
+        }
+    }
+}
+
+#[test]
+fn infer_num_attempts_matches_counting() {
+    for (retry_interval, max_retry_interval) in [
+        (NonZeroDuration::from_millis::<500>(), None),
+        (
+            NonZeroDuration::from_millis::<500>(),
+            Some(NonZeroDuration::from_millis::<500>()),
+        ),
+        (
+            NonZeroDuration::from_millis::<500>(),
+            Some(NonZeroDuration::from_millis::<1500>()),
+        ),
+        (
+            NonZeroDuration::from_secs::<1>(),
+            Some(NonZeroDuration::from_secs::<1>()),
+        ),
+        (
+            NonZeroDuration::from_secs::<2>(),
+            Some(NonZeroDuration::from_secs::<8>()),
+        ),
+        (NonZeroDuration::from_secs::<7>(), None),
+    ] {
+        let config = QueueConfig {
+            retry_interval,
+            max_retry_interval,
+            ..Default::default()
+        };
+        for age_millis in (0..3_600_000).step_by(250) {
+            let age = chrono::Duration::try_milliseconds(age_millis).unwrap();
+            k9::assert_equal!(
+                config.infer_num_attempts(age),
+                count_attempts(&config, age),
+                "retry_interval={retry_interval:?} max_retry_interval={max_retry_interval:?} age={age}"
+            );
+        }
+    }
+}
+
+#[test]
+fn infer_num_attempts_saturates() {
+    let config = QueueConfig {
+        retry_interval: NonZeroDuration::from_secs::<1>(),
+        max_retry_interval: Some(NonZeroDuration::from_secs::<1>()),
+        max_age: Duration::MAX,
+        ..Default::default()
+    };
+    k9::assert_equal!(config.infer_num_attempts(chrono::Duration::MAX), u16::MAX);
+}
+
+#[test]
+fn sub_second_retry_interval() {
+    let config = QueueConfig {
+        retry_interval: NonZeroDuration::from_millis::<750>(),
+        max_retry_interval: None,
+        ..Default::default()
+    };
+    let delays: Vec<i64> = (0..4)
+        .map(|attempt| config.delay_for_attempt(attempt).num_milliseconds())
+        .collect();
+    k9::assert_equal!(delays, vec![750, 1500, 3000, 6000]);
+
+    // A message on its third attempt waited the second delay (1.5s) and
+    // then the third (3s): 1.5s + 3s = 4.5s, so it is next due 4.5s after
+    // creation.
+    k9::assert_equal!(
+        config
+            .compute_delay_based_on_age_ignoring_max_age(3, chrono::Duration::zero())
+            .num_milliseconds(),
+        4500
+    );
+}
+
 #[test]
 fn unbounded_max_age() {
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(60),
+        retry_interval: NonZeroDuration::from_secs::<60>(),
         max_retry_interval: None,
         max_age: Duration::MAX,
         ..Default::default()
@@ -114,7 +205,7 @@ fn unbounded_max_age() {
 #[test]
 fn spool_in_delay() {
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(2),
+        retry_interval: NonZeroDuration::from_secs::<2>(),
         max_retry_interval: None,
         max_age: Duration::from_secs(256),
         ..Default::default()
@@ -206,7 +297,7 @@ fn spool_in_delay() {
 #[test]
 fn bigger_delay() {
     let config = QueueConfig {
-        retry_interval: Duration::from_secs(1200),
+        retry_interval: NonZeroDuration::from_secs::<1200>(),
         max_retry_interval: None,
         max_age: Duration::from_secs(3 * 3600),
         ..Default::default()

@@ -11,7 +11,7 @@ use axum::extract::{Json, State};
 use axum_client_ip::ClientIp;
 use config::{any_err, get_or_create_sub_module, load_config, LuaConfig, SerdeWrappedValue};
 use kumo_api_types::InjectV1Response;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, NonZeroDuration};
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::{declare_metric, AtomicCounter};
 use kumo_server_common::authn_authz::AuthInfo;
@@ -35,7 +35,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 use throttle::ThrottleSpec;
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
@@ -1202,7 +1201,7 @@ async fn build_from_v1_injection_request(
 pub fn make_generate_queue_config() -> anyhow::Result<QueueConfig> {
     Ok(QueueConfig {
         protocol: DeliveryProto::HttpInjectionGenerator,
-        retry_interval: Duration::from_secs(10),
+        retry_interval: NonZeroDuration::from_secs::<10>(),
         ..QueueConfig::default()
     })
 }

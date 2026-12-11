@@ -15,7 +15,7 @@ use config::{declare_event, load_config, SerdeWrappedValue};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use kumo_api_types::xfer::XferProtocol;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, NonZeroDuration};
 use kumo_log_types::{RecordType, ResolvedAddress};
 use kumo_server_common::authn_authz::AuthInfo;
 use kumo_server_common::http_server::{AppError, AppState};
@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spool::SpoolId;
 use std::io::Write;
-use std::time::Duration;
 use utoipa::{ToResponse, ToSchema};
 
 declare_event! {
@@ -136,7 +135,7 @@ pub fn make_xfer_queue(name: &str) -> Option<QueueConfig> {
     let xfer = XferProtocol::from_queue_name(name)?;
     Some(QueueConfig {
         protocol: DeliveryProto::Xfer { xfer },
-        retry_interval: Duration::from_secs(10),
+        retry_interval: NonZeroDuration::from_secs::<10>(),
         ..QueueConfig::default()
     })
 }

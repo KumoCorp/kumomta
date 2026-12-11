@@ -94,10 +94,50 @@ pub fn interval_at(start: Instant, period: Duration) -> anyhow::Result<tokio::ti
 
 /// Returns `duration` divided by `divisor`, rounded down to the nanosecond.
 pub fn duration_div(duration: Duration, divisor: NonZeroU64) -> Duration {
-    let nanos = duration.as_nanos() / u128::from(divisor.get());
-    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
-    let subsec_nanos = (nanos % 1_000_000_000) as u64;
-    Duration::from_secs(secs).saturating_add(Duration::from_nanos(subsec_nanos))
+    duration_from_nanos(duration.as_nanos() / u128::from(divisor.get()))
+}
+
+/// Returns a `Duration` of `nanos` nanoseconds, clamped to `Duration::MAX`.
+pub fn duration_from_nanos(nanos: u128) -> Duration {
+    match u64::try_from(nanos / 1_000_000_000) {
+        Ok(secs) => Duration::from_secs(secs)
+            .saturating_add(Duration::from_nanos((nanos % 1_000_000_000) as u64)),
+        Err(_) => Duration::MAX,
+    }
+}
+
+/// A `Duration` that is greater than zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonZeroDuration(Duration);
+
+impl NonZeroDuration {
+    /// Returns `duration` as a `NonZeroDuration`, or `None` if it is zero.
+    pub const fn new(duration: Duration) -> Option<Self> {
+        if duration.is_zero() {
+            None
+        } else {
+            Some(Self(duration))
+        }
+    }
+
+    /// Returns a duration of `SECS` seconds. A `SECS` of zero fails to
+    /// compile.
+    pub const fn from_secs<const SECS: u64>() -> Self {
+        const { assert!(SECS > 0, "a NonZeroDuration must be greater than zero") };
+        Self(Duration::from_secs(SECS))
+    }
+
+    /// Returns a duration of `MILLIS` milliseconds. A `MILLIS` of zero fails
+    /// to compile.
+    pub const fn from_millis<const MILLIS: u64>() -> Self {
+        const { assert!(MILLIS > 0, "a NonZeroDuration must be greater than zero") };
+        Self(Duration::from_millis(MILLIS))
+    }
+
+    /// Returns the duration.
+    pub const fn get(self) -> Duration {
+        self.0
+    }
 }
 
 /// Addition that saturates at the minimum and maximum of the type.
@@ -124,6 +164,16 @@ saturating_add_inherent!(Duration, u8, u16, u32, u64, u128, usize, i8, i16, i32,
 impl SaturatingAdd for f32 {
     fn add_saturating(self, rhs: Self) -> Self {
         self + rhs
+    }
+}
+
+impl SaturatingAdd for chrono::TimeDelta {
+    fn add_saturating(self, rhs: Self) -> Self {
+        self.checked_add(&rhs).unwrap_or(if rhs < Self::zero() {
+            Self::MIN
+        } else {
+            Self::MAX
+        })
     }
 }
 
@@ -329,6 +379,53 @@ mod test {
         k9::assert_equal!(SECOND.num_seconds(), 1);
         k9::assert_equal!(MINUTE.num_seconds(), 60);
         k9::assert_equal!(HOUR.num_seconds(), 3600);
+    }
+
+    #[test]
+    fn duration_from_nanos_saturates() {
+        k9::assert_equal!(
+            duration_from_nanos(1_500_000_000),
+            Duration::from_millis(1500)
+        );
+        k9::assert_equal!(duration_from_nanos(Duration::MAX.as_nanos()), Duration::MAX);
+        k9::assert_equal!(duration_from_nanos(u128::MAX), Duration::MAX);
+    }
+
+    #[test]
+    fn non_zero_duration() {
+        k9::assert_equal!(NonZeroDuration::new(Duration::ZERO), None);
+        k9::assert_equal!(
+            NonZeroDuration::from_secs::<10>().get(),
+            Duration::from_secs(10)
+        );
+        k9::assert_equal!(
+            NonZeroDuration::from_millis::<500>().get(),
+            Duration::from_millis(500)
+        );
+        k9::assert_equal!(
+            NonZeroDuration::new(Duration::from_millis(500)).map(NonZeroDuration::get),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn time_delta_saturating_sum() {
+        k9::assert_equal!(
+            [HOUR, MINUTE].into_iter().saturating_sum(),
+            chrono::TimeDelta::try_seconds(3660).unwrap()
+        );
+        k9::assert_equal!(
+            [chrono::TimeDelta::MAX, SECOND]
+                .into_iter()
+                .saturating_sum(),
+            chrono::TimeDelta::MAX
+        );
+        k9::assert_equal!(
+            [chrono::TimeDelta::MIN, -SECOND]
+                .into_iter()
+                .saturating_sum(),
+            chrono::TimeDelta::MIN
+        );
     }
 
     #[test]

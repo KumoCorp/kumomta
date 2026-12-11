@@ -151,7 +151,7 @@ pub async fn maintain_named_queue(q: &QueueHandle) -> anyhow::Result<()> {
                 let queue_config = q.queue_config.borrow();
                 now.saturating_add(
                     queue_config.timerwheel_tick_interval.unwrap_or(
-                        (queue_config.retry_interval / 20)
+                        (queue_config.retry_interval.get() / 20)
                             .max(ONE_SECOND)
                             .min(ONE_MINUTE),
                     ),

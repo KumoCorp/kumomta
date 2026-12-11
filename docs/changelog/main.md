@@ -71,6 +71,13 @@
   fractional numbers, and now also accept numbers with no fractional part,
   such as `2.0`.
 
+* A queue configuration with a zero
+  [retry_interval](../reference/kumo/make_queue_config/retry_interval.md) or
+  [max_retry_interval](../reference/kumo/make_queue_config/max_retry_interval.md)
+  is now rejected as a configuration error when the queue config is loaded.
+  Previously such a value was accepted and could hang or panic when loading
+  the spool at startup.
+
 ## Other Changes and Enhancements
 
  * Queue Helper: `queue_module:setup_with_options` accepts new optional
@@ -457,3 +464,10 @@
    cached function that needed to populate its value, or `kumo.time.sleep`.
    Filters are now invoked asynchronously, and calling these functions from a
    filter now works.
+
+ * A [retry_interval](../reference/kumo/make_queue_config/retry_interval.md) or
+   [max_retry_interval](../reference/kumo/make_queue_config/max_retry_interval.md)
+   of less than one second was treated as zero, and now backs off as
+   configured. Loading the spool at startup could hang or panic for a message
+   old enough to have had more than 65535 retry attempts, which a short
+   `max_retry_interval` makes possible. The attempt count now saturates.
