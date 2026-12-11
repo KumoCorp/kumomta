@@ -97,6 +97,21 @@ fn calc_due_defaults() {
 }
 
 #[test]
+fn unbounded_max_age() {
+    let config = QueueConfig {
+        retry_interval: Duration::from_secs(60),
+        max_retry_interval: None,
+        max_age: Duration::MAX,
+        ..Default::default()
+    };
+
+    k9::assert_equal!(config.get_max_age(), chrono::Duration::MAX);
+    // The delays are 60 * 2^n seconds. 47 of them sum to less than
+    // chrono::Duration::MAX. Adding the 48th would overflow it.
+    k9::assert_equal!(config.infer_num_attempts(chrono::Duration::MAX), 47);
+}
+
+#[test]
 fn spool_in_delay() {
     let config = QueueConfig {
         retry_interval: Duration::from_secs(2),

@@ -1,4 +1,5 @@
 use crate::parser::{Command, CommandVerb, MaybePartialCommand};
+use kumo_chrono_helper::SaturatingSum;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -139,25 +140,38 @@ impl SmtpClientTimeouts {
         }
     }
 
-    /// Compute theoretical maximum lifetime of a connection when
-    /// sending a single message
+    /// Compute theoretical maximum lifetime of a connection when sending one
+    /// message. Saturates at `Duration::MAX` when a timeout is configured as
+    /// effectively infinite.
     pub fn total_connection_lifetime_duration(&self) -> Duration {
-        self.connect_timeout
-            + self.banner_timeout
-            + self.ehlo_timeout
-            + self.auth_timeout
-            + self.mail_from_timeout
-            + self.rcpt_to_timeout
-            + self.data_timeout
-            + self.data_dot_timeout
-            + self.starttls_timeout
-            + self.idle_timeout
+        [
+            self.connect_timeout,
+            self.banner_timeout,
+            self.ehlo_timeout,
+            self.auth_timeout,
+            self.mail_from_timeout,
+            self.rcpt_to_timeout,
+            self.data_timeout,
+            self.data_dot_timeout,
+            self.starttls_timeout,
+            self.idle_timeout,
+        ]
+        .into_iter()
+        .saturating_sum()
     }
 
-    /// Compute theoretical maximum lifetime of a single message send
-    /// on an already established connection
+    /// Compute theoretical maximum lifetime of a message send on an
+    /// established connection. Saturates at `Duration::MAX` when a timeout is
+    /// configured as effectively infinite.
     pub fn total_message_send_duration(&self) -> Duration {
-        self.mail_from_timeout + self.rcpt_to_timeout + self.data_timeout + self.data_dot_timeout
+        [
+            self.mail_from_timeout,
+            self.rcpt_to_timeout,
+            self.data_timeout,
+            self.data_dot_timeout,
+        ]
+        .into_iter()
+        .saturating_sum()
     }
 }
 
@@ -494,6 +508,26 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn total_durations_saturate() {
+        let timeouts = SmtpClientTimeouts {
+            data_timeout: Duration::MAX,
+            ..Default::default()
+        };
+        k9::assert_equal!(timeouts.total_connection_lifetime_duration(), Duration::MAX);
+        k9::assert_equal!(timeouts.total_message_send_duration(), Duration::MAX);
+
+        let timeouts = SmtpClientTimeouts::default();
+        k9::assert_equal!(
+            timeouts.total_connection_lifetime_duration(),
+            Duration::from_secs(1690)
+        );
+        k9::assert_equal!(
+            timeouts.total_message_send_duration(),
+            Duration::from_secs(1200)
+        );
+    }
 
     #[test]
     fn remove_crlf() {

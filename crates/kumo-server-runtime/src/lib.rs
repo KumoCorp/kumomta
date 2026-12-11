@@ -1,4 +1,5 @@
 use anyhow::Context;
+use kumo_chrono_helper::SaturatingSum;
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::IntGaugeVec;
 use parking_lot::Mutex;
@@ -107,9 +108,9 @@ fn sample_runtime_metrics(last_busy: &mut HashMap<String, Duration>, pool: &str,
     set(&IDLE_BLOCKING_THREADS, metrics.num_idle_blocking_threads());
     set(&BLOCKING_QUEUE_DEPTH, metrics.blocking_queue_depth());
 
-    let busy: Duration = (0..metrics.num_workers())
+    let busy = (0..metrics.num_workers())
         .map(|worker| metrics.worker_total_busy_duration(worker))
-        .sum();
+        .saturating_sum();
     let previous = last_busy.insert(pool.to_string(), busy).unwrap_or_default();
     if let Ok(counter) = BUSY_SECONDS.get_metric_with_label_values(&[pool]) {
         counter.inc_by(busy.saturating_sub(previous).as_secs_f64());

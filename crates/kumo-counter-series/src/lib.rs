@@ -1,4 +1,4 @@
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{Instant, SaturatingSum};
 use tokio::time::Duration;
 
 pub struct CounterSeriesConfig {
@@ -121,7 +121,7 @@ impl CounterSeries {
     /// Returns the total tracked over the entire series duration
     pub fn sum(&mut self) -> u64 {
         let _idx = self.rotate_and_get_current_bucket();
-        self.buckets.iter().sum()
+        self.buckets.iter().copied().saturating_sum()
     }
 
     /// Returns the total tracked over a specific time duration.

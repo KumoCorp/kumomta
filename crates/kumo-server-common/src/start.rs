@@ -3,7 +3,7 @@ use crate::nodeid::NodeId;
 use anyhow::Context;
 use chrono::Utc;
 use config::RegisterFunc;
-use kumo_chrono_helper::DateTime;
+use kumo_chrono_helper::{DateTime, SaturatingSum};
 use kumo_machine_info::MachineInfo;
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::LifeCycle;
@@ -184,7 +184,11 @@ fn start_cpu_usage_monitor() {
 
             let num_cpus = sys.cpus().len() as i64;
 
-            let sys_usage = sys.cpus().iter().map(|cpu| cpu.cpu_usage()).sum::<f32>() as i64;
+            let sys_usage = sys
+                .cpus()
+                .iter()
+                .map(|cpu| cpu.cpu_usage())
+                .saturating_sum() as i64;
             SYS_CPU_USAGE.set(sys_usage);
             SYS_CPU_USAGE_NORM.set(sys_usage / num_cpus);
 

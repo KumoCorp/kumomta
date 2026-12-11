@@ -1,8 +1,8 @@
 use anyhow::anyhow;
 #[cfg(unix)]
 use chrono::Utc;
-use config::{get_or_create_module, get_or_create_sub_module};
-use kumo_chrono_helper::{DateTime, Instant};
+use config::{any_err, get_or_create_module, get_or_create_sub_module};
+use kumo_chrono_helper::{duration_from_secs_f64, DateTime, Instant};
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, UserDataFields};
 #[cfg(unix)]
@@ -10,7 +10,6 @@ use mod_time::Time;
 use std::fs::Metadata;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use tokio::time::Duration;
 
 mod file;
 
@@ -128,6 +127,9 @@ async fn cached_glob(
     _: Lua,
     (pattern, path, ttl): (String, Option<String>, Option<f32>),
 ) -> mlua::Result<Vec<String>> {
+    let ttl =
+        duration_from_secs_f64(f64::from(ttl.unwrap_or(DEFAULT_CACHE_TTL))).map_err(any_err)?;
+
     let key = GlobKey {
         pattern: pattern.to_string(),
         path: path.clone(),
@@ -139,8 +141,6 @@ async fn cached_glob(
     let result = glob(pattern.clone(), path.clone())
         .await
         .map_err(|err| format!("glob({pattern}, {path:?}): {err:#}"));
-
-    let ttl = Duration::from_secs_f32(ttl.unwrap_or(DEFAULT_CACHE_TTL));
 
     let expiration = Instant::now().saturating_add(ttl);
     CACHE

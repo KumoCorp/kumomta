@@ -2074,6 +2074,7 @@ name = "duration-serde"
 version = "0.1.0"
 dependencies = [
  "humantime",
+ "kumo-chrono-helper",
  "serde",
  "serde_json",
 ]
@@ -4242,6 +4243,7 @@ name = "kumo-server-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "kumo-chrono-helper",
  "kumo-prometheus",
  "kumo-server-memory",
  "libc",
@@ -5304,6 +5306,7 @@ dependencies = [
  "anyhow",
  "config",
  "dashmap",
+ "kumo-chrono-helper",
  "mlua",
  "mod-memoize",
  "serde",

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = {workspace=true}
 config = {path="../config"}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 dashmap.workspace = true
 tokio = {workspace=true, features=["sync"]}
 mod-memoize = { path = "../mod-memoize" }

@@ -1,6 +1,6 @@
 use config::{any_err, from_lua_value, get_or_create_sub_module, SerdeWrappedValue};
 use futures_util::StreamExt;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{duration_from_secs_f64, Instant};
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, LuaSerdeExt, MetaMethod, UserDataMethods, Value};
 use reqwest::header::HeaderMap;
@@ -129,7 +129,7 @@ impl LuaUserData for RequestWrapper {
 
         methods.add_method("timeout", |_, this, duration: Value| {
             let duration = match duration {
-                Value::Number(n) => std::time::Duration::from_secs_f64(n),
+                Value::Number(n) => duration_from_secs_f64(n).map_err(any_err)?,
                 Value::String(s) => {
                     let s = s.to_str()?;
                     humantime::parse_duration(&s).map_err(any_err)?
@@ -462,7 +462,7 @@ impl LuaUserData for WebSocketStream {
 
         methods.add_async_method("recv_batch", |lua, this, duration| async move {
             let duration = match duration {
-                Value::Number(n) => std::time::Duration::from_secs_f64(n),
+                Value::Number(n) => duration_from_secs_f64(n).map_err(any_err)?,
                 Value::String(s) => {
                     let s = s.to_str()?;
                     humantime::parse_duration(&s).map_err(any_err)?

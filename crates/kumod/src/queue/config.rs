@@ -175,8 +175,10 @@ impl QueueConfig {
         ONE_MINUTE
     }
 
+    /// Returns the configured max_age, clamped to `chrono::Duration::MAX`
+    /// for a value meant as "forever".
     pub fn get_max_age(&self) -> chrono::Duration {
-        chrono::Duration::from_std(self.max_age).unwrap()
+        chrono::Duration::from_std(self.max_age).unwrap_or(chrono::Duration::MAX)
     }
 
     pub fn infer_num_attempts(&self, age: chrono::Duration) -> u16 {
@@ -185,11 +187,13 @@ impl QueueConfig {
 
         loop {
             let delay = self.delay_for_attempt(num_attempts);
-            if elapsed + delay > age {
-                return num_attempts;
+            match elapsed.checked_add(&delay) {
+                Some(next) if next <= age => {
+                    elapsed = next;
+                    num_attempts += 1;
+                }
+                _ => return num_attempts,
             }
-            elapsed += delay;
-            num_attempts += 1;
         }
     }
 

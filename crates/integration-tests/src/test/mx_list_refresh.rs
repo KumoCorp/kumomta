@@ -1,7 +1,7 @@
 use crate::kumod::{DaemonWithMaildirOptions, MailGenParams};
 use anyhow::Context;
 use kumo_api_types::InspectQueueV1Request;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{Instant, SaturatingSum};
 use kumo_log_types::RecordType::Delivery;
 use rfc5321::SmtpClient;
 use serde_json::json;
@@ -135,7 +135,7 @@ async fn mx_list_refresh() -> anyhow::Result<()> {
         .wait_for_metric(
             Duration::from_secs(30),
             |m| m.name().as_str() == "connection_count" && m.label_is("service", &shared_service),
-            |conns| conns.iter().sum::<f64>() == 0.0,
+            |conns| conns.iter().copied().saturating_sum() == 0.0,
         )
         .await
         .context("waiting for shared site connection pool to drain")?;

@@ -5,7 +5,7 @@ use crate::{AsyncReadAndWrite, BoxedAsyncReadAndWrite};
 use bstr::ByteSlice;
 use hickory_proto::rr::rdata::TLSA;
 use hickory_proto::rr::Name;
-use kumo_chrono_helper::Instant;
+use kumo_chrono_helper::{Instant, SaturatingSum};
 use memchr::memmem::Finder;
 use nom_utils::DomainString;
 use openssl::x509::{X509Ref, X509};
@@ -547,10 +547,10 @@ impl SmtpClient {
     }
 
     async fn write_pipeline_request(&mut self, commands: &[Command]) -> Result<(), ClientError> {
-        let total_timeout: Duration = commands
+        let total_timeout = commands
             .iter()
             .map(|cmd| cmd.client_timeout_request(&self.timeouts))
-            .sum();
+            .saturating_sum();
 
         let mut lines: Vec<String> = vec![];
         let mut all: Vec<u8> = vec![];

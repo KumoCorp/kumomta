@@ -2,6 +2,7 @@
 //! which is made available under the terms of the Apache 2.0 License.
 //! This implementation allows for deserializing from integer and
 //! floating point values; they are assumed to represent seconds.
+use kumo_chrono_helper::duration_from_secs_f64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::time::Duration;
 
@@ -50,7 +51,7 @@ impl<'de> Deserialize<'de> for Wrap<Duration> {
             where
                 E: serde::de::Error,
             {
-                Ok(Duration::from_secs_f64(v))
+                duration_from_secs_f64(v).map_err(|err| E::custom(format!("{err:#}")))
             }
 
             fn visit_u64<E>(self, v: u64) -> Result<Duration, E>
@@ -185,5 +186,34 @@ mod test {
         let json = r#"{"time": 15.0}"#;
         let foo = serde_json::from_str::<Foo>(json).unwrap();
         assert_eq!(foo.time, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn large_float_clamps() {
+        #[derive(Serialize, Deserialize)]
+        struct Foo {
+            #[serde(with = "super")]
+            time: Duration,
+        }
+
+        let json = r#"{"time": 1e30}"#;
+        let foo = serde_json::from_str::<Foo>(json).unwrap();
+        assert_eq!(foo.time, Duration::MAX);
+    }
+
+    #[test]
+    fn negative_float_is_rejected() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Foo {
+            #[serde(with = "super")]
+            time: Duration,
+        }
+
+        let json = r#"{"time": -1.5}"#;
+        let err = serde_json::from_str::<Foo>(json).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "duration of -1.5 seconds is invalid because it is negative at line 1 column 13"
+        );
     }
 }
