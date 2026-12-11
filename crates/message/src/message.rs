@@ -27,6 +27,7 @@ use mailparsing::{
 use mlua::{IntoLua, LuaSerdeExt, UserData, UserDataMethods};
 #[cfg(feature = "impl")]
 use mod_dns_resolver::get_resolver_instance;
+use mta_sts::policy::PolicyMode;
 use parking_lot::Mutex;
 use rfc5321::parser::EnvelopeAddress;
 use serde::{Deserialize, Serialize};
@@ -239,6 +240,13 @@ impl ResidentData {
     }
 }
 
+/// The routing domain's policy from MX resolution, retained when the message enters the ready queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MxPolicy {
+    pub mta_sts: PolicyMode,
+    pub dnssec_secure: bool,
+}
+
 #[derive(Debug)]
 struct MessageInner {
     metadata: Option<ResidentMeta>,
@@ -246,6 +254,8 @@ struct MessageInner {
     flags: MessageFlags,
     num_attempts: u16,
     due: Option<DateTime<Utc>>,
+    // In-memory only; the next promotion selects a new policy.
+    ready_queue_policy: Option<MxPolicy>,
     _live: MessageGuard,
 }
 
@@ -477,6 +487,7 @@ impl Message {
                     flags: MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
+                    ready_queue_policy: None,
                     _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
@@ -511,6 +522,7 @@ impl Message {
                     flags,
                     num_attempts: 0,
                     due: None,
+                    ready_queue_policy: None,
                     _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
@@ -534,6 +546,7 @@ impl Message {
                     flags: flags | MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
+                    ready_queue_policy: None,
                     _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
@@ -545,6 +558,14 @@ impl Message {
         let meta_spool = get_meta_spool();
         let data = meta_spool.load(id).await?;
         Self::new_from_spool(id, data)
+    }
+
+    pub fn set_ready_queue_policy(&self, policy: Option<MxPolicy>) {
+        self.msg_and_id.inner.lock().ready_queue_policy = policy;
+    }
+
+    pub fn ready_queue_policy(&self) -> Option<MxPolicy> {
+        self.msg_and_id.inner.lock().ready_queue_policy
     }
 
     pub fn get_num_attempts(&self) -> u16 {
@@ -2981,11 +3002,30 @@ Body\r
         k9::assert_equal!(msg.get_due(), None);
     }
 
+    #[tokio::test]
+    async fn ready_queue_policy_survives_shrink_but_not_spool_reload() -> anyhow::Result<()> {
+        let msg = new_msg_body(MULTI_HEADER_CONTENT);
+        let policy = MxPolicy {
+            mta_sts: PolicyMode::Enforce,
+            dnssec_secure: true,
+        };
+        msg.set_ready_queue_policy(Some(policy));
+        let metadata = serde_json::to_vec(&msg.clone_meta_data().await?)?;
+
+        // Simulate a completed save before shrinking.
+        msg.msg_and_id.inner.lock().flags = MessageFlags::empty();
+        msg.shrink()?;
+        assert_eq!(msg.ready_queue_policy(), Some(policy));
+        let reloaded = Message::new_from_spool(*msg.id(), metadata)?;
+        assert!(reloaded.ready_queue_policy().is_none());
+        Ok(())
+    }
+
     #[cfg(all(test, target_pointer_width = "64"))]
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Message>(), 8);
-        assert_eq!(std::mem::size_of::<MessageInner>(), 32);
-        assert_eq!(std::mem::size_of::<MessageWithId>(), 72);
+        assert_eq!(std::mem::size_of::<MessageInner>(), 40);
+        assert_eq!(std::mem::size_of::<MessageWithId>(), 80);
     }
 }

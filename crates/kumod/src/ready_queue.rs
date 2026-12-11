@@ -39,7 +39,7 @@ use kumo_server_memory::{
 };
 use kumo_server_runtime::{get_named_runtime, spawn, Runtime};
 use mailexchanger::MailExchanger;
-use message::message::{MessageList, QueueNameComponents};
+use message::message::{MessageList, MxPolicy, QueueNameComponents};
 use message::Message;
 use parking_lot::FairMutex;
 use rfc5321::{EnhancedStatusCode, Response};
@@ -250,6 +250,13 @@ impl Fifo {
     }
 }
 
+pub(crate) fn mx_policy(mx: &MailExchanger) -> MxPolicy {
+    MxPolicy {
+        mta_sts: mx.mta_sts,
+        dnssec_secure: mx.is_secure,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReadyQueueName {
     pub name: String,
@@ -417,13 +424,15 @@ impl ReadyQueueManager {
         Ok(())
     }
 
+    /// An existing queue may belong to a different routing domain. Return the
+    /// policy for this admission, not the policy of the queue's creator.
     pub async fn resolve_by_queue_name(
         queue_name: &str,
         queue_config: &ConfigHandle<QueueConfig>,
         egress_source: &str,
         egress_pool: &str,
         config_epoch: ConfigEpoch,
-    ) -> anyhow::Result<ReadyQueueHandle> {
+    ) -> anyhow::Result<(ReadyQueueHandle, Option<MxPolicy>)> {
         let ReadyQueueConfig {
             name,
             site_name: _,
@@ -433,6 +442,7 @@ impl ReadyQueueManager {
         } = Self::compute_config(queue_name, queue_config, egress_source).await?;
 
         let activity = Activity::get(format!("ReadyQueueHandle {name}"))?;
+        let policy = mx.as_deref().map(mx_policy);
 
         let handle = MANAGER.queues.entry(name.clone()).or_insert_with(|| {
             let notify_maintainer = Arc::new(Notify::new());
@@ -480,7 +490,7 @@ impl ReadyQueueManager {
                 scheduled_queues: FairMutex::new(HashSet::new()),
             })
         });
-        Ok(handle.clone())
+        Ok((handle.clone(), policy))
     }
 
     async fn queue_config_maintainer() {

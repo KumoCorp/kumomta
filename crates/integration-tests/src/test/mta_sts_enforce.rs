@@ -368,19 +368,34 @@ async fn mta_sts_cleartext_veto_defers_enforce_domain() -> anyhow::Result<()> {
         "expected at least two deferrals, got {}: {records:#?}",
         deferrals.len()
     );
+    let plaintext_session = records
+        .iter()
+        .find(|r| r.kind == Delivery)
+        .and_then(|r| r.session_id)
+        .context("no delivery session")?;
     for deferral in &deferrals {
         k9::assert_equal!(
             deferral.recipient,
             vec!["user@enforce.example.com".to_string()]
         );
-        k9::assert_equal!(deferral.response.code, 451);
-        k9::assert_equal!(
-            deferral.response.content.as_str(),
-            "KumoMTA internal: enforce.example.com publishes an MTA-STS enforce \
-            policy requiring TLS, but the connection to \
-            unspecified->shared.example.com@smtp_client is cleartext; \
-            deferring rather than delivering without TLS"
-        );
+        if deferral.session_id == Some(plaintext_session) {
+            k9::assert_equal!(deferral.response.code, 451);
+            k9::assert_equal!(
+                deferral.response.content.as_str(),
+                "KumoMTA internal: enforce.example.com publishes an MTA-STS enforce \
+                policy requiring TLS, but the connection to \
+                unspecified->shared.example.com@smtp_client is cleartext; \
+                deferring rather than delivering without TLS"
+            );
+        } else {
+            k9::assert_equal!(deferral.response.code, 400);
+            k9::assert_equal!(
+                mask_peer_port(&deferral.response.content).as_str(),
+                "KumoMTA internal: failed to connect to any candidate hosts: tls policy is \
+                 Required but STARTTLS is not advertised by ResolvedAddress { name: \
+                 \"shared.example.com.\", addr: 127.0.0.1, is_secure: false }:{port}"
+            );
+        }
     }
 
     // Exactly one message reached the sink: nopolicy.example.com's.

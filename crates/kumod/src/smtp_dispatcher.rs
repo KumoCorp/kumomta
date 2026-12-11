@@ -21,7 +21,7 @@ use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::{ShutdownSubcription, ShuttingDownError};
 use kumo_server_runtime::spawn;
 use mailexchanger::{is_dane_enabled, mta_sts_mode_for_domain, PolicyMode, ResolvedMxAddresses};
-use message::message::QueueNameComponents;
+use message::message::{MxPolicy, QueueNameComponents};
 use message::Message;
 use rfc5321::parser::{EnvelopeAddress, ForwardPath, ReversePath};
 use rfc5321::{
@@ -181,6 +181,25 @@ impl MxListEntry {
             Self::Name(a) => a.to_string(),
             Self::Resolved(addr) => addr.addr.to_string(),
         }
+    }
+}
+
+/// On a plaintext connection an admitted enforce policy is always a floor.
+/// Otherwise, for another routing domain (or an explicit route), consult the
+/// domain at send time: its policy may have changed since admission.
+async fn sts_mode_for_plaintext(
+    admission: Option<MxPolicy>,
+    queue_domain: Option<&str>,
+    routing_domain: &str,
+    current_mode: impl std::future::Future<Output = PolicyMode>,
+) -> PolicyMode {
+    let same_domain = queue_domain.is_some_and(|name| {
+        name.trim_end_matches('.')
+            .eq_ignore_ascii_case(routing_domain.trim_end_matches('.'))
+    });
+    match admission {
+        Some(policy) if policy.mta_sts == PolicyMode::Enforce || same_domain => policy.mta_sts,
+        _ => current_mode.await,
     }
 }
 
@@ -470,6 +489,22 @@ impl SmtpDispatcher {
         let mut shutdown = ShutdownSubcription::get();
 
         let path_config = dispatcher.path_config.borrow();
+        // The ready queue guarantees the same permitted MX host set, not the
+        // same MTA-STS mode or DNSSEC status. Use the held message's admission policy.
+        let message_policy = if dispatcher.mx.is_some() && path_config.tls_mode == TlsMode::StartTls
+        {
+            let Some(policy) = dispatcher
+                .msgs
+                .first()
+                .and_then(Message::ready_queue_policy)
+            else {
+                self.addresses.clear(); // Trying another MX cannot recover admission context.
+                anyhow::bail!("message has no ready-queue MX policy");
+            };
+            Some(policy)
+        } else {
+            None // Explicit mx_list and implicit TLS retain their own setup semantics.
+        };
         if let Some(throttle) = path_config.max_connection_rate {
             loop {
                 let result = throttle
@@ -537,7 +572,6 @@ impl SmtpDispatcher {
 
         let ehlo_name = self.ehlo_name.to_string();
         let mx_host = address.name.to_string();
-        let enable_tls = path_config.enable_tls;
         let port = dispatcher
             .egress_source
             .remote_port
@@ -715,7 +749,7 @@ impl SmtpDispatcher {
                     &ehlo_name,
                     helo_verb,
                     has_tls,
-                    enable_tls,
+                    message_policy,
                 )
                 .await?
             }
@@ -792,8 +826,9 @@ impl SmtpDispatcher {
         ehlo_name: &str,
         helo_verb: &str,
         has_tls: bool,
-        mut enable_tls: Tls,
+        policy: Option<MxPolicy>,
     ) -> anyhow::Result<bool> {
+        let mut enable_tls = path_config.enable_tls;
         let broken_tls = self.has_broken_tls(&dispatcher.name);
 
         let mut dane_tlsa = vec![];
@@ -824,8 +859,8 @@ impl SmtpDispatcher {
             // the host's address records to have been securely (DNSSEC)
             // resolved; the TLSA records are queried against the MX host
             // (RFC 7672 section 3.2.2), not the envelope/routing domain.
-            let mx_selection_secure = match &dispatcher.mx {
-                Some(mx) => mx.is_secure,
+            let mx_selection_secure = match policy {
+                Some(policy) => policy.dnssec_secure,
                 // No DNS MX RRset: a locally-configured mx_list, trusted only
                 // when the operator opted in via treat_mx_list_as_secure.
                 None => self.treat_mx_list_as_secure,
@@ -933,15 +968,10 @@ impl SmtpDispatcher {
                 .diagnostic(Level::INFO, || format!("DANE is not enabled for this path"));
         }
 
-        // Apply the TLS posture from any MTA-STS policy that was resolved
-        // during MX resolution. Host gating is already structural: resolution
-        // pruned disallowed hosts and isolated impossible domains, so the
-        // pinned mx's policy is always satisfiable by the candidate hosts.
-        // We consult it here only for TLS posture, and only when this egress
-        // path opts in via enable_mta_sts. The `mta_sts_eligible` guard
-        // preserves DANE precedence (DANE clears it when TLSA is present).
+        // MX resolution already applied MTA-STS host filtering. Apply the retained
+        // policy's TLS mode here, unless usable DANE records take precedence.
         if mta_sts_eligible && path_config.enable_mta_sts {
-            match dispatcher.mx.as_ref().map(|mx| mx.mta_sts) {
+            match policy.map(|p| p.mta_sts) {
                 Some(PolicyMode::Enforce) => {
                     enable_tls = enable_tls.at_least(Tls::Required);
                     self.tracer.diagnostic(Level::INFO, || {
@@ -1153,13 +1183,7 @@ impl SmtpDispatcher {
             }));
         }
 
-        if !enable_mta_sts {
-            // No MTA-STS policy to enforce
-            return Ok(None);
-        }
-
-        if self.tls_info.is_some() {
-            // We're using TLS, which satisfies the policy
+        if !enable_mta_sts || self.tls_info.is_some() {
             return Ok(None);
         }
 
@@ -1170,19 +1194,13 @@ impl SmtpDispatcher {
             .as_deref()
             .unwrap_or(&components.domain);
 
-        // `dispatcher.mx` may belong to a different domain than this message is
-        // routing to, since several domains can share one connection. Reuse it,
-        // without re-resolving, only when its domain matches this message's
-        // routing domain.
-        let pinned = dispatcher.mx.as_ref().filter(|mx| {
-            mx.domain_name
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(routing_domain.trim_end_matches('.'))
-        });
-        let mta_sts = match pinned {
-            Some(mx) => mx.mta_sts,
-            None => mta_sts_mode_for_domain(routing_domain, None).await,
-        };
+        let mta_sts = sts_mode_for_plaintext(
+            msg.ready_queue_policy(),
+            dispatcher.mx.as_ref().map(|mx| mx.domain_name.as_str()),
+            routing_domain,
+            mta_sts_mode_for_domain(routing_domain, None),
+        )
+        .await;
 
         if mta_sts != PolicyMode::Enforce {
             return Ok(None);
@@ -1785,4 +1803,28 @@ async fn classify_record(response: &Response) -> (RecordType, IsTooManyRecipient
     };
 
     (record_type, too_many)
+}
+
+#[cfg(test)]
+mod tls_evidence_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plaintext_honors_enforce_discovered_after_sibling_admission() {
+        use PolicyMode::{Enforce, None as NoPolicy};
+        let mode = |admitted, queue_domain, current| {
+            sts_mode_for_plaintext(
+                Some(MxPolicy {
+                    mta_sts: admitted,
+                    dnssec_secure: false,
+                }),
+                Some(queue_domain),
+                "sibling.example",
+                std::future::ready(current),
+            )
+        };
+        assert_eq!(mode(NoPolicy, "owner.example", Enforce).await, Enforce);
+        assert_eq!(mode(Enforce, "owner.example", NoPolicy).await, Enforce);
+        assert_eq!(mode(NoPolicy, "SIBLING.EXAMPLE.", Enforce).await, NoPolicy);
+    }
 }

@@ -31,6 +31,7 @@ lruttl = {path="../lruttl", optional=true}
 mailparsing = {path="../mailparsing"}
 memchr.workspace = true
 mod-mimepart = {path="../mod-mimepart", optional=true}
+mta-sts = {path="../mta-sts"}
 mlua = {workspace=true, features=["vendored", "macros", "lua54", "async", "send", "serialize"], optional=true}
 parking_lot.workspace = true
 rand = {workspace=true}

@@ -290,6 +290,9 @@
    stays in force when the domain's MX or policy lookups fail. Thanks to
    @terrorobe! #674
 
+ * For normal MX delivery, KumoMTA uses each message's TLS requirements when
+   opening a connection.
+
  * DANE: new
    [kumo.dns.set_dane_enabled](../reference/kumo.dns/set_dane_enabled.md)
    (default off). When enabled, a domain that is not DNSSEC-secure but shares
