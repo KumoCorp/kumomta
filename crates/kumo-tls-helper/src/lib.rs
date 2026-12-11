@@ -105,6 +105,35 @@ impl RustlsCacheKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct OpensslCacheKey {
+    insecure: bool,
+    // The TLSA records themselves are set on each connection
+    dane: bool,
+    certificate_from_pem: Option<Arc<Box<[u8]>>>,
+    private_key_from_pem: Option<Arc<Box<[u8]>>>,
+    openssl_cipher_list: Option<String>,
+    openssl_cipher_suites: Option<String>,
+    openssl_options: Option<SslOptions>,
+}
+
+lruttl::declare_cache! {
+/// Caches the OpenSSL connector for the RFC5321 SMTP client
+static OPENSSL_CACHE: LruCacheWithTtl<OpensslCacheKey, openssl::ssl::SslConnector>::new("openssl_connector", 32);
+}
+
+impl OpensslCacheKey {
+    fn get(&self) -> Option<openssl::ssl::SslConnector> {
+        OPENSSL_CACHE.get(self)
+    }
+
+    async fn set(self, value: openssl::ssl::SslConnector) {
+        // Same lifetime as RUSTLS_CACHE
+        let expiration = Instant::now().saturating_add(Duration::from_secs(15 * 60));
+        OPENSSL_CACHE.insert(self, value, expiration).await;
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TlsOptions {
     pub insecure: bool,
@@ -238,13 +267,26 @@ impl TlsOptions {
         }
     }
 
-    /// Build an OpenSSL connector configuration for use with DANE TLSA or
-    /// when OpenSSL-specific features are needed.
-    pub fn build_openssl_connector(
-        &self,
-        hostname: &str,
-    ) -> Result<openssl::ssl::ConnectConfiguration, OpensslConnectorError> {
-        tracing::trace!("build_openssl_connector for {hostname}");
+    fn openssl_cache_key(&self) -> OpensslCacheKey {
+        OpensslCacheKey {
+            insecure: self.insecure,
+            dane: !self.dane_tlsa.is_empty(),
+            certificate_from_pem: self.certificate_from_pem.clone(),
+            private_key_from_pem: self.private_key_from_pem.clone(),
+            openssl_cipher_list: self.openssl_cipher_list.clone(),
+            openssl_cipher_suites: self.openssl_cipher_suites.clone(),
+            openssl_options: self.openssl_options,
+        }
+    }
+
+    /// Building a connector loads the system certificate store, so it is
+    /// cached and shared between connections that use the same options.
+    async fn openssl_connector(&self) -> Result<openssl::ssl::SslConnector, OpensslConnectorError> {
+        let key = self.openssl_cache_key();
+        if let Some(connector) = key.get() {
+            return Ok(connector);
+        }
+
         let mut builder =
             openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client())?;
 
@@ -293,6 +335,19 @@ impl TlsOptions {
         }
 
         let connector = builder.build();
+        key.set(connector.clone()).await;
+
+        Ok(connector)
+    }
+
+    /// Build an OpenSSL connector configuration for use with DANE TLSA or
+    /// when OpenSSL-specific features are needed.
+    pub async fn build_openssl_connector(
+        &self,
+        hostname: &str,
+    ) -> Result<openssl::ssl::ConnectConfiguration, OpensslConnectorError> {
+        tracing::trace!("build_openssl_connector for {hostname}");
+        let connector = self.openssl_connector().await?;
 
         let mut config = connector.configure()?;
 
@@ -406,5 +461,69 @@ mod danger {
         fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
             self.0.signature_verification_algorithms.supported_schemes()
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use openssl::ssl::Ssl;
+
+    async fn ssl_for(options: &TlsOptions, hostname: &str) -> Ssl {
+        options
+            .build_openssl_connector(hostname)
+            .await
+            .unwrap()
+            .into_ssl(hostname)
+            .unwrap()
+    }
+
+    fn tlsa(digest: u8) -> TLSA {
+        TLSA::new(
+            CertUsage::DaneEe,
+            Selector::Spki,
+            Matching::Sha256,
+            vec![digest; 32],
+        )
+    }
+
+    #[tokio::test]
+    async fn openssl_context_is_shared() {
+        let options = TlsOptions {
+            insecure: true,
+            ..Default::default()
+        };
+        let a = ssl_for(&options, "mx.example.com").await;
+        let b = ssl_for(&options, "mx.example.net").await;
+        assert!(std::ptr::eq(a.ssl_context(), b.ssl_context()));
+
+        let verifying = TlsOptions {
+            insecure: false,
+            ..options
+        };
+        let c = ssl_for(&verifying, "mx.example.com").await;
+        assert!(!std::ptr::eq(a.ssl_context(), c.ssl_context()));
+    }
+
+    #[tokio::test]
+    async fn openssl_dane_context_is_shared() {
+        let plain = TlsOptions {
+            openssl_cipher_list: Some("HIGH".to_string()),
+            ..Default::default()
+        };
+        let dane_a = TlsOptions {
+            dane_tlsa: vec![tlsa(1)],
+            ..plain.clone()
+        };
+        let dane_b = TlsOptions {
+            dane_tlsa: vec![tlsa(2)],
+            ..plain.clone()
+        };
+
+        let plain = ssl_for(&plain, "mx.example.com").await;
+        let a = ssl_for(&dane_a, "mx.example.com").await;
+        let b = ssl_for(&dane_b, "mx.example.net").await;
+        assert!(std::ptr::eq(a.ssl_context(), b.ssl_context()));
+        assert!(!std::ptr::eq(plain.ssl_context(), a.ssl_context()));
     }
 }
