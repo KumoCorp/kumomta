@@ -76,7 +76,9 @@ end)
 
 kumo.on('smtp_server_message_received', function(msg)
   local recipient = msg:recipient()
-  if recipient.domain == 'refresh.example.com' and recipient.user == 'second' then
+  if
+    recipient.domain == 'refresh.example.com' and recipient.user == 'second'
+  then
     set_policies(ENFORCE)
     -- Admit the next message after normal MX cache expiry, without flushing
     -- the ready queue, its cached name, or its live connection.
@@ -92,13 +94,21 @@ end)
 
 if FAILURE_BACKLOG then
   kumo.on('requeue_message', function(msg)
-    if msg:recipient().email ~= 'first@enforce.example.com' or msg:num_attempts() ~= 0 then
+    if
+      msg:recipient().email ~= 'first@enforce.example.com'
+      or msg:num_attempts() ~= 0
+    then
       return
     end
     -- This dispatcher still holds the only connection slot. Queue the next
     -- enforce message and its permissive sibling in FIFO order before it exits.
-    for _, recipient in ipairs { 'second@enforce.example.com', 'queued@nopolicy.example.com' } do
-      kumo.inject_message(kumo.make_message(msg:sender().email, recipient, msg:get_data()))
+    for _, recipient in ipairs {
+      'second@enforce.example.com',
+      'queued@nopolicy.example.com',
+    } do
+      kumo.inject_message(
+        kumo.make_message(msg:sender().email, recipient, msg:get_data())
+      )
     end
   end)
 end
