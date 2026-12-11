@@ -145,6 +145,12 @@
    whose client disconnected) no longer cancels the cache population function.
    The new `detached` memoize option can be used to override this if needed.  #602
 
+ * [kumo.memoize](../reference/kumo/memoize.md) caches with `allow_stale_reads`
+   now return an expired value immediately while one refresh runs, rather than
+   making callers wait up to `populate_timeout` for it. A refresh that fails,
+   or a detached refresh that times out, keeps the expired value rather than
+   caching the error.
+
  * New [kumo.serde.load_files](../reference/kumo.serde/load_files.md) efficiently
    reads and parses a list of JSON and TOML files in a single call.
    The `policy-extras.policy_utils` helper gained a matching `load_json_or_toml_files`.
