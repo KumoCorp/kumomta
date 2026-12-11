@@ -6,6 +6,7 @@ use crate::top::timeseries::*;
 use clap::Parser;
 use crossterm::event::Event;
 use futures::StreamExt;
+use kumo_chrono_helper::interval;
 use ratatui::prelude::*;
 use ratatui::Terminal;
 use reqwest::Url;
@@ -24,7 +25,7 @@ mod timeseries;
 /// Continually update and show what's happening in kumod
 #[derive(Debug, Parser)]
 pub struct TopCommand {
-    #[arg(long, default_value = "1")]
+    #[arg(long, default_value = "1", value_parser = clap::value_parser!(u64).range(1..))]
     update_interval: u64,
 }
 
@@ -154,7 +155,7 @@ impl TopCommand {
             )),
         );
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(self.update_interval));
+        let mut ticker = interval(Duration::from_secs(self.update_interval))?;
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {

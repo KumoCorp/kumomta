@@ -533,7 +533,9 @@ mod tests {
         let mut timeq = QuadTimeQ::new(Duration::from_secs(3));
         assert!(timeq.is_empty());
         let msg1 = new_msg();
-        msg1.delay_by(chrono::Duration::seconds(10)).await.unwrap();
+        msg1.delay_by(chrono::Duration::try_seconds(10).unwrap())
+            .await
+            .unwrap();
         assert!(timeq.insert(msg1.clone()).is_ok());
         assert!(timeq.insert(msg1.clone()).is_ok());
         assert_eq!(timeq.len(), 1);

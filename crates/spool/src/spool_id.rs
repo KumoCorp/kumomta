@@ -166,6 +166,7 @@ impl SpoolId {
 #[cfg(test)]
 mod test {
     use super::*;
+    use kumo_chrono_helper::SECOND;
 
     #[test]
     fn roundtrip_path() {
@@ -218,7 +219,7 @@ mod test {
 
         let delta = derived.created().signed_duration_since(id.created()).abs();
         assert!(
-            delta < Duration::seconds(1),
+            delta < SECOND,
             "derived timestamp {} should be close to source {}, delta {delta:?}",
             derived.created(),
             id.created()

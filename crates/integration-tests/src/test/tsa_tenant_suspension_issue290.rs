@@ -54,7 +54,7 @@ async fn tsa_tenant_suspension_issue290() -> anyhow::Result<()> {
     // into the ready queue. This was the problematic case in the original
     // issue.
     let attempt = DateTime::now()
-        .checked_add_signed(chrono::Duration::seconds(3))
+        .checked_add_signed(chrono::Duration::try_seconds(3).unwrap())
         .unwrap()
         .to_rfc3339();
     let response = MailGenParams {

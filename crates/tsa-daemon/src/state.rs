@@ -1138,7 +1138,7 @@ mod tests {
                 value: toml::Value::Integer(3),
             },
             expires: DateTime::now()
-                .checked_add_signed(chrono::Duration::hours(1))
+                .checked_add_signed(kumo_chrono_helper::HOUR)
                 .unwrap(),
         }
     }
@@ -1317,7 +1317,7 @@ connection_limit = 3
         let base = DateTime::now();
         // A record timestamped 10 minutes later arrives first...
         let later = make_record_at(
-            base.checked_add_signed(chrono::Duration::minutes(10))
+            base.checked_add_signed(chrono::Duration::try_minutes(10).unwrap())
                 .unwrap(),
             "two.example.com",
         );
@@ -1492,10 +1492,10 @@ connection_limit = 3
         // out true whichever override's expiry sorts first in the export. The
         // two renderings differ only in the order of the two options.
         let early = DateTime::now()
-            .checked_add_signed(chrono::Duration::minutes(10))
+            .checked_add_signed(chrono::Duration::try_minutes(10).unwrap())
             .unwrap();
         let late = DateTime::now()
-            .checked_add_signed(chrono::Duration::minutes(20))
+            .checked_add_signed(chrono::Duration::try_minutes(20).unwrap())
             .unwrap();
 
         // Pinned override expires first and sorts ahead of the rolled-up one.

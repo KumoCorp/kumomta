@@ -581,7 +581,7 @@ impl Queue {
             .requeue_message_internal(
                 msg,
                 IncrementAttempts::No,
-                Some(chrono::Duration::seconds(0)),
+                Some(chrono::Duration::zero()),
                 context,
             )
             .await
@@ -616,7 +616,7 @@ impl Queue {
             .requeue_message_internal(
                 msg,
                 IncrementAttempts::No,
-                Some(chrono::Duration::seconds(0)),
+                Some(chrono::Duration::zero()),
                 context,
             )
             .await
@@ -687,7 +687,7 @@ impl Queue {
             .requeue_message_internal(
                 msg,
                 IncrementAttempts::No,
-                Some(chrono::Duration::seconds(0)),
+                Some(chrono::Duration::zero()),
                 context,
             )
             .await
