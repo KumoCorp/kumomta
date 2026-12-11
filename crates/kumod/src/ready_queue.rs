@@ -39,7 +39,7 @@ use kumo_server_memory::{
 };
 use kumo_server_runtime::{get_named_runtime, spawn, Runtime};
 use mailexchanger::MailExchanger;
-use message::message::{MessageList, QueueNameComponents};
+use message::message::{MessageList, MxPolicy, QueueNameComponents};
 use message::Message;
 use parking_lot::FairMutex;
 use rfc5321::{EnhancedStatusCode, Response};
@@ -250,6 +250,13 @@ impl Fifo {
     }
 }
 
+pub(crate) fn mx_policy(mx: &MailExchanger) -> MxPolicy {
+    MxPolicy {
+        mta_sts: mx.mta_sts,
+        dnssec_secure: mx.is_secure,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReadyQueueName {
     pub name: String,
@@ -417,13 +424,15 @@ impl ReadyQueueManager {
         Ok(())
     }
 
+    /// An existing queue may belong to a different routing domain. Return the
+    /// policy for this admission, not the policy of the queue's creator.
     pub async fn resolve_by_queue_name(
         queue_name: &str,
         queue_config: &ConfigHandle<QueueConfig>,
         egress_source: &str,
         egress_pool: &str,
         config_epoch: ConfigEpoch,
-    ) -> anyhow::Result<ReadyQueueHandle> {
+    ) -> anyhow::Result<(ReadyQueueHandle, Option<MxPolicy>)> {
         let ReadyQueueConfig {
             name,
             site_name: _,
@@ -433,6 +442,7 @@ impl ReadyQueueManager {
         } = Self::compute_config(queue_name, queue_config, egress_source).await?;
 
         let activity = Activity::get(format!("ReadyQueueHandle {name}"))?;
+        let policy = mx.as_deref().map(mx_policy);
 
         let handle = MANAGER.queues.entry(name.clone()).or_insert_with(|| {
             let notify_maintainer = Arc::new(Notify::new());
@@ -480,7 +490,7 @@ impl ReadyQueueManager {
                 scheduled_queues: FairMutex::new(HashSet::new()),
             })
         });
-        Ok(handle.clone())
+        Ok((handle.clone(), policy))
     }
 
     async fn queue_config_maintainer() {
@@ -1694,6 +1704,11 @@ impl Drop for ReadyQueue {
     }
 }
 
+/// Excludes the failed MX plan from the shared queue's backoff counter.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct MessagePolicyFailure(pub anyhow::Error);
+
 #[derive(Copy, Clone, Debug)]
 pub enum AttemptConnectionDisposition {
     ConnectedNew,
@@ -1987,12 +2002,15 @@ impl Dispatcher {
             UnplumbedSource,
             ProxyConnect,
             ProxyUnplumbedSource,
+            MessagePolicy,
             Other,
         }
 
         impl ConnectionFailureKind {
             fn classify(err: &anyhow::Error) -> Self {
-                if let Some(bind) = err_match_anyhow::<BindError>(err) {
+                if err.is::<MessagePolicyFailure>() {
+                    Self::MessagePolicy
+                } else if let Some(bind) = err_match_anyhow::<BindError>(err) {
                     if bind.is_unplumbed() {
                         Self::UnplumbedSource
                     } else {
@@ -2092,7 +2110,10 @@ impl Dispatcher {
                                 "All failures are related to proxy connection issues. \
                                  Is the proxy infrastructure online and healthy? "
                             }
-                            Some(ConnectionFailureKind::Other) | None => "",
+                            Some(
+                                ConnectionFailureKind::Other | ConnectionFailureKind::MessagePolicy,
+                            )
+                            | None => "",
                         };
 
                         for msg in dispatcher.msgs.drain(..) {
@@ -2136,11 +2157,13 @@ impl Dispatcher {
                             dispatcher.metrics.inc_transfail();
                         }
 
-                        if consecutive_connection_failures.fetch_add(1, Ordering::SeqCst)
-                            > dispatcher
-                                .path_config
-                                .borrow()
-                                .consecutive_connection_failures_before_delay
+                        if !connection_failure_classifications
+                            .contains(&ConnectionFailureKind::MessagePolicy)
+                            && consecutive_connection_failures.fetch_add(1, Ordering::SeqCst)
+                                > dispatcher
+                                    .path_config
+                                    .borrow()
+                                    .consecutive_connection_failures_before_delay
                         {
                             dispatcher.delay_ready_queue().await;
                         }
@@ -2184,6 +2207,7 @@ impl Dispatcher {
             }
 
             connection_failures.clear();
+            connection_failure_classifications.clear();
             consecutive_connection_failures.store(0, Ordering::SeqCst);
 
             let _timer_rollup = dispatcher.metrics.deliver_message_rollup.start_timer();

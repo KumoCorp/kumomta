@@ -41,10 +41,8 @@ domain resolves to a *site_name* prefixed with `[dane-insecure]`. Since the
 *site_name* is the ready-queue key, the prefixed domain gets a ready queue of
 its own.
 
-Without the tag, this insecure domain could share a ready queue with an
-untagged, DNSSEC-secure sibling domain that resolves to the same MX hosts. A
-connection the insecure domain opened on that shared queue would not be
-DANE-authenticated, even though the secure sibling's policy requires it.
+The tag keeps the insecure domain's connections in a separate pool from an
+untagged, DNSSEC-secure sibling on the same hosts.
 
 The remaining cases are left untagged and keep sharing the common ready queue:
 

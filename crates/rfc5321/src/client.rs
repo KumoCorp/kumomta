@@ -6,6 +6,7 @@ use bstr::ByteSlice;
 use hickory_proto::rr::rdata::TLSA;
 use hickory_proto::rr::Name;
 use kumo_chrono_helper::{Instant, SaturatingSum};
+use kumo_tls_helper::OpensslConnectorError;
 use memchr::memmem::Finder;
 use nom_utils::DomainString;
 use openssl::x509::{X509Ref, X509};
@@ -75,6 +76,19 @@ pub enum ClientError {
     SslErrorStack(#[from] openssl::error::ErrorStack),
     #[error("No usable DANE TLSA records for {hostname}: {tlsa:?}")]
     NoUsableDaneTlsa { hostname: String, tlsa: Vec<TLSA> },
+}
+
+impl From<OpensslConnectorError> for ClientError {
+    fn from(error: OpensslConnectorError) -> Self {
+        match error {
+            OpensslConnectorError::NoUsableDaneTlsa { hostname, tlsa } => {
+                Self::NoUsableDaneTlsa { hostname, tlsa }
+            }
+            OpensslConnectorError::SslErrorStack(_) => Self::FailedToBuildConnector {
+                error: error.to_string(),
+            },
+        }
+    }
 }
 
 impl ClientError {
@@ -892,16 +906,13 @@ impl SmtpClient {
 
     async fn tls_handshake(&mut self, options: TlsOptions) -> Result<TlsStatus, ClientError> {
         let mut handshake_error = None;
+        let mut certificate_rejected = false;
         let mut tls_info = TlsInformation::default();
 
         let stream: Option<BoxedAsyncReadAndWrite> = if options.prefer_openssl
             || !options.dane_tlsa.is_empty()
         {
-            let connector = options
-                .build_openssl_connector(&self.hostname)
-                .map_err(|error| ClientError::FailedToBuildConnector {
-                    error: error.to_string(),
-                })?;
+            let connector = options.build_openssl_connector(&self.hostname)?;
             let ssl = connector.into_ssl(self.hostname.as_str())?;
 
             let stream = match self.socket.take() {
@@ -919,6 +930,8 @@ impl SmtpClient {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
+                    certificate_rejected = !options.insecure
+                        && ssl_stream.ssl().verify_result() != openssl::x509::X509VerifyResult::OK;
                     handshake_error.replace(format!("{err:#}"));
                 }
                 Err(_elapsed) => {
@@ -997,6 +1010,11 @@ impl SmtpClient {
                     Some(Box::new(stream) as BoxedAsyncReadAndWrite)
                 }
                 Ok(Err(err)) => {
+                    certificate_rejected = matches!(
+                        err.get_ref()
+                            .and_then(|e| e.downcast_ref::<rustls::Error>()),
+                        Some(rustls::Error::InvalidCertificate(_))
+                    );
                     handshake_error.replace(format!("{err:#}"));
                     None
                 }
@@ -1038,7 +1056,10 @@ impl SmtpClient {
             self.socket.replace(stream);
         }
         Ok(match handshake_error {
-            Some(error) => TlsStatus::FailedHandshake(error),
+            Some(message) => TlsStatus::FailedHandshake(TlsHandshakeError {
+                message,
+                certificate_rejected,
+            }),
             None => TlsStatus::Info(tls_info),
         })
     }
@@ -1269,9 +1290,19 @@ pub struct BatchSendSuccess {
     pub rcpt_responses: Vec<Response>,
 }
 
+#[derive(Debug, Error, PartialEq, Eq, Serialize, Deserialize, Clone)]
+#[error("{message}")]
+#[serde(transparent)]
+pub struct TlsHandshakeError {
+    message: String,
+    // Used at connection time for failure accounting; keep the serialized error a string.
+    #[serde(skip)]
+    pub certificate_rejected: bool,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
 pub enum TlsStatus {
-    FailedHandshake(String),
+    FailedHandshake(TlsHandshakeError),
     Info(TlsInformation),
 }
 
@@ -1352,6 +1383,23 @@ fn parse_server_name(input: &str) -> Result<ServerName<'static>, ClientError> {
 mod test {
     use super::*;
     use crate::parser::{EnvelopeAddress, ReversePath};
+
+    #[test]
+    fn dane_setup_error_remains_distinct_from_a_broken_connector() {
+        let error = OpensslConnectorError::NoUsableDaneTlsa {
+            hostname: "mx.example".to_string(),
+            tlsa: vec![],
+        };
+        assert!(matches!(
+            ClientError::from(error),
+            ClientError::NoUsableDaneTlsa { .. }
+        ));
+        let error = OpensslConnectorError::SslErrorStack("bad client certificate".to_string());
+        assert!(matches!(
+            ClientError::from(error),
+            ClientError::FailedToBuildConnector { .. }
+        ));
+    }
 
     #[test]
     fn test_stuffing() {

@@ -4892,6 +4892,7 @@ dependencies = [
  "mlua",
  "mod-dns-resolver",
  "mod-mimepart",
+ "mta-sts",
  "parking_lot",
  "rand 0.8.8",
  "rfc5321",
