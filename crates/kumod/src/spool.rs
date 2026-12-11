@@ -303,6 +303,7 @@ impl SpoolManager {
                 spool: match kind {
                     SpoolKind::LocalDisk => {
                         tracing::error!(
+                            target: config::DEPRECATION_TARGET,
                             "spool '{}' uses the deprecated LocalDisk kind, which will \
                              be removed in a future release. Plan your migration to \
                              RocksDB.",
