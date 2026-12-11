@@ -23,14 +23,37 @@ async fn submit(client: &mut SmtpClient, recipient: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-#[tokio::test]
-async fn permissive_message_can_connect_after_enforce_deferral() -> anyhow::Result<()> {
-    let mut daemon = DaemonWithMaildirOptions::new()
+enum TlsFailure {
+    MessageRequiresStartTls,
+    PathRequiresStartTls,
+    MessageRequiresValidCertificate,
+}
+
+async fn check_shared_backoff(failure: TlsFailure) -> anyhow::Result<()> {
+    let (path_tls, sibling_outcome, expected_failure) = match failure {
+        TlsFailure::MessageRequiresStartTls => {
+            ("Opportunistic", Delivery, "STARTTLS is not advertised")
+        }
+        TlsFailure::PathRequiresStartTls => {
+            ("Required", TransientFailure, "STARTTLS is not advertised")
+        }
+        TlsFailure::MessageRequiresValidCertificate => (
+            "OpportunisticInsecure",
+            Delivery,
+            "certificate verify failed",
+        ),
+    };
+    let options = DaemonWithMaildirOptions::new()
         .policy_file("mta-sts-shared-queue.lua")
-        .env("KUMOD_HIDE_STARTTLS", "1")
-        .env("KUMOD_TEST_STS_FAILURE_BACKLOG", "1")
-        .start()
-        .await?;
+        .env("KUMOD_SHARED_MX_TLS", path_tls)
+        .env("KUMOD_TEST_STS_FAILURE_BACKLOG", "1");
+    let options = match failure {
+        TlsFailure::MessageRequiresValidCertificate => {
+            options.env("KUMOD_TEST_REMEMBER_BROKEN_TLS", "1 minute")
+        }
+        _ => options.env("KUMOD_HIDE_STARTTLS", "1"),
+    };
+    let mut daemon = options.start().await?;
     let mut client = daemon.smtp_client().await?;
     // The fixture queues the other two messages during the first deferral.
     let first = "first@enforce.example.com";
@@ -59,22 +82,47 @@ async fn permissive_message_can_connect_after_enforce_deferral() -> anyhow::Resu
             .with_context(|| format!("no first-attempt outcome for {recipient}"))
     };
     let outcome = first_attempt(sibling)?;
-    k9::assert_equal!(outcome.kind, Delivery);
-    assert!(outcome.tls_cipher.is_none());
+    k9::assert_equal!(outcome.kind, sibling_outcome);
+    if sibling_outcome == TransientFailure {
+        anyhow::ensure!(
+            outcome
+                .response
+                .content
+                .contains("bulk delay of ready queue"),
+            "{:?}",
+            outcome.response
+        );
+    } else {
+        assert_eq!(
+            outcome.tls_cipher.is_some(),
+            matches!(failure, TlsFailure::MessageRequiresValidCertificate)
+        );
+    }
     for recipient in [first, second] {
         let failure = first_attempt(recipient)?;
         k9::assert_equal!(failure.site, outcome.site);
         anyhow::ensure!(
-            failure.kind == TransientFailure
-                && failure
-                    .response
-                    .content
-                    .contains("STARTTLS is not advertised"),
+            failure.kind == TransientFailure && failure.response.content.contains(expected_failure),
             "{:?}",
             failure.response
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn permissive_message_can_connect_after_enforce_deferral() -> anyhow::Result<()> {
+    check_shared_backoff(TlsFailure::MessageRequiresStartTls).await
+}
+
+#[tokio::test]
+async fn tls_failure_for_the_entire_egress_path_still_triggers_backoff() -> anyhow::Result<()> {
+    check_shared_backoff(TlsFailure::PathRequiresStartTls).await
+}
+
+#[tokio::test]
+async fn enforce_cert_rejection_preserves_starttls_for_other_mail() -> anyhow::Result<()> {
+    check_shared_backoff(TlsFailure::MessageRequiresValidCertificate).await
 }
 
 fn trusted_sink(

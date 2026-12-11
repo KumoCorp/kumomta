@@ -1704,6 +1704,11 @@ impl Drop for ReadyQueue {
     }
 }
 
+/// Excludes the failed MX plan from the shared queue's backoff counter.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct MessagePolicyFailure(pub anyhow::Error);
+
 #[derive(Copy, Clone, Debug)]
 pub enum AttemptConnectionDisposition {
     ConnectedNew,
@@ -1997,12 +2002,15 @@ impl Dispatcher {
             UnplumbedSource,
             ProxyConnect,
             ProxyUnplumbedSource,
+            MessagePolicy,
             Other,
         }
 
         impl ConnectionFailureKind {
             fn classify(err: &anyhow::Error) -> Self {
-                if let Some(bind) = err_match_anyhow::<BindError>(err) {
+                if err.is::<MessagePolicyFailure>() {
+                    Self::MessagePolicy
+                } else if let Some(bind) = err_match_anyhow::<BindError>(err) {
                     if bind.is_unplumbed() {
                         Self::UnplumbedSource
                     } else {
@@ -2102,7 +2110,10 @@ impl Dispatcher {
                                 "All failures are related to proxy connection issues. \
                                  Is the proxy infrastructure online and healthy? "
                             }
-                            Some(ConnectionFailureKind::Other) | None => "",
+                            Some(
+                                ConnectionFailureKind::Other | ConnectionFailureKind::MessagePolicy,
+                            )
+                            | None => "",
                         };
 
                         for msg in dispatcher.msgs.drain(..) {
@@ -2146,11 +2157,13 @@ impl Dispatcher {
                             dispatcher.metrics.inc_transfail();
                         }
 
-                        if consecutive_connection_failures.fetch_add(1, Ordering::SeqCst)
-                            > dispatcher
-                                .path_config
-                                .borrow()
-                                .consecutive_connection_failures_before_delay
+                        if !connection_failure_classifications
+                            .contains(&ConnectionFailureKind::MessagePolicy)
+                            && consecutive_connection_failures.fetch_add(1, Ordering::SeqCst)
+                                > dispatcher
+                                    .path_config
+                                    .borrow()
+                                    .consecutive_connection_failures_before_delay
                         {
                             dispatcher.delay_ready_queue().await;
                         }
@@ -2194,6 +2207,7 @@ impl Dispatcher {
             }
 
             connection_failures.clear();
+            connection_failure_classifications.clear();
             consecutive_connection_failures.store(0, Ordering::SeqCst);
 
             let _timer_rollup = dispatcher.metrics.deliver_message_rollup.start_timer();

@@ -4,7 +4,9 @@ use crate::http_server::admin_trace_smtp_client_v1::{
 };
 use crate::logging::disposition::{log_disposition, LogDisposition, RecordType};
 use crate::queue::{IncrementAttempts, InsertReason, QueueManager, QueueState};
-use crate::ready_queue::{AttemptConnectionDisposition, Dispatcher, QueueDispatcher};
+use crate::ready_queue::{
+    AttemptConnectionDisposition, Dispatcher, MessagePolicyFailure, QueueDispatcher,
+};
 use crate::spool::SpoolManager;
 use anyhow::Context;
 use async_trait::async_trait;
@@ -191,6 +193,15 @@ struct TlsRequirements {
     dane_tlsa: Vec<TLSA>,
 }
 
+/// What a peer certificate rejection tells us about other mail on this site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CertRejection {
+    Shared,
+    ExtraVerification,
+    /// PKIX failed at the path's ordinary TLS posture, but a sibling may use DANE.
+    PkixWithDaneAlternative,
+}
+
 impl TlsRequirements {
     fn new(enable_tls: Tls, mut dane_tlsa: Vec<TLSA>) -> Self {
         // The resolver sorts usable TLSA records. Duplicate answers do not
@@ -199,6 +210,29 @@ impl TlsRequirements {
         Self {
             enable_tls,
             dane_tlsa,
+        }
+    }
+
+    fn cert_rejection(
+        &self,
+        base: Tls,
+        admission: Option<MxPolicy>,
+        site_may_use_dane: bool,
+    ) -> CertRejection {
+        let Some(policy) = admission else {
+            return CertRejection::Shared;
+        };
+        if !self.dane_tlsa.is_empty()
+            || ((base.allow_insecure() || base == Tls::Disabled)
+                && self.enable_tls == Tls::Required)
+        {
+            CertRejection::ExtraVerification
+        } else if site_may_use_dane && !policy.dnssec_secure {
+            // We skipped DANE because of this message's MX selection. Another
+            // routing domain can securely select the same MX and use TLSA.
+            CertRejection::PkixWithDaneAlternative
+        } else {
+            CertRejection::Shared
         }
     }
 }
@@ -288,6 +322,14 @@ impl ConnectionPlan {
         if retry_current {
             self.retry_current();
         }
+    }
+}
+
+fn classify_tls_failure(error: anyhow::Error, specific_to_message: bool) -> anyhow::Error {
+    if specific_to_message {
+        MessagePolicyFailure(error).into()
+    } else {
+        error
     }
 }
 
@@ -561,7 +603,10 @@ impl SmtpDispatcher {
                 .and_then(Message::ready_queue_policy)
             else {
                 self.plan.remaining.clear(); // Trying another MX cannot recover admission context.
-                anyhow::bail!("message has no ready-queue MX policy");
+                return Err(MessagePolicyFailure(anyhow::anyhow!(
+                    "message has no ready-queue MX policy"
+                ))
+                .into());
             };
             Some(policy)
         } else {
@@ -609,7 +654,9 @@ impl SmtpDispatcher {
                             self.close_connection(dispatcher),
                         )
                         .await;
-                        requirements.context("failed to evaluate message TLS policy")?;
+                        requirements
+                            .map_err(MessagePolicyFailure)
+                            .context("failed to evaluate message TLS policy")?;
                     }
                     Ok(Some(response)) => {
                         // We got an explicit signal that the connection is closing
@@ -909,7 +956,8 @@ impl SmtpDispatcher {
             TlsMode::StartTls => {
                 let requirements = self
                     .tls_requirements(&path_config, &address, port, message_policy)
-                    .await?;
+                    .await
+                    .map_err(|err| classify_tls_failure(err, message_policy.is_some()))?;
                 // The handshake consumes the TLSA records. Keep a copy to check
                 // whether the connection can carry the next message.
                 reuse_tlsa = message_policy.map(|_| requirements.dane_tlsa.clone());
@@ -923,6 +971,7 @@ impl SmtpDispatcher {
                     helo_verb,
                     has_tls,
                     requirements,
+                    message_policy,
                 )
                 .await?
             }
@@ -1162,12 +1211,33 @@ impl SmtpDispatcher {
         helo_verb: &str,
         has_tls: bool,
         requirements: TlsRequirements,
+        message_policy: Option<MxPolicy>,
     ) -> anyhow::Result<bool> {
+        let cert_rejection = requirements.cert_rejection(
+            path_config.enable_tls,
+            message_policy,
+            path_config.enable_dane
+                && is_dane_enabled()
+                && dispatcher
+                    .mx
+                    .as_ref()
+                    .is_some_and(|mx| mx.site_may_use_dane()),
+        );
         let TlsRequirements {
             enable_tls,
             dane_tlsa,
         } = requirements;
         let broken_tls = self.has_broken_tls(&dispatcher.name);
+        // Charge the shared path only for failures that also apply without
+        // this message's TLS floor or TLSA verification.
+        let base_tls = path_config.enable_tls;
+        let base_skips_tls =
+            base_tls == Tls::Disabled || (base_tls.is_opportunistic() && broken_tls);
+        let base_can_retry_clear = base_tls.is_opportunistic()
+            && path_config.opportunistic_tls_reconnect_on_failed_handshake;
+        let tls_failure =
+            |err, message_only| classify_tls_failure(err, message_policy.is_some() && message_only);
+
         let mut certificate_from_pem = None;
         let mut private_key_from_pem = None;
         if let Some(pem) = &path_config.tls_certificate {
@@ -1204,7 +1274,10 @@ impl SmtpDispatcher {
 
         Ok(match (enable_tls, has_tls, broken_tls) {
             (Tls::Required | Tls::RequiredInsecure, AdvTls::No, _) => {
-                anyhow::bail!("tls policy is {enable_tls:?} but STARTTLS is not advertised by {address:?}:{port}");
+                return Err(tls_failure(
+                    anyhow::anyhow!("tls policy is {enable_tls:?} but STARTTLS is not advertised by {address:?}:{port}"),
+                    !matches!(base_tls, Tls::Required | Tls::RequiredInsecure),
+                ));
             }
             (Tls::Disabled, _, _) => {
                 // Do not use TLS
@@ -1238,11 +1311,21 @@ impl SmtpDispatcher {
                         openssl_cipher_suites,
                         rustls_cipher_suites,
                     })
-                    .await?
-                {
+                    .await
+                    .map_err(|err| {
+                        let message_only =
+                            base_skips_tls || matches!(err, ClientError::NoUsableDaneTlsa { .. });
+                        tls_failure(err.into(), message_only)
+                    })? {
                     TlsStatus::FailedHandshake(handshake_error) => {
-                        self.remember_broken_tls(&dispatcher.name, path_config)
-                            .await;
+                        // A rejection from verification added for this message
+                        // doesn't mean that ordinary STARTTLS is broken.
+                        if !handshake_error.certificate_rejected
+                            || cert_rejection != CertRejection::ExtraVerification
+                        {
+                            self.remember_broken_tls(&dispatcher.name, path_config)
+                                .await;
+                        }
 
                         // Don't try too hard to send the quit here; the connection may
                         // be busted by the failed handshake and never succeed
@@ -1263,9 +1346,15 @@ impl SmtpDispatcher {
                                 opportunistic_tls_reconnect_on_failed_handshake=true"
                             );
                         }
-                        anyhow::bail!(
-                            "TLS handshake with {address:?}:{port} failed: {handshake_error}"
-                        );
+                        return Err(tls_failure(
+                            anyhow::anyhow!(
+                                "TLS handshake with {address:?}:{port} failed: {handshake_error}"
+                            ),
+                            base_skips_tls
+                                || base_can_retry_clear
+                                || (handshake_error.certificate_rejected
+                                    && cert_rejection != CertRejection::Shared),
+                        ));
                     }
                     TlsStatus::Info(info) => {
                         self.tracer
@@ -1294,7 +1383,7 @@ impl SmtpDispatcher {
                                 opportunistic_tls_reconnect_on_failed_handshake=true"
                             );
                         }
-                        return Err(err);
+                        return Err(tls_failure(err, base_skips_tls || base_can_retry_clear));
                     }
                 }
             }
@@ -2007,6 +2096,25 @@ mod tls_evidence_tests {
         assert_eq!(mode(NoPolicy, "owner.example", Enforce).await, Enforce);
         assert_eq!(mode(Enforce, "owner.example", NoPolicy).await, Enforce);
         assert_eq!(mode(NoPolicy, "SIBLING.EXAMPLE.", Enforce).await, NoPolicy);
+    }
+
+    #[test]
+    fn pkix_rejection_is_not_shared_if_another_mx_selection_can_use_dane() {
+        let required = policy(Tls::Required);
+        let scope = |secure, shared_with_dane| {
+            required.cert_rejection(
+                Tls::Required,
+                Some(MxPolicy {
+                    mta_sts: PolicyMode::None,
+                    dnssec_secure: secure,
+                }),
+                shared_with_dane,
+            )
+        };
+        assert_eq!(scope(false, true), CertRejection::PkixWithDaneAlternative);
+        // The secure selection evaluated DANE and found no usable records.
+        assert_eq!(scope(true, true), CertRejection::Shared);
+        assert_eq!(scope(false, false), CertRejection::Shared);
     }
 
     #[test]

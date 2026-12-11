@@ -119,6 +119,8 @@ kumo.on('get_egress_path_config', function(domain)
     enable_tls = handoff_tls or 'Opportunistic',
     tls_prefer_openssl = handoff_tls and true, -- Use the handoff test's CA.
     connection_limit = (handoff_tls or FAILURE_BACKLOG) and 1,
+    consecutive_connection_failures_before_delay = FAILURE_BACKLOG and 0,
+    remember_broken_tls = os.getenv 'KUMOD_TEST_REMEMBER_BROKEN_TLS',
     idle_timeout = handoff_tls and '1 minute',
     prohibited_hosts = {},
     -- There is no real MTA on port 25 for the resolved MX host.
