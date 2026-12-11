@@ -428,7 +428,9 @@ async fn populate_inline(
 /// Looks up `key`, populating it on a separate task on a miss. The populate
 /// outlives a cancelled caller and its result is still cached. A populate
 /// that exceeds `populate_timeout` is cancelled, cached as a failure, and
-/// reported here as an error.
+/// reported here as an error. When the cache allows stale reads, a lookup of
+/// an expired entry returns the expired value without waiting for the
+/// refresh, and a refresh that fails or times out keeps that value cached.
 async fn populate_detached(
     cache: &LruCacheWithTtl<CacheKey, CacheEntry>,
     key: &CacheKey,
@@ -451,10 +453,6 @@ async fn populate_detached(
     // is still in `handoff` afterwards and goes back to the pool below.
     let handoff = Arc::new(Mutex::new(Some(config)));
 
-    // populate_timeout reuses the sema timeout of the cache, set from
-    // MemoizeParams::populate_timeout. get_or_try_insert_detached hard-cancels
-    // the populate once it elapses: it caches a Failed entry with a 60-second
-    // TTL in place of a result, and the next lookup spawns a new populate.
     let populate_timeout = cache.get_sema_timeout();
     let make_fut = {
         let handoff = handoff.clone();
