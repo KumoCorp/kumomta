@@ -73,6 +73,16 @@
 
 ## Other Changes and Enhancements
 
+ * New [smtp_server_connection_closed](../reference/events/smtp_server_connection_closed.md)
+   event, called once per ESMTP server session after the connection to the
+   client has closed. It receives the connection metadata and a `reason`
+   table whose `kind` field says why the session ended, such as `quit`,
+   `peer_disconnected`, `timeout` or `rejected`. Its `code` and `response`
+   fields hold the final reply sent to the client. You can use it to release
+   per-connection state set up in
+   [smtp_server_connection_accepted](../reference/events/smtp_server_connection_accepted.md),
+   or to track why sessions close.
+
  * Queue Helper: `queue_module:setup_with_options` accepts new optional
    `resolve_provider_cache_capacity` (default `128`) and
    `resolve_provider_cache_ttl` (default `"1 minute"`) parameters that size

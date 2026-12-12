@@ -46,6 +46,9 @@ sequenceDiagram
   Note right of S: insert into queue
   Note right of S: return overall status across<br>all split messages
   S->>C: 250 OK
+
+  C->>S: QUIT (or disconnect)
+  S<<->>Lua: smtp_server_connection_closed
 ```
 
 !!! note
@@ -65,3 +68,4 @@ listed in the same sequence as the diagram:
   * [smtp_server_split_transaction](events/smtp_server_split_transaction.md)
   * [smtp_server_message_received](events/smtp_server_message_received.md)
   * [get_queue_config](events/get_queue_config.md)
+  * [smtp_server_connection_closed](events/smtp_server_connection_closed.md)
