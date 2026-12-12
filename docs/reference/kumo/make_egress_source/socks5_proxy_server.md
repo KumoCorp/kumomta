@@ -7,7 +7,7 @@ Optional string.
 If both `socks5_proxy_server` and `socks5_proxy_source_address` are specified, then
 SMTP connections will be made via a SOCKS5 Proxy server.
 
-`socks5_proxy_server` specifies the address and port of the proxy server.
+`socks5_proxy_server` specifies the address and port of the proxy server. Use [socks5_proxy_tls](socks5_proxy_tls.md) to require TLS on the connection to it.
 
 {{since('2026.09.22-a276d4a8')}}
 Can be a DNS host name + port (`proxy.example.com:5000`) in addition

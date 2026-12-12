@@ -17,6 +17,8 @@ use lruttl::declare_cache;
 use message::Message;
 use mlua::prelude::LuaUserData;
 use parking_lot::FairMutex as Mutex;
+use rfc5321::{BoxedAsyncReadAndWrite, TlsOptions};
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use socksv5::v5::{
     SocksV5AuthMethod, SocksV5Command, SocksV5Host, SocksV5RequestStatus, SocksV5Response,
@@ -26,7 +28,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpSocket;
 
 declare_cache! {
 /// Caches EgressSource information by source name
@@ -72,6 +74,10 @@ pub struct EgressSource {
     /// address is tried in turn.
     pub socks5_proxy_server: Option<ResolvableSocketAddr>,
 
+    /// Transport security for the SOCKS5 hop, independent of SMTP TLS to the MX.
+    #[serde(default)]
+    pub socks5_proxy_tls: Socks5ProxyTls,
+
     /// Ask the SOCKS5 proxy to bind to this address when it is making
     /// a connection
     pub socks5_proxy_source_address: Option<IpAddr>,
@@ -98,6 +104,14 @@ pub struct EgressSource {
 
     #[serde(default = "default_ttl", with = "duration_serde")]
     pub ttl: Duration,
+}
+
+#[derive(Deserialize, Serialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Socks5ProxyTls {
+    #[default]
+    Disabled,
+    Required,
+    RequiredInsecure,
 }
 
 /// Configuration for an auto-suspend rule on an egress source. The rule
@@ -176,6 +190,7 @@ impl EgressSource {
                         remote_port: None,
                         socks5_proxy_server: None,
                         socks5_proxy_source_address: None,
+                        socks5_proxy_tls: Socks5ProxyTls::Disabled,
                         socks5_proxy_username: None,
                         socks5_proxy_password: None,
                         source_address: None,
@@ -213,6 +228,10 @@ impl EgressSource {
 
         if let (Some(server), Some(source)) = (&self.ha_proxy_server, self.ha_proxy_source_address)
         {
+            anyhow::ensure!(
+                self.socks5_proxy_tls == Socks5ProxyTls::Disabled,
+                "socks5_proxy_tls cannot require TLS with HAProxy"
+            );
             let addresses = match (source, address) {
                 (IpAddr::V4(src_ip), SocketAddr::V4(dest_ip)) => {
                     Addresses::IPv4(IPv4::new(src_ip, *dest_ip.ip(), 0, dest_ip.port()))
@@ -274,6 +293,10 @@ impl EgressSource {
                 .collect());
         }
 
+        anyhow::ensure!(
+            self.socks5_proxy_tls == Socks5ProxyTls::Disabled,
+            "SOCKS5 TLS requires socks5_proxy_server and socks5_proxy_source_address"
+        );
         Ok(vec![ProxyProto::None])
     }
 
@@ -326,7 +349,7 @@ impl EgressSource {
         &self,
         address: SocketAddr,
         timeout_duration: Duration,
-    ) -> anyhow::Result<(TcpStream, MaybeProxiedSourceAddress)> {
+    ) -> anyhow::Result<(BoxedAsyncReadAndWrite, MaybeProxiedSourceAddress)> {
         let source_name = &self.name;
 
         // Fail fast rather than waiting the full connect timeout.
@@ -341,12 +364,32 @@ impl EgressSource {
         let deadline = Instant::now().saturating_add(timeout_duration);
 
         let candidates = self.resolve_proxy_protocols(address, deadline).await?;
+        // Use the configured proxy identity, not the MX or a DNS candidate's IP.
+        let proxy_tls_name = if self.socks5_proxy_tls != Socks5ProxyTls::Disabled {
+            Some(match &self.socks5_proxy_server {
+                Some(ResolvableSocketAddr::Hostname { host, .. }) => {
+                    let ascii = dns_resolver::Name::from_str_relaxed(host)?.to_ascii();
+                    ServerName::try_from(ascii.trim_end_matches('.').to_owned())?
+                }
+                Some(ResolvableSocketAddr::V4(addr)) => ServerName::from(IpAddr::V4(*addr.ip())),
+                Some(ResolvableSocketAddr::V6(addr)) => ServerName::from(IpAddr::V6(*addr.ip())),
+                _ => anyhow::bail!("SOCKS5 TLS requires a TCP proxy address"),
+            })
+        } else {
+            None
+        };
 
         let mut errors: Vec<(SocketAddr, anyhow::Error)> = Vec::new();
         for proxy in candidates {
             let transport_address = proxy.transport_address(address);
             match self
-                .connect_one(address, proxy, deadline, timeout_duration)
+                .connect_one(
+                    address,
+                    proxy,
+                    proxy_tls_name.as_ref(),
+                    deadline,
+                    timeout_duration,
+                )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -404,9 +447,10 @@ impl EgressSource {
         &self,
         address: SocketAddr,
         proxy: ProxyProto<'_>,
+        proxy_tls_name: Option<&ServerName<'static>>,
         deadline: Instant,
         timeout_duration: Duration,
-    ) -> anyhow::Result<(TcpStream, MaybeProxiedSourceAddress)> {
+    ) -> anyhow::Result<(BoxedAsyncReadAndWrite, MaybeProxiedSourceAddress)> {
         let source_name = &self.name;
         let transport_address = proxy.transport_address(address);
         let is_proxy = proxy.is_proxy();
@@ -446,7 +490,7 @@ impl EgressSource {
             }
         }
 
-        let mut stream =
+        let stream =
             match tokio::time::timeout_at(deadline.into(), socket.connect(transport_address)).await
             {
                 Err(_) => {
@@ -471,6 +515,41 @@ impl EgressSource {
                 Ok(Ok(stream)) => stream,
             };
 
+        if matches!(proxy, ProxyProto::None) {
+            let source_address = MaybeProxiedSourceAddress {
+                address: stream.local_addr()?.into(),
+                server: None,
+                protocol: None,
+            };
+            return Ok((Box::new(stream), source_address));
+        }
+
+        let mut stream: BoxedAsyncReadAndWrite = if let Some(name) = proxy_tls_name {
+            let handshake = async {
+                let options = TlsOptions {
+                    insecure: self.socks5_proxy_tls == Socks5ProxyTls::RequiredInsecure,
+                    ..Default::default()
+                };
+                let connector = options.build_tls_connector().await?;
+                anyhow::Ok(connector.connect(name.clone(), stream).await?)
+            };
+            let tls = tokio::time::timeout_at(deadline.into(), handshake)
+                .await
+                .context("connect timeout")
+                .and_then(|result| result)
+                .map_err(|err| {
+                    inc_failed_proxy_connection_attempts(true);
+                    ConnectError {
+                        is_proxy: true,
+                        reason: format!(
+                            "TLS handshake with SOCKS5 proxy {transport_address} ({name:?}) failed: {err:#}"
+                        ),
+                    }
+                })?;
+            Box::new(tls)
+        } else {
+            Box::new(stream)
+        };
         let source_address = tokio::time::timeout_at(
             deadline.into(),
             proxy.perform_handshake(&mut stream, source_name),
@@ -1183,6 +1262,30 @@ mod test {
         sticky.selection_strategy = SourceSelectionStrategy::StickyWeightedRoundRobin;
         assert!(!selector.equivalent(&sticky));
     }
+
+    #[tokio::test]
+    async fn proxy_tls_does_not_select_an_unencrypted_transport() {
+        let mx: SocketAddr = "127.0.0.1:25".parse().unwrap();
+        for mode in ["Required", "RequiredInsecure"] {
+            let mut source: EgressSource = serde_json::from_value(serde_json::json!({
+                "name": "proxy", "socks5_proxy_tls": mode,
+                "socks5_proxy_server": "127.0.0.1:1080",
+            }))
+            .unwrap();
+            // Missing SOCKS5 bind address would ordinarily select direct delivery.
+            assert!(source
+                .resolve_proxy_protocols(mx, Instant::now())
+                .await
+                .is_err());
+            source.socks5_proxy_source_address = Some(mx.ip());
+            source.ha_proxy_server = source.socks5_proxy_server.clone();
+            source.ha_proxy_source_address = Some(mx.ip());
+            assert!(source
+                .resolve_proxy_protocols(mx, Instant::now())
+                .await
+                .is_err());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1223,7 +1326,7 @@ impl<'a> ProxyProto<'a> {
     /// external IP.
     async fn perform_handshake(
         self,
-        mut stream: &mut TcpStream,
+        mut stream: &mut BoxedAsyncReadAndWrite,
         source_name: &str,
     ) -> anyhow::Result<MaybeProxiedSourceAddress> {
         match self {
@@ -1387,11 +1490,7 @@ impl<'a> ProxyProto<'a> {
                     protocol: Some("socks5".into()),
                 })
             }
-            Self::None => Ok(MaybeProxiedSourceAddress {
-                address: stream.local_addr()?.into(),
-                server: None,
-                protocol: None,
-            }),
+            Self::None => unreachable!("direct connections do not perform a proxy handshake"),
         }
     }
 }

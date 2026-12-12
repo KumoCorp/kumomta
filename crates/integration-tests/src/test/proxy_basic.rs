@@ -28,7 +28,11 @@ impl DaemonWithProxy {
             .await
             .context("ProxyDaemon::spawn")?;
 
-        let proxy_addr = proxy.listener("proxy");
+        let proxy_addr = proxy
+            .listeners
+            .get("proxy_tls")
+            .or_else(|| proxy.listeners.get("proxy"))
+            .context("no SOCKS5 listener")?;
 
         let mut options = DaemonWithMaildirOptions::new()
             .policy_file(policy_file)
@@ -447,6 +451,274 @@ async fn proxy_socks5_hostname() -> anyhow::Result<()> {
     k9::assert_equal!(server.to_string(), format!("127.0.0.1:{proxy_port}"));
 
     Ok(())
+}
+
+mod tls {
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use std::fs;
+
+    enum Listener {
+        Tls(&'static str),
+        Plaintext,
+    }
+
+    struct Sender {
+        endpoint: &'static str,
+        proxy_tls: &'static str,
+        mx_tls: &'static str,
+        password: Option<&'static str>,
+        trust_test_ca: bool,
+    }
+
+    const VERIFIED: Sender = Sender {
+        endpoint: "socks5.proxy.test",
+        proxy_tls: "Required",
+        // The SMTP sink uses a self-signed certificate. Still require inner STARTTLS.
+        mx_tls: "RequiredInsecure",
+        password: Some("testpass"),
+        trust_test_ca: false,
+    };
+    const UNVERIFIED: Sender = Sender {
+        endpoint: "127.0.0.1",
+        proxy_tls: "RequiredInsecure",
+        ..VERIFIED
+    };
+
+    async fn deliver(
+        sender: Sender,
+        listener: Listener,
+        expected_error: Option<&[&str]>,
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
+        let key = KeyPair::generate()?;
+        let san = match listener {
+            Listener::Tls(san) => san,
+            Listener::Plaintext => sender.endpoint,
+        };
+        let cert = CertificateParams::new(vec![san.to_string()])?.signed_by(&key, &ca)?;
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        fs::write(path("proxy.pem"), cert.pem())?;
+        fs::write(path("proxy.key"), key.serialize_pem())?;
+
+        let mut sender_env = vec![
+            ("KUMO_PROXY_HOST".into(), sender.endpoint.into()),
+            ("KUMO_SOCKS5_PROXY_TLS".into(), sender.proxy_tls.into()),
+            ("KUMOD_ENABLE_TLS".into(), sender.mx_tls.into()),
+        ];
+        if let Some(password) = sender.password {
+            sender_env.extend([
+                ("KUMO_PROXY_USERNAME".into(), "testuser".into()),
+                ("KUMO_PROXY_PASSWORD".into(), password.into()),
+            ]);
+        }
+        if sender.trust_test_ca {
+            fs::write(path("ca.pem"), ca.pem())?;
+            sender_env.push(("SSL_CERT_FILE".into(), path("ca.pem")));
+        }
+        let mut daemon = DaemonWithProxy::spawn_with_policy(
+            "socks5_source_with_proxy_hostname.lua",
+            ProxyArgs {
+                proxy_config: Some("proxy_with_auth.lua".into()),
+                env: vec![
+                    (
+                        "KUMO_PROXY_USE_TLS".into(),
+                        (!matches!(listener, Listener::Plaintext)).to_string(),
+                    ),
+                    (
+                        "KUMO_PROXY_REQUIRE_AUTH".into(),
+                        sender.password.is_some().to_string(),
+                    ),
+                    ("KUMO_PROXY_CERT_FILE".into(), path("proxy.pem")),
+                    ("KUMO_PROXY_KEY_FILE".into(), path("proxy.key")),
+                ],
+            },
+            sender_env,
+        )
+        .await?;
+        let mut client = daemon.kumod.smtp_client().await?;
+        let rsp = MailGenParams::default().send(&mut client).await?;
+        anyhow::ensure!(rsp.code == 250, "submission failed: {rsp:?}");
+        let timeout = Duration::from_secs(50);
+        if let Some(reasons) = expected_error {
+            anyhow::ensure!(
+                daemon
+                    .kumod
+                    .wait_for_source_summary(
+                        |counts| counts.contains_key(&TransientFailure),
+                        timeout
+                    )
+                    .await
+            );
+            daemon.stop().await?;
+            let records = daemon.kumod.source.collect_logs().await?;
+            anyhow::ensure!(
+                records.iter().any(|r| r.kind == TransientFailure
+                    && reasons
+                        .iter()
+                        .all(|reason| r.response.content.contains(*reason))),
+                "expected {reasons:?} in a transient failure: {records:#?}"
+            );
+            anyhow::ensure!(!records.iter().any(|r| r.kind == Delivery));
+        } else {
+            anyhow::ensure!(
+                daemon.kumod.wait_for_maildir_count(1, timeout).await,
+                "no delivery through TLS proxy"
+            );
+            daemon.stop().await?;
+            let records = daemon.kumod.source.collect_logs().await?;
+            anyhow::ensure!(records.iter().any(|r| r.kind == Delivery
+                && r.tls_protocol_version.is_some()
+                && r.source_address
+                    .as_ref()
+                    .and_then(|a| a.protocol.as_deref())
+                    == Some("socks5")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_untrusted_proxy() -> anyhow::Result<()> {
+        deliver(
+            VERIFIED,
+            Listener::Tls(VERIFIED.endpoint),
+            Some(&["TLS handshake with SOCKS5 proxy", "UnknownIssuer"]),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn refuses_plaintext_password_listener() -> anyhow::Result<()> {
+        deliver(
+            VERIFIED,
+            Listener::Plaintext,
+            Some(&["TLS handshake with SOCKS5 proxy"]),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn required_insecure_accepts_untrusted_mismatched_certificate() -> anyhow::Result<()> {
+        deliver(UNVERIFIED, Listener::Tls("smtp.example.test"), None).await
+    }
+
+    #[tokio::test]
+    async fn required_insecure_refuses_plaintext() -> anyhow::Result<()> {
+        deliver(
+            UNVERIFIED,
+            Listener::Plaintext,
+            Some(&["TLS handshake with SOCKS5 proxy"]),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn required_insecure_still_requires_correct_password() -> anyhow::Result<()> {
+        deliver(
+            Sender {
+                password: Some("wrong-password"),
+                ..UNVERIFIED
+            },
+            Listener::Tls("smtp.example.test"),
+            Some(&["SOCKS5 username/password was incorrect"]),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn required_insecure_does_not_relax_mx_verification() -> anyhow::Result<()> {
+        // Security.framework reports errSecNotTrusted for the sink's self-signed leaf.
+        let cause = if cfg!(target_vendor = "apple") {
+            "-67843"
+        } else {
+            "UnknownIssuer"
+        };
+        deliver(
+            Sender {
+                mx_tls: "Required",
+                ..UNVERIFIED
+            },
+            Listener::Tls("smtp.example.test"),
+            Some(&[
+                "TLS handshake with ResolvedAddress",
+                "invalid peer certificate",
+                cause,
+            ]),
+        )
+        .await
+    }
+
+    // Only the file-based Unix verifier honors SSL_CERT_FILE in the child kumod.
+    // These cases need a trusted test CA without changing the host trust store.
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
+    mod with_test_ca {
+        use super::*;
+
+        const SENDER: Sender = Sender {
+            trust_test_ca: true,
+            ..VERIFIED
+        };
+
+        #[tokio::test]
+        async fn verified_tls_and_password() -> anyhow::Result<()> {
+            deliver(SENDER, Listener::Tls(SENDER.endpoint), None).await
+        }
+
+        #[tokio::test]
+        async fn verified_tls_without_credentials() -> anyhow::Result<()> {
+            deliver(
+                Sender {
+                    password: None,
+                    ..SENDER
+                },
+                Listener::Tls(SENDER.endpoint),
+                None,
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn verified_ip_literal() -> anyhow::Result<()> {
+            deliver(
+                Sender {
+                    endpoint: "127.0.0.1",
+                    ..SENDER
+                },
+                Listener::Tls("127.0.0.1"),
+                None,
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn rejects_certificate_for_resolved_ip_instead_of_hostname() -> anyhow::Result<()> {
+            deliver(
+                SENDER,
+                Listener::Tls("127.0.0.1"),
+                Some(&[
+                    "TLS handshake with SOCKS5 proxy",
+                    "certificate not valid for name",
+                ]),
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn rejects_wrong_password_after_tls() -> anyhow::Result<()> {
+            deliver(
+                Sender {
+                    password: Some("wrong-password"),
+                    ..SENDER
+                },
+                Listener::Tls(SENDER.endpoint),
+                Some(&["SOCKS5 username/password was incorrect"]),
+            )
+            .await
+        }
+    }
 }
 
 #[tokio::test]
