@@ -613,7 +613,7 @@ impl SmtpDispatcher {
                             "connected to {target_address} via source address {source_address:?}"
                         );
 
-                        let client = SmtpClient::with_stream(stream, &mx_host, timeouts);
+                        let client = SmtpClient::with_boxed_stream(stream, &mx_host, timeouts);
                         (client, source_address)
                     }
                     None => {

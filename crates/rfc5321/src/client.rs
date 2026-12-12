@@ -263,10 +263,18 @@ impl SmtpClient {
         peer_hostname: H,
         timeouts: SmtpClientTimeouts,
     ) -> Self {
+        Self::with_boxed_stream(Box::new(stream), peer_hostname, timeouts)
+    }
+
+    pub fn with_boxed_stream(
+        stream: BoxedAsyncReadAndWrite,
+        peer_hostname: impl AsRef<str>,
+        timeouts: SmtpClientTimeouts,
+    ) -> Self {
         let hostname = extract_hostname(peer_hostname.as_ref()).to_string();
 
         Self {
-            socket: Some(Box::new(stream)),
+            socket: Some(stream),
             hostname,
             capabilities: HashMap::new(),
             read_buffer: Vec::with_capacity(1024),
