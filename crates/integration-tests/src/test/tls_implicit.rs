@@ -1,13 +1,16 @@
-use crate::kumod::{DaemonWithMaildir, MailGenParams};
+use crate::kumod::{DaemonWithMaildir, KumoDaemon, MailGenParams};
 use bstr::ByteSlice;
 use k9::assert_equal;
 use kumo_log_types::RecordType::{Delivery, Reception};
+use rfc5321::tokio_rustls::client::TlsStream;
 use rfc5321::TlsOptions;
 use serde_json::Value;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::TcpStream;
 
 /// Verifies end-to-end delivery over implicit TLS (SMTPS): the sink listener
@@ -71,6 +74,86 @@ async fn tls_implicit() -> anyhow::Result<()> {
     )));
 
     Ok(())
+}
+
+#[tokio::test]
+async fn tls_implicit_quit_sends_close_notify() -> anyhow::Result<()> {
+    with_implicit_tls(async |daemon, tls| {
+        tls.write_all(b"QUIT\r\n").await?;
+        tls.flush().await?;
+        let mut reply = String::new();
+        tls.read_line(&mut reply).await?;
+        assert!(
+            reply.starts_with("221 ") && reply.ends_with("\r\n"),
+            "reply: {reply:?}"
+        );
+        assert_equal!(tls.read(&mut [0]).await?, 0);
+
+        // Keep our write side open until the server releases the session.
+        daemon
+            .wait_for_metric(
+                Duration::from_secs(5),
+                |m| {
+                    m.name().as_str() == "connection_count"
+                        && m.label_is("service", "esmtp_listener")
+                },
+                |values| values == [0.0],
+            )
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tls_implicit_replies_to_close_notify() -> anyhow::Result<()> {
+    with_implicit_tls(async |_, tls| {
+        tls.shutdown().await?;
+        assert_equal!(tls.read(&mut [0]).await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tls_implicit_does_not_reply_to_abrupt_disconnect() -> anyhow::Result<()> {
+    with_implicit_tls(async |_, tls| {
+        // Bypass rustls to close the TCP write side without sending close_notify.
+        let (tcp, _) = tls.get_mut().get_mut();
+        tcp.shutdown().await?;
+        let err = tls.read(&mut [0]).await.unwrap_err();
+        assert_equal!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        Ok(())
+    })
+    .await
+}
+
+async fn with_implicit_tls(
+    check: impl AsyncFnOnce(&KumoDaemon, &mut BufReader<TlsStream<TcpStream>>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut daemon = KumoDaemon::spawn_maildir_env(vec![
+        ("KUMOD_TEST_SINK_TLS_MODE".into(), "ImplicitTls".into()),
+        // Keep the idle timeout longer than the test so it can't mask a wait for the peer.
+        ("KUMOD_TEST_SINK_CLIENT_TIMEOUT".into(), "1m".into()),
+    ])
+    .await?;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let stream = TcpStream::connect(daemon.listener("smtp")).await?;
+        let connector = TlsOptions {
+            insecure: true,
+            ..Default::default()
+        }
+        .build_tls_connector()
+        .await?;
+        let mut tls = BufReader::new(connector.connect("localhost".try_into()?, stream).await?);
+        let mut banner = String::new();
+        tls.read_line(&mut banner).await?;
+        assert!(banner.starts_with("220 "), "banner: {banner:?}");
+
+        check(&daemon, &mut tls).await
+    })
+    .await??;
+    daemon.stop().await
 }
 
 /// Sends `prefix` and the first buffer written to the stream in a single
