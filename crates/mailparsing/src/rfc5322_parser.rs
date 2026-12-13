@@ -3,7 +3,7 @@ use crate::{MailParsingError, Result, SharedString};
 use bstr::{BStr, BString, ByteSlice, ByteVec};
 use charset_normalizer_rs::Encoding;
 use nom::branch::alt;
-use nom::bytes::complete::{take_while, take_while1, take_while_m_n};
+use nom::bytes::complete::{take, take_while, take_while1, take_while_m_n};
 use nom::combinator::{all_consuming, map, opt, recognize};
 use nom::error::context;
 use nom::multi::{many0, many1, separated_list1};
@@ -1467,16 +1467,46 @@ fn unstructured(input: Span) -> IResult<Span, BString> {
         Fws,
     }
 
+    // (encoded_word | obs_utext), but takes a whole run of obs_utext at once
+    fn word(input: Span) -> IResult<Span, Word> {
+        if input.starts_with(b"=?") {
+            match encoded_word(input) {
+                Ok((loc, word)) => return Ok((loc, Word::Encoded(word))),
+                Err(nom::Err::Error(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let bytes = *input.fragment();
+        let mut len = 0;
+        while let Some(&c) = bytes.get(len) {
+            if c == 0x00 || is_obs_no_ws_ctl(c) || is_vchar_ascii(c) {
+                // An encoded word may begin in the middle of the run
+                if c == b'=' && len > 0 && bytes.get(len + 1) == Some(&b'?') {
+                    break;
+                }
+                len += 1;
+            } else {
+                match bstr::decode_utf8(&bytes[len..]) {
+                    (Some(c), n) if !c.is_ascii() => len += n,
+                    _ => break,
+                }
+            }
+        }
+
+        if len == 0 {
+            return map(obs_utext, |s| Word::UText((*s).into())).parse(input);
+        }
+        map(take(len), |s: Span| Word::UText((*s).into())).parse(input)
+    }
+
     let (loc, words) = context(
         "unstructured",
         many0(alt((
             preceded(
                 map(take_while(|c| c == b'\r' || c == b'\n'), |_| Word::Fws),
                 terminated(
-                    alt((
-                        map(encoded_word, Word::Encoded),
-                        map(obs_utext, |s| Word::UText((*s).into())),
-                    )),
+                    word,
                     map(take_while(|c| c == b'\r' || c == b'\n'), |_| Word::Fws),
                 ),
             ),
@@ -3348,6 +3378,182 @@ Err(
 )
 "#
         );
+    }
+
+    fn unstructured_reference(input: Span) -> IResult<Span, BString> {
+        #[derive(Debug)]
+        enum Word {
+            Encoded(BString),
+            UText(BString),
+            Fws,
+        }
+
+        let (loc, words) = context(
+            "unstructured",
+            many0(alt((
+                preceded(
+                    map(take_while(|c| c == b'\r' || c == b'\n'), |_| Word::Fws),
+                    terminated(
+                        alt((
+                            map(encoded_word, Word::Encoded),
+                            map(obs_utext, |s| Word::UText((*s).into())),
+                        )),
+                        map(take_while(|c| c == b'\r' || c == b'\n'), |_| Word::Fws),
+                    ),
+                ),
+                map(fws, |_| Word::Fws),
+            ))),
+        )
+        .parse(input)?;
+
+        #[derive(Debug)]
+        enum ProcessedWord {
+            Encoded(BString),
+            Text(BString),
+            Fws,
+        }
+        let mut processed = vec![];
+        for w in words {
+            match w {
+                Word::Encoded(p) => {
+                    if processed.len() >= 2
+                        && matches!(processed.last(), Some(ProcessedWord::Fws))
+                        && matches!(processed[processed.len() - 2], ProcessedWord::Encoded(_))
+                    {
+                        // Fws between encoded words is elided
+                        processed.pop();
+                    }
+                    processed.push(ProcessedWord::Encoded(p));
+                }
+                Word::Fws => {
+                    // Collapse runs of Fws/newline to a single Fws
+                    if !matches!(processed.last(), Some(ProcessedWord::Fws)) {
+                        processed.push(ProcessedWord::Fws);
+                    }
+                }
+                Word::UText(c) => match processed.last_mut() {
+                    Some(ProcessedWord::Text(prior)) => prior.push_str(c),
+                    _ => processed.push(ProcessedWord::Text(c)),
+                },
+            }
+        }
+
+        let mut result = BString::default();
+        for word in processed {
+            match word {
+                ProcessedWord::Encoded(s) | ProcessedWord::Text(s) => {
+                    result.push_str(&s);
+                }
+                ProcessedWord::Fws => {
+                    result.push(b' ');
+                }
+            }
+        }
+
+        Ok((loc, result))
+    }
+
+    #[test]
+    fn unstructured_matches_reference() {
+        const FRAGMENTS: &[&[u8]] = &[
+            b"a",
+            b"Z",
+            b"0",
+            b"=",
+            b"=",
+            b"?",
+            b"?",
+            b"=?",
+            b"=?",
+            b"?=",
+            b"_",
+            b" ",
+            b"\t",
+            b"\r",
+            b"\n",
+            b"\r\n ",
+            b"\x00",
+            b"\x01",
+            b"\x1b",
+            b"\x7f",
+            b"=?utf-8?q?caf=C3=A9_au_lait?=",
+            b"=?UTF-8?B?w6l0w6k=?=",
+            b"=?iso-8859-1?Q?r=E9sum=E9?=",
+            b"=?utf-8*en?q?hello?=",
+            b"=?utf-8?q?",
+            b"=?utf-8?q?a b?=",
+            b"=?utf-8?x?abc?=",
+            b"=?utf-8?b?!!!?=",
+            b"=?no-such-charset?q?a?=",
+            "é".as_bytes(),
+            "€".as_bytes(),
+            "😀".as_bytes(),
+            "\u{fffd}".as_bytes(),
+            b"\x80",
+            b"\xbf",
+            b"\xc3",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98",
+            b"\xc0\x80",
+            b"\xc0",
+            b"\xff",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+        ];
+
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+
+        let mut input = vec![];
+        for _ in 0..20_000 {
+            input.clear();
+            for _ in 0..next() % 10 {
+                input.extend_from_slice(FRAGMENTS[next() % FRAGMENTS.len()]);
+            }
+
+            let span = make_span(&input);
+            let new = unstructured(span).map(|(rest, value)| (rest.location_offset(), value));
+            let old =
+                unstructured_reference(span).map(|(rest, value)| (rest.location_offset(), value));
+            match (new, old) {
+                (Ok(new), Ok(old)) => assert_eq!(new, old, "input: {:?}", BStr::new(&input)),
+                (Err(_), Err(_)) => {}
+                (new, old) => panic!("input: {:?}\n{new:?}\n{old:?}", BStr::new(&input)),
+            }
+        }
+    }
+
+    #[test]
+    fn unstructured_edge_cases() {
+        let cases: &[(&[u8], &str, &[u8])] = &[
+            (b"foo=?utf-8?q?bar?=", "foobar", b""),
+            (b"==?utf-8?q?x?=", "=x", b""),
+            (b"=?utf-8?q?a?==?utf-8?q?b?=c", "abc", b""),
+            (b"a =?utf-8?q?b?=", "a b", b""),
+            (b"=?bogus?= x", "=?bogus?= x", b""),
+            (b"a=?", "a=?", b""),
+            (b"a=", "a=", b""),
+            (b"a\r\nb\nc", "abc", b""),
+            (b"a \t b", "a b", b""),
+            (b"\x00\x01\x7f", "\x00\x01\x7f", b""),
+            ("café \u{fffd}".as_bytes(), "café \u{fffd}", b""),
+            (b"ab\xe2\x82", "ab", b"\xe2\x82"),
+            (b"ab\xc0\x80c", "ab", b"\xc0\x80c"),
+            (b"ab\xed\xa0\x80c", "ab", b"\xed\xa0\x80c"),
+            (b"ab\xffc", "ab", b"\xffc"),
+        ];
+        for &(input, value, rest) in cases {
+            let (remaining, parsed) = unstructured(make_span(input)).unwrap();
+            k9::assert_equal!(
+                (parsed.as_bstr(), BStr::new(*remaining.fragment())),
+                (BStr::new(value), BStr::new(rest))
+            );
+        }
     }
 
     #[test]

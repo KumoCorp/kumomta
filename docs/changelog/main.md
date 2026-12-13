@@ -235,6 +235,12 @@
    resolving the configuration for a new scheduled queue from roughly 240us
    to roughly 10us.
 
+ * Decoding unstructured header values, such as `Subject`, is roughly 6x
+   faster. This benefits
+   [msg:get_all_headers](../reference/message/get_all_headers.md) and every
+   log record that includes message headers.
+   Thanks to @bjarn! #730
+
 ## Fixes
 
  * When
