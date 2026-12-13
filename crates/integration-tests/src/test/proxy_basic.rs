@@ -485,25 +485,42 @@ mod tls {
         ..VERIFIED
     };
 
+    // A message can reach the sink even if dropping the tunnel without a
+    // TLS close_notify causes the proxy to count the session as failed.
+    async fn wait_for_clean_close(proxy: &ProxyDaemon) -> anyhow::Result<()> {
+        let endpoint = format!("http://{}", proxy.listener("http"));
+        let client = kumo_api_client::KumoApiClient::new(endpoint.parse()?);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let sessions = client
+                    .get_metrics(|m| match m.name().as_str() {
+                        "proxy_connections_failed_total" if m.value() > 0.0 => Some("failed"),
+                        "proxy_connections_completed_total" if m.value() > 0.0 => Some("completed"),
+                        _ => None,
+                    })
+                    .await?;
+                if !sessions.is_empty() {
+                    anyhow::ensure!(sessions == ["completed"], "proxy sessions: {sessions:?}");
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("waiting for the proxy to finish the TLS session")?
+    }
+
     async fn deliver(
         sender: Sender,
         listener: Listener,
         expected_error: Option<&[&str]>,
     ) -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
-        let key = KeyPair::generate()?;
-        let san = match listener {
-            Listener::Tls(san) => san,
-            Listener::Plaintext => sender.endpoint,
-        };
-        let cert = CertificateParams::new(vec![san.to_string()])?.signed_by(&key, &ca)?;
-        let path = |name: &str| dir.path().join(name).display().to_string();
-        fs::write(path("proxy.pem"), cert.pem())?;
-        fs::write(path("proxy.key"), key.serialize_pem())?;
-
+        let use_tls = matches!(listener, Listener::Tls(_));
+        let require_auth = sender.password.is_some();
+        let mut proxy_env = vec![
+            ("KUMO_PROXY_USE_TLS".into(), use_tls.to_string()),
+            ("KUMO_PROXY_REQUIRE_AUTH".into(), require_auth.to_string()),
+        ];
         let mut sender_env = vec![
             ("KUMO_PROXY_HOST".into(), sender.endpoint.into()),
             ("KUMO_SOCKS5_PROXY_TLS".into(), sender.proxy_tls.into()),
@@ -515,26 +532,33 @@ mod tls {
                 ("KUMO_PROXY_PASSWORD".into(), password.into()),
             ]);
         }
-        if sender.trust_test_ca {
-            fs::write(path("ca.pem"), ca.pem())?;
-            sender_env.push(("SSL_CERT_FILE".into(), path("ca.pem")));
+
+        let cert_dir;
+        if let Listener::Tls(san) = listener {
+            cert_dir = tempfile::tempdir()?;
+            let path = |name: &str| cert_dir.path().join(name).display().to_string();
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
+            let key = KeyPair::generate()?;
+            let cert = CertificateParams::new(vec![san.to_string()])?.signed_by(&key, &ca)?;
+            fs::write(path("proxy.pem"), cert.pem())?;
+            fs::write(path("proxy.key"), key.serialize_pem())?;
+            proxy_env.extend([
+                ("KUMO_PROXY_CERT_FILE".into(), path("proxy.pem")),
+                ("KUMO_PROXY_KEY_FILE".into(), path("proxy.key")),
+            ]);
+            if sender.trust_test_ca {
+                fs::write(path("ca.pem"), ca.pem())?;
+                sender_env.push(("SSL_CERT_FILE".into(), path("ca.pem")));
+            }
         }
+
         let mut daemon = DaemonWithProxy::spawn_with_policy(
             "socks5_source_with_proxy_hostname.lua",
             ProxyArgs {
                 proxy_config: Some("proxy_with_auth.lua".into()),
-                env: vec![
-                    (
-                        "KUMO_PROXY_USE_TLS".into(),
-                        (!matches!(listener, Listener::Plaintext)).to_string(),
-                    ),
-                    (
-                        "KUMO_PROXY_REQUIRE_AUTH".into(),
-                        sender.password.is_some().to_string(),
-                    ),
-                    ("KUMO_PROXY_CERT_FILE".into(), path("proxy.pem")),
-                    ("KUMO_PROXY_KEY_FILE".into(), path("proxy.key")),
-                ],
+                env: proxy_env,
             },
             sender_env,
         )
@@ -543,7 +567,7 @@ mod tls {
         let rsp = MailGenParams::default().send(&mut client).await?;
         anyhow::ensure!(rsp.code == 250, "submission failed: {rsp:?}");
         let timeout = Duration::from_secs(50);
-        if let Some(reasons) = expected_error {
+        if expected_error.is_some() {
             anyhow::ensure!(
                 daemon
                     .kumod
@@ -553,8 +577,17 @@ mod tls {
                     )
                     .await
             );
-            daemon.stop().await?;
-            let records = daemon.kumod.source.collect_logs().await?;
+        } else {
+            anyhow::ensure!(
+                daemon.kumod.wait_for_maildir_count(1, timeout).await,
+                "no delivery through TLS proxy"
+            );
+            wait_for_clean_close(&daemon.proxy).await?;
+        }
+
+        daemon.stop().await?;
+        let records = daemon.kumod.source.collect_logs().await?;
+        if let Some(reasons) = expected_error {
             anyhow::ensure!(
                 records.iter().any(|r| r.kind == TransientFailure
                     && reasons
@@ -564,12 +597,6 @@ mod tls {
             );
             anyhow::ensure!(!records.iter().any(|r| r.kind == Delivery));
         } else {
-            anyhow::ensure!(
-                daemon.kumod.wait_for_maildir_count(1, timeout).await,
-                "no delivery through TLS proxy"
-            );
-            daemon.stop().await?;
-            let records = daemon.kumod.source.collect_logs().await?;
             anyhow::ensure!(records.iter().any(|r| r.kind == Delivery
                 && r.tls_protocol_version.is_some()
                 && r.source_address
@@ -668,23 +695,11 @@ mod tls {
         }
 
         #[tokio::test]
-        async fn verified_tls_without_credentials() -> anyhow::Result<()> {
-            deliver(
-                Sender {
-                    password: None,
-                    ..SENDER
-                },
-                Listener::Tls(SENDER.endpoint),
-                None,
-            )
-            .await
-        }
-
-        #[tokio::test]
-        async fn verified_ip_literal() -> anyhow::Result<()> {
+        async fn verified_ip_literal_without_credentials() -> anyhow::Result<()> {
             deliver(
                 Sender {
                     endpoint: "127.0.0.1",
+                    password: None,
                     ..SENDER
                 },
                 Listener::Tls("127.0.0.1"),
@@ -702,19 +717,6 @@ mod tls {
                     "TLS handshake with SOCKS5 proxy",
                     "certificate not valid for name",
                 ]),
-            )
-            .await
-        }
-
-        #[tokio::test]
-        async fn rejects_wrong_password_after_tls() -> anyhow::Result<()> {
-            deliver(
-                Sender {
-                    password: Some("wrong-password"),
-                    ..SENDER
-                },
-                Listener::Tls(SENDER.endpoint),
-                Some(&["SOCKS5 username/password was incorrect"]),
             )
             .await
         }

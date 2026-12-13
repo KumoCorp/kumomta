@@ -504,8 +504,20 @@ impl SmtpClient {
 
     pub async fn send_command(&mut self, command: &Command) -> Result<Response, ClientError> {
         self.write_command_request(command).await?;
-        self.read_response(Some(command), command.client_timeout(&self.timeouts))
-            .await
+        let response = self
+            .read_response(Some(command), command.client_timeout(&self.timeouts))
+            .await?;
+        if matches!(command, Command::Quit) {
+            // Give SMTP and proxy TLS a chance to send close_notify before
+            // dropping the stream, without waiting for a blocked write.
+            if let Some(mut socket) = self.socket.take() {
+                let _ = timeout(Duration::ZERO, socket.shutdown()).await;
+                if let Some(tracer) = &self.tracer {
+                    tracer.trace_event(SmtpClientTraceEvent::Closed);
+                }
+            }
+        }
+        Ok(response)
     }
 
     /// Wrapper around socket.write_all() that will emit trace diagnostics and synthesize

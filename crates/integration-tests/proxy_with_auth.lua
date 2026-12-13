@@ -8,6 +8,7 @@ local AUTH_USERNAME = os.getenv 'KUMO_PROXY_AUTH_USERNAME' or 'testuser'
 local AUTH_PASSWORD = os.getenv 'KUMO_PROXY_AUTH_PASSWORD' or 'testpass'
 
 kumo.on('proxy_init', function()
+  proxy.start_http_listener { listen = '127.0.0.1:0' }
   proxy.start_proxy_listener {
     listen = '127.0.0.1:0',
     require_auth = REQUIRE_AUTH,
