@@ -972,9 +972,10 @@ async fn spool_backpressure_timeout_latches() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A message with a near-term `set_scheduling` expiry must not expire while
-/// delivery is suspended for an unhealthy spool. It must still be delivered
-/// once the spool recovers.
+/// While the spool is unhealthy, the scheduled queue must hold messages
+/// without counting delivery attempts or advancing the retry backoff.
+/// A full backoff would push the next delivery past the expiry set by
+/// `set_scheduling`. Every message must be delivered once the spool recovers.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn spool_unhealthy_delays_without_expiring_scheduled_messages() -> anyhow::Result<()> {
@@ -1077,49 +1078,33 @@ async fn spool_unhealthy_delays_without_expiring_scheduled_messages() -> anyhow:
 
     let logs = daemon.source.collect_logs().await?;
 
-    // Every injected message must reach a Delivery. Counting distinct ids
-    // rather than records tolerates duplicate deliveries while still catching a
-    // message that the outage caused to expire instead of deliver.
-    let delivered: BTreeSet<&str> = logs
-        .iter()
-        .filter(|r| r.kind == RecordType::Delivery)
-        .map(|r| r.id.as_str())
-        .collect();
-    assert_equal!(delivered.len(), COUNT);
+    // Count distinct message IDs so duplicate deliveries cannot mask
+    // a message that never made it through.
+    let mut delivered = BTreeSet::new();
+    let mut saw_hold = false;
+    for r in &logs {
+        match r.kind {
+            RecordType::Delivery => {
+                delivered.insert(r.id.as_str());
+            }
+            RecordType::Delayed if r.response.content == DELAYED_CONTENT => {
+                // Short or zero jitter can cause repeated holds in the scheduled
+                // queue, all without a session ID. The original re-offer loop
+                // logged each hold with the SMTP dispatcher's session ID.
+                assert!(r.session_id.is_none(), "unexpected SMTP hold: {r:?}");
+                saw_hold = true;
+            }
+            RecordType::Expiration => panic!("premature expiration: {r:?}"),
+            _ => continue,
+        }
 
-    // The per-message expiry is 5 minutes out and the test runs well under that
-    // duration. Any Expiration record here means the spool outage expired a
-    // message before its own expiry arrived, which is the regression this test
-    // guards against.
-    let expirations = logs
-        .iter()
-        .filter(|r| r.kind == RecordType::Expiration)
-        .count();
-    assert_equal!(expirations, 0);
-
-    // At least one message had its delivery suspended by the unhealthy spool.
-    let delayed: Vec<&JsonLogRecord> = logs
-        .iter()
-        .filter(|r| r.kind == RecordType::Delayed && r.response.content == DELAYED_CONTENT)
-        .collect();
-    assert!(
-        !delayed.is_empty(),
-        "expected at least one spool-unhealthy delivery suspension"
-    );
-
-    // Tally the spool-unhealthy Delayed records per message id.
-    let mut per_id: BTreeMap<&str, usize> = BTreeMap::new();
-    for r in &delayed {
-        *per_id.entry(r.id.as_str()).or_insert(0) += 1;
+        // Holds are logged before requeue, so check delivery too to catch
+        // an attempt counted on the last requeue.
+        assert_equal!(r.num_attempts, 0, "{r:?}");
     }
-    let worst = per_id.values().copied().max().unwrap_or(0);
-    // 3 allows for timing noise but is still well below the dozens of
-    // records per id that the pre-fix re-offer loop produced.
-    assert!(
-        worst <= 3,
-        "message id produced {worst} spool-unhealthy Delayed records; \
-         expected the re-offer loop to be fixed"
-    );
+
+    assert_equal!(delivered.len(), COUNT);
+    assert!(saw_hold, "expected a spool-unhealthy delivery suspension");
 
     daemon.stop_both().await.context("stop_both")?;
     Ok(())
