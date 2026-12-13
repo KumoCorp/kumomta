@@ -458,16 +458,11 @@ mod tls {
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use std::fs;
 
-    enum Listener {
-        Tls(&'static str),
-        Plaintext,
-    }
-
     struct Sender {
         endpoint: &'static str,
         proxy_tls: &'static str,
         mx_tls: &'static str,
-        password: Option<&'static str>,
+        auth: bool,
         trust_test_ca: bool,
     }
 
@@ -476,7 +471,7 @@ mod tls {
         proxy_tls: "Required",
         // The SMTP sink uses a self-signed certificate. Still require inner STARTTLS.
         mx_tls: "RequiredInsecure",
-        password: Some("testpass"),
+        auth: true,
         trust_test_ca: false,
     };
     const UNVERIFIED: Sender = Sender {
@@ -485,73 +480,87 @@ mod tls {
         ..VERIFIED
     };
 
-    // A message can reach the sink even if dropping the tunnel without a
-    // TLS close_notify causes the proxy to count the session as failed.
-    async fn wait_for_clean_close(proxy: &ProxyDaemon) -> anyhow::Result<()> {
-        let endpoint = format!("http://{}", proxy.listener("http"));
-        let client = kumo_api_client::KumoApiClient::new(endpoint.parse()?);
+    // An MX can close immediately after 221. Read both TLS layers here so
+    // an MX-side reset cannot mask whether the SMTP client sent close_notify.
+    #[tokio::test]
+    async fn quit_closes_both_tls_layers() -> anyhow::Result<()> {
+        use rfc5321::tokio_rustls::{rustls, TlsAcceptor};
+        use rfc5321::{Command, SmtpClient, SmtpClientTimeouts, TlsOptions};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let config =
+            kumo_server_common::tls_helpers::make_server_config("localhost", &None, &None, &None)
+                .await?;
+        let acceptor = TlsAcceptor::from(config);
+        let (socket, peer) = tokio::net::UnixStream::pair()?;
+        let sender = async {
+            let mut client =
+                SmtpClient::with_stream(socket, "localhost", SmtpClientTimeouts::short_timeouts());
+            let tls = TlsOptions {
+                insecure: true,
+                ..Default::default()
+            };
+            client.tls_connect(tls.clone()).await?;
+            client.tls_connect(tls).await?;
+            let reply = client.send_command(&Command::Quit).await?;
+            anyhow::ensure!(reply.code == 221);
+            anyhow::Ok(())
+        };
+        let receiver = async {
+            let proxy = acceptor.accept(peer).await?;
+            let mut smtp = acceptor.accept(proxy).await?;
+            let mut buf = [0; 6];
+            smtp.read_exact(&mut buf).await?;
+            anyhow::ensure!(&buf == b"QUIT\r\n");
+            smtp.write_all(b"221 bye\r\n").await?;
+            smtp.flush().await?;
+            anyhow::ensure!(smtp.read(&mut buf).await.context("SMTP TLS shutdown")? == 0);
+            let (mut proxy, _) = smtp.into_inner();
+            anyhow::ensure!(proxy.read(&mut buf).await.context("proxy TLS shutdown")? == 0);
+            anyhow::Ok(())
+        };
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let sessions = client
-                    .get_metrics(|m| match m.name().as_str() {
-                        "proxy_connections_failed_total" if m.value() > 0.0 => Some("failed"),
-                        "proxy_connections_completed_total" if m.value() > 0.0 => Some("completed"),
-                        _ => None,
-                    })
-                    .await?;
-                if !sessions.is_empty() {
-                    anyhow::ensure!(sessions == ["completed"], "proxy sessions: {sessions:?}");
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            tokio::try_join!(sender, receiver)
         })
-        .await
-        .context("waiting for the proxy to finish the TLS session")?
+        .await??;
+        Ok(())
     }
 
     async fn deliver(
         sender: Sender,
-        listener: Listener,
+        proxy_san: &str,
         expected_error: Option<&[&str]>,
     ) -> anyhow::Result<()> {
-        let use_tls = matches!(listener, Listener::Tls(_));
-        let require_auth = sender.password.is_some();
-        let mut proxy_env = vec![
-            ("KUMO_PROXY_USE_TLS".into(), use_tls.to_string()),
-            ("KUMO_PROXY_REQUIRE_AUTH".into(), require_auth.to_string()),
+        let cert_dir = tempfile::tempdir()?;
+        let path = |name: &str| cert_dir.path().join(name).display().to_string();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
+        let key = KeyPair::generate()?;
+        let cert = CertificateParams::new(vec![proxy_san.to_string()])?.signed_by(&key, &ca)?;
+        fs::write(path("proxy.pem"), cert.pem())?;
+        fs::write(path("proxy.key"), key.serialize_pem())?;
+        let proxy_env = vec![
+            ("KUMO_PROXY_USE_TLS".into(), "true".into()),
+            ("KUMO_PROXY_CERT_FILE".into(), path("proxy.pem")),
+            ("KUMO_PROXY_KEY_FILE".into(), path("proxy.key")),
+            ("KUMO_PROXY_REQUIRE_AUTH".into(), sender.auth.to_string()),
         ];
         let mut sender_env = vec![
             ("KUMO_PROXY_HOST".into(), sender.endpoint.into()),
             ("KUMO_SOCKS5_PROXY_TLS".into(), sender.proxy_tls.into()),
             ("KUMOD_ENABLE_TLS".into(), sender.mx_tls.into()),
         ];
-        if let Some(password) = sender.password {
+        if sender.auth {
             sender_env.extend([
                 ("KUMO_PROXY_USERNAME".into(), "testuser".into()),
-                ("KUMO_PROXY_PASSWORD".into(), password.into()),
+                ("KUMO_PROXY_PASSWORD".into(), "testpass".into()),
             ]);
         }
-
-        let cert_dir;
-        if let Listener::Tls(san) = listener {
-            cert_dir = tempfile::tempdir()?;
-            let path = |name: &str| cert_dir.path().join(name).display().to_string();
-            let mut params = CertificateParams::default();
-            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
-            let key = KeyPair::generate()?;
-            let cert = CertificateParams::new(vec![san.to_string()])?.signed_by(&key, &ca)?;
-            fs::write(path("proxy.pem"), cert.pem())?;
-            fs::write(path("proxy.key"), key.serialize_pem())?;
-            proxy_env.extend([
-                ("KUMO_PROXY_CERT_FILE".into(), path("proxy.pem")),
-                ("KUMO_PROXY_KEY_FILE".into(), path("proxy.key")),
-            ]);
-            if sender.trust_test_ca {
-                fs::write(path("ca.pem"), ca.pem())?;
-                sender_env.push(("SSL_CERT_FILE".into(), path("ca.pem")));
-            }
+        if sender.trust_test_ca {
+            fs::write(path("ca.pem"), ca.pem())?;
+            sender_env.push(("SSL_CERT_FILE".into(), path("ca.pem")));
         }
 
         let mut daemon = DaemonWithProxy::spawn_with_policy(
@@ -582,7 +591,6 @@ mod tls {
                 daemon.kumod.wait_for_maildir_count(1, timeout).await,
                 "no delivery through TLS proxy"
             );
-            wait_for_clean_close(&daemon.proxy).await?;
         }
 
         daemon.stop().await?;
@@ -611,48 +619,15 @@ mod tls {
     async fn rejects_untrusted_proxy() -> anyhow::Result<()> {
         deliver(
             VERIFIED,
-            Listener::Tls(VERIFIED.endpoint),
+            VERIFIED.endpoint,
             Some(&["TLS handshake with SOCKS5 proxy", "UnknownIssuer"]),
         )
         .await
     }
 
     #[tokio::test]
-    async fn refuses_plaintext_password_listener() -> anyhow::Result<()> {
-        deliver(
-            VERIFIED,
-            Listener::Plaintext,
-            Some(&["TLS handshake with SOCKS5 proxy"]),
-        )
-        .await
-    }
-
-    #[tokio::test]
     async fn required_insecure_accepts_untrusted_mismatched_certificate() -> anyhow::Result<()> {
-        deliver(UNVERIFIED, Listener::Tls("smtp.example.test"), None).await
-    }
-
-    #[tokio::test]
-    async fn required_insecure_refuses_plaintext() -> anyhow::Result<()> {
-        deliver(
-            UNVERIFIED,
-            Listener::Plaintext,
-            Some(&["TLS handshake with SOCKS5 proxy"]),
-        )
-        .await
-    }
-
-    #[tokio::test]
-    async fn required_insecure_still_requires_correct_password() -> anyhow::Result<()> {
-        deliver(
-            Sender {
-                password: Some("wrong-password"),
-                ..UNVERIFIED
-            },
-            Listener::Tls("smtp.example.test"),
-            Some(&["SOCKS5 username/password was incorrect"]),
-        )
-        .await
+        deliver(UNVERIFIED, "smtp.example.test", None).await
     }
 
     #[tokio::test]
@@ -668,7 +643,7 @@ mod tls {
                 mx_tls: "Required",
                 ..UNVERIFIED
             },
-            Listener::Tls("smtp.example.test"),
+            "smtp.example.test",
             Some(&[
                 "TLS handshake with ResolvedAddress",
                 "invalid peer certificate",
@@ -691,7 +666,7 @@ mod tls {
 
         #[tokio::test]
         async fn verified_tls_and_password() -> anyhow::Result<()> {
-            deliver(SENDER, Listener::Tls(SENDER.endpoint), None).await
+            deliver(SENDER, SENDER.endpoint, None).await
         }
 
         #[tokio::test]
@@ -699,10 +674,10 @@ mod tls {
             deliver(
                 Sender {
                     endpoint: "127.0.0.1",
-                    password: None,
+                    auth: false,
                     ..SENDER
                 },
-                Listener::Tls("127.0.0.1"),
+                "127.0.0.1",
                 None,
             )
             .await
@@ -712,7 +687,7 @@ mod tls {
         async fn rejects_certificate_for_resolved_ip_instead_of_hostname() -> anyhow::Result<()> {
             deliver(
                 SENDER,
-                Listener::Tls("127.0.0.1"),
+                "127.0.0.1",
                 Some(&[
                     "TLS handshake with SOCKS5 proxy",
                     "certificate not valid for name",

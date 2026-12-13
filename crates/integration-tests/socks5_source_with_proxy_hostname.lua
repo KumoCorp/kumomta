@@ -95,8 +95,6 @@ end)
 kumo.on('get_egress_path_config', function(domain, source_name, _site_name)
   return kumo.make_egress_path {
     enable_tls = os.getenv 'KUMOD_ENABLE_TLS' or 'Disabled',
-    -- Exercise QUIT before the test stops the daemons, without waiting for idle timeout.
-    max_deliveries_per_connection = 1,
     ip_lookup_strategy = 'Ipv4Only',
     prohibited_hosts = {},
   }

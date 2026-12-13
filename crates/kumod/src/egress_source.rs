@@ -1264,6 +1264,52 @@ mod test {
     }
 
     #[tokio::test]
+    async fn proxy_tls_precedes_socks5_auth() -> anyhow::Result<()> {
+        let mx = "127.0.0.1:25".parse()?;
+        let timeout = Duration::from_secs(5);
+        for mode in ["Required", "RequiredInsecure"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let source: EgressSource = serde_json::from_value(serde_json::json!({
+                "name": "proxy", "socks5_proxy_tls": mode,
+                "socks5_proxy_server": listener.local_addr()?,
+                "socks5_proxy_source_address": "127.0.0.1",
+                "socks5_proxy_username": "testuser",
+                "socks5_proxy_password": {"key_data": "testpass"},
+            }))?;
+            let proxy = async {
+                let (stream, _) = listener.accept().await?;
+                // Require a ClientHello first, then request password auth in plaintext.
+                let mut socket = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream)
+                    .await
+                    .context("expected TLS before the SOCKS5 greeting")?
+                    .io;
+                socksv5::v5::write_auth_method(&mut socket, SocksV5AuthMethod::UsernamePassword)
+                    .await?;
+                socket.shutdown().await?;
+                let mut reply = Vec::new();
+                socket.read_to_end(&mut reply).await?;
+                // Allow only EOF or a TLS alert (record type 21, two-byte payload).
+                anyhow::ensure!(
+                    matches!(reply.as_slice(), [] | [21, 3, _, 0, 2, _, _]),
+                    "{mode}: unexpected reply to plaintext proxy"
+                );
+                anyhow::Ok(())
+            };
+            let (client, server) = tokio::time::timeout(timeout, async {
+                tokio::join!(source.connect_to(mx, timeout), proxy)
+            })
+            .await?;
+            server?;
+            let err = client.unwrap_err();
+            assert!(
+                err.to_string().contains("TLS handshake with SOCKS5 proxy"),
+                "{mode}: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn proxy_tls_does_not_select_an_unencrypted_transport() {
         let mx: SocketAddr = "127.0.0.1:25".parse().unwrap();
         for mode in ["Required", "RequiredInsecure"] {

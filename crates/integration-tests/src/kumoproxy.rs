@@ -108,10 +108,6 @@ impl ProxyDaemon {
                 break;
             }
 
-            if let Some((_, addr)) = line.trim().rsplit_once("http listener on ") {
-                listeners.insert("http".to_string(), addr.parse()?);
-            }
-
             // Match "proxy listener on ..." or "proxy listener (TLS) on ..."
             if line.contains("proxy listener") && line.contains(" on ") {
                 let is_tls = line.contains("(TLS)");
