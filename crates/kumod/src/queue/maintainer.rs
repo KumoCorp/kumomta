@@ -23,6 +23,7 @@ use tracing::instrument;
 const ONE_SECOND: Duration = Duration::from_secs(1);
 const ONE_MINUTE: Duration = Duration::from_secs(60);
 const ONE_DAY: Duration = Duration::from_secs(86400);
+const V1_TICK: Duration = Duration::from_secs(3);
 
 static QMAINT_THREADS: AtomicUsize = AtomicUsize::new(0);
 pub static QMAINT_RUNTIME: LazyLock<Runtime> =
@@ -395,7 +396,7 @@ async fn run_singleton_wheel_v1() -> anyhow::Result<()> {
     tracing::debug!("singleton_wheel_v1: starting up");
 
     loop {
-        if tokio::time::timeout(Duration::from_secs(3), shutdown.shutting_down())
+        if tokio::time::timeout(V1_TICK, shutdown.shutting_down())
             .await
             .is_ok()
         {
@@ -425,7 +426,40 @@ async fn run_singleton_wheel_v1() -> anyhow::Result<()> {
         let now = DateTime::now();
         for weak_message in msgs {
             if let Some((msg, queue)) = weak_message.upgrade() {
-                let due = msg.get_due().unwrap_or(now);
+                // Make sure we're using the correct QueueStructure
+                let QueueStructure::SingletonTimerWheel(q) = &queue.queue else {
+                    unreachable!("impossible queue strategy");
+                };
+
+                // Check the Message to see if it's in the scheduled queue.
+                let mut due = {
+                    let members = q.lock();
+                    if !members.contains(&msg) {
+                        continue;
+                    }
+                    msg.get_due().unwrap_or(now)
+                };
+
+                // We are checking to see if the time of send between when the Message is due
+                // and now is greater than the length of a normal tick. If it is, then we return
+                // the Message to the SINGLETON_WHEEL
+                let delay = due.signed_duration_since(now).to_std().unwrap_or_default();
+                if delay > V1_TICK {
+                    let mut wheel = SINGLETON_WHEEL.lock();
+                    let members = q.lock();
+                    if !members.contains(&msg) {
+                        continue;
+                    }
+
+                    // Insert the Message into the SINGLETON_WHEEL
+                    match wheel.insert(weak_message) {
+                        Ok(()) => continue,
+                        Err(timeq::TimerError::Expired(_)) => {
+                            due = msg.get_due().unwrap_or(now);
+                        }
+                        Err(timeq::TimerError::NotFound) => unreachable!(),
+                    }
+                }
                 POP_TARDY.observe(
                     now.signed_duration_since(due)
                         .to_std()

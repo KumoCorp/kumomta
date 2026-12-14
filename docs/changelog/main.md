@@ -477,3 +477,5 @@
    configured. Loading the spool at startup could hang or panic for a message
    old enough to have had more than 65535 retry attempts, which a short
    `max_retry_interval` makes possible. The attempt count now saturates.
+
+ * `SingletonWheel V1` now checks that a `Message` from an older scheduled queue that exceed a set time are returned to the timer wheel in order to prevent head-of-line blocking.  
