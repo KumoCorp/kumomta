@@ -104,6 +104,14 @@ The parameters it accepts are:
        If `true`, if the `populate_timeout` is reached, then instead of generating
        an error, memoize will retry the population attempt.
        {{since('2025.05.06-b29689af', inline=True)}}
+
+       A lookup makes up to three attempts, each waiting up to
+       `populate_timeout` for the same run of the population function.
+
+       {{since('dev', inline=True)}} For a `detached` cache, setting this
+       allows the population function to run for up to three times
+       `populate_timeout` before it is cancelled, matching the total time
+       across the three attempts.
      * `allow_stale_reads` - optional boolean that defaults to `false`.  If
        `true` then `invalidate_with_epoch` will be assumed to `false` and a
        cache lookup will be allowed to return with the last populated value in
