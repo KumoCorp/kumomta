@@ -59,6 +59,7 @@ mod retry_schedule;
 mod rewrite_server_response;
 mod runtime_and_populate_metrics;
 mod smtp_auth_login;
+mod smtp_server_connection_closed;
 mod source_health;
 mod source_selection_rate;
 mod source_selection_rate_pool;

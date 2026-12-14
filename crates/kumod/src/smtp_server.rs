@@ -69,6 +69,14 @@ static TLS_CONFIG: LruCacheWithTtl<TlsAcceptorConfigKey, Arc<ServerConfig>>::new
 }
 
 declare_event! {
+static SMTP_SERVER_CONNECTION_CLOSED: Single(
+    "smtp_server_connection_closed",
+    connection_metadata: ConnectionMetaData,
+    reason: CloseReason
+) -> ();
+}
+
+declare_event! {
 static SMTP_SERVER_DATA: Single(
     "smtp_server_data",
     message: Message,
@@ -931,6 +939,100 @@ impl EsmtpListenerParams {
     }
 }
 
+/// Why an ESMTP server session ended; passed to smtp_server_connection_closed.
+/// A session that ends without the server closing it was ended by the peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CloseKind {
+    Quit,
+    #[default]
+    PeerDisconnected,
+    Timeout,
+    Shutdown,
+    LoadShed,
+    Rejected,
+    TlsFailed,
+    ProxyFailed,
+    Error,
+}
+
+impl CloseKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Quit => "quit",
+            Self::PeerDisconnected => "peer_disconnected",
+            Self::Timeout => "timeout",
+            Self::Shutdown => "shutdown",
+            Self::LoadShed => "load_shed",
+            Self::Rejected => "rejected",
+            Self::TlsFailed => "tls_failed",
+            Self::ProxyFailed => "proxy_failed",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloseReason {
+    kind: CloseKind,
+    code: Option<u16>,
+    response: Option<String>,
+}
+
+impl CloseReason {
+    /// Records why the session is ending; the first reason wins
+    fn note(slot: &mut Option<Self>, kind: CloseKind) {
+        if slot.is_none() {
+            *slot = Some(Self {
+                kind,
+                code: None,
+                response: None,
+            });
+        }
+    }
+
+    /// Records a response sent to the client. It completes a noted reason,
+    /// or becomes a rejection if it closes the connection.
+    fn record_response(slot: &mut Option<Self>, status: u16, response: &str, closing: bool) {
+        match slot {
+            Some(reason) if reason.code.is_none() => {
+                reason.code.replace(status);
+                reason.response.replace(response.to_string());
+            }
+            None if closing => {
+                *slot = Some(Self {
+                    kind: CloseKind::Rejected,
+                    code: Some(status),
+                    response: Some(response.to_string()),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl std::fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.kind.as_str())?;
+        if let Some(code) = self.code {
+            write!(f, " {code}")?;
+        }
+        if let Some(response) = &self.response {
+            write!(f, " {response}")?;
+        }
+        Ok(())
+    }
+}
+
+impl mlua::IntoLua for CloseReason {
+    fn into_lua(self, lua: &mlua::Lua) -> mlua::Result<mlua::Value> {
+        let table = lua.create_table()?;
+        table.set("kind", self.kind.as_str())?;
+        table.set("code", self.code)?;
+        table.set("response", self.response)?;
+        Ok(mlua::Value::Table(table))
+    }
+}
+
 #[derive(Error, Debug, Clone)]
 #[error("{code} {message}")]
 #[must_use]
@@ -1042,6 +1144,7 @@ impl std::fmt::Debug for DebugabbleReadBuffer {
 
 pub struct SmtpServerSession {
     socket: Option<BoxedAsyncReadAndWrite>,
+    close_reason: Option<CloseReason>,
     state: Option<TransactionState>,
     said_hello: Option<String>,
     peer_address: SocketAddr,
@@ -1115,6 +1218,7 @@ impl SmtpServerSession {
 
         let mut server = SmtpServerSession {
             socket: Some(socket),
+            close_reason: None,
             state: None,
             said_hello: None,
             peer_address,
@@ -1148,6 +1252,7 @@ impl SmtpServerSession {
 
         if let Err(err) = server.process().await {
             if err.downcast_ref::<WriteError>().is_none() {
+                server.note_close(CloseKind::Error);
                 error!("Error in SmtpServerSession: {err:#}");
                 // If the underlying cause is a spool-unhealthy error,
                 // surface that to the peer with the same wire shape
@@ -1177,6 +1282,26 @@ impl SmtpServerSession {
             }
         }
         connection_gauge().dec();
+
+        let reason = server.close_reason.take().unwrap_or_default();
+        SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
+            conn_meta: server.meta.clone_inner(),
+            payload: SmtpServerTraceEventPayload::Diagnostic {
+                level: Level::INFO,
+                message: format!("session closed: {reason}"),
+            },
+            when: DateTime::now(),
+        });
+        // The connection is gone, so a rejection is ignored
+        if let Err(err) = server
+            .call_callback_sig(
+                &SMTP_SERVER_CONNECTION_CLOSED,
+                (server.meta.clone(), reason),
+            )
+            .await
+        {
+            error!("Error in smtp_server_connection_closed: {err:#}");
+        }
 
         SmtpServerTraceManager::submit(|| SmtpServerTraceEvent {
             conn_meta: server.meta.clone_inner(),
@@ -1420,6 +1545,13 @@ impl SmtpServerSession {
 
             socket.flush().await.map_err(|_| WriteError {})?;
 
+            CloseReason::record_response(
+                &mut self.close_reason,
+                status,
+                &message,
+                close_connection,
+            );
+
             if close_connection {
                 if let Some(mut socket) = self.socket.take() {
                     // Do a graceful shutdown of the socket so that we can
@@ -1642,6 +1774,10 @@ impl SmtpServerSession {
         }
     }
 
+    fn note_close(&mut self, kind: CloseKind) {
+        CloseReason::note(&mut self.close_reason, kind);
+    }
+
     async fn call_callback_sig<
         R: FromLuaMulti + Default + serde::Serialize,
         A: IntoLuaMulti + Clone,
@@ -1707,6 +1843,7 @@ impl SmtpServerSession {
             if self.params.require_proxy_protocol {
                 if let Err(err) = self.process_proxy_protocol().await {
                     tracing::error!("Error processing PROXY protocol: {err:#}");
+                    self.note_close(CloseKind::ProxyFailed);
                     return Ok(());
                 }
                 proxy_header_consumed = true;
@@ -1725,6 +1862,7 @@ impl SmtpServerSession {
                 }
             };
             if !handshake {
+                self.note_close(CloseKind::TlsFailed);
                 return Ok(());
             }
             self.meta.set_meta("tls_implicit", true);
@@ -1740,6 +1878,7 @@ impl SmtpServerSession {
                 // alerting and response.
 
                 // Can't accept any messages while we're shutting down
+                self.note_close(CloseKind::Shutdown);
                 self.write_response(
                     421,
                     format!("4.3.2 {} shutting down", self.params.hostname),
@@ -1757,6 +1896,7 @@ impl SmtpServerSession {
             connection_denied_counter().inc();
 
             // Using too much memory
+            self.note_close(CloseKind::LoadShed);
             self.write_response(
                 421,
                 format!("4.3.2 {} load shedding. Try later", self.params.hostname),
@@ -1771,6 +1911,7 @@ impl SmtpServerSession {
             // investigate this, and we don't otherwise log this class of rejection.
             connection_denied_counter().inc();
 
+            self.note_close(CloseKind::LoadShed);
             self.write_response(
                 421,
                 format!("4.3.2 {} disk is too full. Try later", self.params.hostname),
@@ -1788,6 +1929,7 @@ impl SmtpServerSession {
 
             // Can't accept any messages until the spool has started
             // because we won't know where to put them.
+            self.note_close(CloseKind::LoadShed);
             self.write_response(
                 421,
                 format!(
@@ -1806,6 +1948,7 @@ impl SmtpServerSession {
             // investigate this, and we don't otherwise log this class of rejection.
             connection_denied_counter().inc();
 
+            self.note_close(CloseKind::LoadShed);
             self.write_response(
                 421,
                 format!("4.3.2 {} {reason}. Try later", self.params.hostname),
@@ -1819,6 +1962,7 @@ impl SmtpServerSession {
         if self.params.require_proxy_protocol && !proxy_header_consumed {
             if let Err(err) = self.process_proxy_protocol().await {
                 tracing::error!("Error processing PROXY protocol: {err:#}");
+                self.note_close(CloseKind::ProxyFailed);
                 return Ok(());
             }
         }
@@ -1863,6 +2007,7 @@ impl SmtpServerSession {
         .await?;
         loop {
             if self.check_shutdown() {
+                self.note_close(CloseKind::Shutdown);
                 self.write_response(
                     421,
                     format!("4.3.2 {} shutting down", self.params.hostname),
@@ -1887,6 +2032,7 @@ impl SmtpServerSession {
                     continue;
                 }
                 ReadLine::TimedOut => {
+                    self.note_close(CloseKind::Timeout);
                     self.write_response(
                         421,
                         format!("4.3.2 {} idle too long", self.params.hostname),
@@ -1897,6 +2043,7 @@ impl SmtpServerSession {
                     return Ok(());
                 }
                 ReadLine::ShuttingDown => {
+                    self.note_close(CloseKind::Shutdown);
                     self.write_response(
                         421,
                         format!("4.3.2 {} shutting down", self.params.hostname),
@@ -1955,6 +2102,7 @@ impl SmtpServerSession {
                         .await?;
                 }
                 Ok(MaybePartialCommand::Full(Command::Quit)) => {
+                    self.note_close(CloseKind::Quit);
                     self.write_response(
                         221,
                         "So long, and thanks for all the fish!",
@@ -1978,6 +2126,7 @@ impl SmtpServerSession {
                     self.write_response(220, "Ready to Start TLS", None, RejectDisconnect::If421)
                         .await?;
                     if !self.perform_tls_handshake().await? {
+                        self.note_close(CloseKind::TlsFailed);
                         return Ok(());
                     }
                 }
@@ -2277,6 +2426,7 @@ impl SmtpServerSession {
                             continue;
                         }
                         ReadData::TimedOut => {
+                            self.note_close(CloseKind::Timeout);
                             self.write_response(
                                 421,
                                 format!("4.3.2 {} idle too long", self.params.hostname),
@@ -2287,6 +2437,7 @@ impl SmtpServerSession {
                             return Ok(());
                         }
                         ReadData::ShuttingDown => {
+                            self.note_close(CloseKind::Shutdown);
                             self.write_response(
                                 421,
                                 format!("4.3.2 {} shutting down", self.params.hostname),
@@ -2792,6 +2943,7 @@ impl SmtpServerSession {
                 return Ok(AuthStep::Done(CommandDisposition::Continue));
             }
             ReadLine::TimedOut => {
+                self.note_close(CloseKind::Timeout);
                 self.write_response(
                     421,
                     format!("4.3.2 {} idle too long", self.params.hostname),
@@ -2802,6 +2954,7 @@ impl SmtpServerSession {
                 return Ok(AuthStep::Done(CommandDisposition::Terminate));
             }
             ReadLine::ShuttingDown => {
+                self.note_close(CloseKind::Shutdown);
                 self.write_response(
                     421,
                     format!("4.3.2 {} shutting down", self.params.hostname),
@@ -3511,6 +3664,7 @@ impl SmtpServerSession {
                     let err = format!("{error:#}");
 
                     if activity.is_shutting_down() && ShuttingDownError::is_shutting_down(&error) {
+                        self.note_close(CloseKind::Shutdown);
                         self.write_response(
                             421,
                             format!("4.3.2 {} shutting down", self.params.hostname),
@@ -4113,6 +4267,66 @@ impl QueueDispatcher for DeferredSmtpInjectionDispatcher {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn close_reason_first_wins() {
+        let mut slot = None;
+        CloseReason::note(&mut slot, CloseKind::Timeout);
+        CloseReason::note(&mut slot, CloseKind::PeerDisconnected);
+        CloseReason::record_response(&mut slot, 421, "4.3.2 idle too long", true);
+        CloseReason::record_response(&mut slot, 421, "later", true);
+        k9::assert_equal!(
+            slot,
+            Some(CloseReason {
+                kind: CloseKind::Timeout,
+                code: Some(421),
+                response: Some("4.3.2 idle too long".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn close_reason_response_without_note() {
+        // A response that keeps the connection open records nothing
+        let mut slot = None;
+        CloseReason::record_response(&mut slot, 550, "no", false);
+        k9::assert_equal!(slot, None);
+
+        // A response that closes the connection is a rejection
+        CloseReason::record_response(&mut slot, 421, "bye", true);
+        k9::assert_equal!(
+            slot,
+            Some(CloseReason {
+                kind: CloseKind::Rejected,
+                code: Some(421),
+                response: Some("bye".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn close_reason_into_lua() {
+        let lua = mlua::Lua::new();
+        let reason = CloseReason {
+            kind: CloseKind::Quit,
+            code: Some(221),
+            response: Some("bye".to_string()),
+        };
+        let table = match mlua::IntoLua::into_lua(reason, &lua).unwrap() {
+            mlua::Value::Table(t) => t,
+            v => panic!("expected table, got {v:?}"),
+        };
+        k9::assert_equal!(table.get::<String>("kind").unwrap(), "quit");
+        k9::assert_equal!(table.get::<Option<u16>>("code").unwrap(), Some(221));
+        k9::assert_equal!(table.get::<String>("response").unwrap(), "bye");
+
+        let table = match mlua::IntoLua::into_lua(CloseReason::default(), &lua).unwrap() {
+            mlua::Value::Table(t) => t,
+            v => panic!("expected table, got {v:?}"),
+        };
+        k9::assert_equal!(table.get::<String>("kind").unwrap(), "peer_disconnected");
+        k9::assert_equal!(table.get::<Option<u16>>("code").unwrap(), None);
+    }
 
     #[test]
     fn unstuffer() {
