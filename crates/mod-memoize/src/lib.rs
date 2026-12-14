@@ -448,47 +448,52 @@ async fn populate_detached(
     // order to avoid a deadlock if the policy contains a file-scope lookup for
     // the same cache entry as the one we're working to resolve here.
     let config = load_config().await?;
-    // The populate task takes the context out of `handoff`. If the populate
-    // never runs because another caller satisfied the entry first, the context
-    // is still in `handoff` afterwards and goes back to the pool below.
     let handoff = Arc::new(Mutex::new(Some(config)));
 
     let populate_timeout = cache.get_sema_timeout();
     let make_fut = {
         let handoff = handoff.clone();
-        move || async move {
-            let config = handoff
-                .lock()
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("detached populate context already taken"))?;
-            let entry = {
-                let lua = config.lua()?;
-                // The function called here can be the newer policy's version
-                // if a reload re-ran the kumo.memoize call before this point.
-                // We still cache its result under the key built from
-                // epoch_at_start, not the newer epoch: we want a result
-                // produced under an older policy never mistaken for one that
-                // reflects the current policy, which is what tagging it with
-                // the newer epoch would do.
-                let func: Function = lua.named_registry_value(&registry_name).map_err(|_| {
-                    anyhow::anyhow!(
+        move || {
+            // Take the context here in the synchronous closure, before the
+            // task is spawned, not inside the spawned task:
+            // get_or_try_insert_detached can hand this caller the stale value
+            // before the spawned task has run, and the caller's reclaim of
+            // `handoff` right after that call would then race the task to take
+            // the context first.
+            let config = handoff.lock().take();
+            async move {
+                let config = config
+                    .ok_or_else(|| anyhow::anyhow!("detached populate context already taken"))?;
+                let entry = {
+                    let lua = config.lua()?;
+                    // The function called here can be the newer policy's version
+                    // if a reload re-ran the kumo.memoize call before this point.
+                    // We still cache its result under the key built from
+                    // epoch_at_start, not the newer epoch: we want a result
+                    // produced under an older policy never mistaken for one that
+                    // reflects the current policy, which is what tagging it with
+                    // the newer epoch would do.
+                    let func: Function =
+                        lua.named_registry_value(&registry_name).map_err(|_| {
+                            anyhow::anyhow!(
                         "memoize populate function for cache {cache_name} is not registered in \
                          a freshly loaded config context. This usually means the kumo.memoize \
                          call does not run at top-level policy scope, where a config reload \
                          would re-run it and re-register the function; it can also happen if a \
                          policy reload removed the kumo.memoize call"
                     )
-                })?;
-                let mut arg_vec = Vec::with_capacity(args.len());
-                for a in &args {
-                    arg_vec.push(lua.to_value_with(a, serialize_options())?);
-                }
-                populate_counter.inc();
-                let result: MultiValue = func.call_async(MultiValue::from_vec(arg_vec)).await?;
-                CacheEntry::from_multi_value(lua, result)?
-            };
-            config.put();
-            Ok::<_, anyhow::Error>(entry)
+                        })?;
+                    let mut arg_vec = Vec::with_capacity(args.len());
+                    for a in &args {
+                        arg_vec.push(lua.to_value_with(a, serialize_options())?);
+                    }
+                    populate_counter.inc();
+                    let result: MultiValue = func.call_async(MultiValue::from_vec(arg_vec)).await?;
+                    CacheEntry::from_multi_value(lua, result)?
+                };
+                config.put();
+                Ok::<_, anyhow::Error>(entry)
+            }
         }
     };
     let result = cache
