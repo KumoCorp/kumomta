@@ -78,6 +78,16 @@
   Previously such a value was accepted and could hang or panic when loading
   the spool at startup.
 
+* [kumo.memoize](../reference/kumo/memoize.md) caches created at file scope now
+  run their population function on a separate task. A caller that is
+  cancelled (an HTTP request handler whose client disconnected) no longer
+  cancels the population function. That function is now cancelled if it runs
+  for longer than `populate_timeout` (120 seconds by default). Previously it
+  always ran to completion. If yours can take longer, raise
+  `populate_timeout`, set `retry_on_populate_timeout = true`, or set the new
+  `detached` option to `false` to restore the previous behavior. This also
+  applies to the `shaping.lua` and `sources.lua` helpers. #602
+
 ## Other Changes and Enhancements
 
  * Queue Helper: `queue_module:setup_with_options` accepts new optional
@@ -145,12 +155,6 @@
    now accepts a `log_parameters` table and forwards it to
    [kumo.configure_log_disposition_hook](../reference/kumo/configure_log_disposition_hook.md),
    letting you set options such as `per_record` through the helper. #499 #500 #519 #520
-
- * [kumo.memoize](../reference/kumo/memoize.md) caches now run the population
-   function that fills a cache miss on a separate task by default, rather than
-   on the calling task. A caller that is cancelled (an HTTP request handler
-   whose client disconnected) no longer cancels the cache population function.
-   The new `detached` memoize option can be used to override this if needed.  #602
 
  * [kumo.memoize](../reference/kumo/memoize.md) caches with `allow_stale_reads`
    now return an expired value immediately while one refresh runs, rather than
