@@ -426,7 +426,6 @@ async fn run_singleton_wheel_v1() -> anyhow::Result<()> {
         let now = DateTime::now();
         for weak_message in msgs {
             if let Some((msg, queue)) = weak_message.upgrade() {
-
                 // Make sure we're using the correct QueueStructure
                 let QueueStructure::SingletonTimerWheel(q) = &queue.queue else {
                     unreachable!("impossible queue strategy");
