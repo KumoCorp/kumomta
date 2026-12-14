@@ -160,7 +160,9 @@
    now return an expired value immediately while one refresh runs, rather than
    making callers wait up to `populate_timeout` for it. A refresh that fails,
    or a detached refresh that times out, keeps the expired value rather than
-   caching the error.
+   caching the error. With `allow_stale_shaping_data` set, the `shaping.lua`
+   helper now refreshes each egress path config every `refresh_interval`
+   rather than only when the config epoch changes.
 
  * New [kumo.serde.load_files](../reference/kumo.serde/load_files.md) efficiently
    reads and parses a list of JSON and TOML files in a single call.
