@@ -100,6 +100,15 @@ The parameters it accepts are:
      * `populate_timeout` - optional duration string. The effective default
        value is `120 seconds`.  Specifies how long to allow the cache population
        function to run before generating a timeout error. {{since('2025.05.06-b29689af', inline=True)}}
+
+       {{since('dev', inline=True)}} For a `detached` cache this is a hard
+       limit. A population function that is still running when the timeout
+       elapses is cancelled. The resulting timeout error is cached for 60
+       seconds.
+
+       For a cache that is not `detached`, the population function is never
+       cancelled. The timeout is only how long other callers wait for the
+       function to finish.
      * `retry_on_populate_timeout` - optional boolean that defaults to `false`.
        If `true`, if the `populate_timeout` is reached, then instead of generating
        an error, memoize will retry the population attempt.
