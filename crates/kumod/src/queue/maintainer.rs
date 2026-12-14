@@ -23,6 +23,7 @@ use tracing::instrument;
 const ONE_SECOND: Duration = Duration::from_secs(1);
 const ONE_MINUTE: Duration = Duration::from_secs(60);
 const ONE_DAY: Duration = Duration::from_secs(86400);
+const V1_TICK: Duration = Duration::from_secs(3);
 
 static QMAINT_THREADS: AtomicUsize = AtomicUsize::new(0);
 pub static QMAINT_RUNTIME: LazyLock<Runtime> =
@@ -395,7 +396,7 @@ async fn run_singleton_wheel_v1() -> anyhow::Result<()> {
     tracing::debug!("singleton_wheel_v1: starting up");
 
     loop {
-        if tokio::time::timeout(Duration::from_secs(3), shutdown.shutting_down())
+        if tokio::time::timeout(V1_TICK, shutdown.shutting_down())
             .await
             .is_ok()
         {
