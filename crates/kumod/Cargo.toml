@@ -90,7 +90,6 @@ caps = {workspace=true}
 
 [dev-dependencies]
 k9 = {workspace=true}
-maplit = {workspace=true}
 tempfile = {workspace=true}
 
 [lints]

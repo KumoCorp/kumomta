@@ -101,6 +101,46 @@ retry_interval = '17 mins'
 # options here for domain=gmail.com, tenant=mytenant, and campaign='welcome-campaign'
 {% endcall %}
 
+### Setup Options
+
+`queue_module:setup` accepts only the list of data files. To change any other
+setting, call `queue_module:setup_with_options` instead:
+
+```lua
+local queue_module = require 'policy-extras.queue'
+local queue_helper = queue_module:setup_with_options {
+  file_names = { '/opt/kumomta/etc/policy/queues.toml' },
+  resolve_provider_cache_capacity = 4096,
+}
+```
+
+The following options are supported:
+
+* `file_names` - required list of data files. Each element is either a path
+  to a TOML or JSON file, or a Lua table with the same structure.
+
+* `skip_queue_config_hook` - optional boolean, defaults to `false`. When
+  `true`, the helper does not register a `get_queue_config` event handler,
+  allowing you to register your own instead.
+
+* `invalidate_with_epoch` - optional boolean, defaults to `false`. When
+  `true`, the cached contents of the data files are invalidated when the
+  [config epoch](../../reference/configuration.md#config-epoch) is bumped,
+  which reduces the latency of picking up changes at the cost of higher CPU
+  usage around the time of the update.
+
+* `resolve_provider_cache_capacity` - optional number, defaults to `128`.
+  When the queue config for a domain does not set `provider_name`, the
+  helper infers it from the egress path configuration of that domain's MX
+  site, and caches the result per destination domain and routing domain.
+  If you send to more distinct domains within the cache TTL than this
+  capacity, entries are evicted and recomputed, each needing an MX lookup.
+  {{since('dev', inline=True)}}
+
+* `resolve_provider_cache_ttl` - optional duration string, defaults to
+  `"1 minute"`. How long an inferred `provider_name` is cached.
+  {{since('dev', inline=True)}}
+
 ## Configuring Message Life and Retry Times Using Lua
 
 There is no throttling configured at the Scheduled Queue level, instead, the

@@ -7,6 +7,7 @@ use dns_resolver::{
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use kumo_address::host_or_socket::HostOrSocketAddress;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::ResolvedAddress;
 use kumo_prometheus::declare_metric;
 use lruttl::declare_cache;
@@ -18,7 +19,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -37,6 +38,32 @@ pub fn is_mta_sts_enabled() -> bool {
     MTA_STS_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Returns the MTA-STS policy mode for `domain_name`, performing DNS via
+/// `resolver` when one is supplied.
+///
+/// The mode normally comes from the domain's MX resolution. When that
+/// resolution fails, the mode comes from the domain's MTA-STS policy, which
+/// stays cached for its max_age even while DNS is failing. Returns
+/// [`PolicyMode::None`] when no policy is known or MTA-STS is disabled.
+pub async fn mta_sts_mode_for_domain(
+    domain_name: &str,
+    resolver: Option<&dyn Resolver>,
+) -> PolicyMode {
+    match MailExchanger::resolve_via(domain_name, resolver).await {
+        Ok(mx) => mx.mta_sts,
+        Err(_) if is_mta_sts_enabled() => {
+            // As in MX resolution, the policy belongs to the domain without any
+            // `:port` suffix.
+            let policy_domain =
+                has_colon_port(domain_name).map_or(domain_name, |(domain, _)| domain);
+            mta_sts::get_policy_for_domain(policy_domain, resolver)
+                .await
+                .map_or(PolicyMode::None, |policy| policy.mode)
+        }
+        Err(_) => PolicyMode::None,
+    }
+}
+
 /// Whether MX resolution probes TLSA records to detect the `dane_insecure`
 /// condition in `resolve_uncached`. Defaults to false, toggled via
 /// `kumo.dns.set_dane_enabled`, since the per-egress-path `enable_dane` is not
@@ -53,11 +80,6 @@ pub fn set_dane_enabled(enabled: bool) {
 pub fn is_dane_enabled() -> bool {
     DANE_ENABLED.load(Ordering::Relaxed)
 }
-
-/// When a policy fetch fails transiently we don't want to pin a "no policy"
-/// result for the full DNS TTL, so we cap the cached entry to this interval
-/// to re-attempt the policy fetch sooner.
-const MTA_STS_FETCH_RETRY: Duration = Duration::from_secs(300);
 
 /// Maximum number of concurrent mx resolves permitted
 static MX_MAX_CONCURRENCY: AtomicUsize = AtomicUsize::new(128);
@@ -121,7 +143,7 @@ fn mx_cache_ttl(mx_result: &Result<Arc<MailExchanger>, MxResolveError>) -> Durat
     match mx_result {
         Ok(mx) => match mx.expires {
             Some(exp) => exp
-                .checked_duration_since(std::time::Instant::now())
+                .checked_duration_since(Instant::now())
                 .unwrap_or_else(|| Duration::from_secs(10)),
             None => get_mx_negative_ttl(),
         },
@@ -305,7 +327,7 @@ async fn lookup_mx_record_limited(
     }
 
     // Sort by preference
-    records.sort_unstable_by(|a, b| a.pref.cmp(&b.pref));
+    records.sort_unstable_by_key(|a| a.pref);
 
     // Sort the hosts at each preference level to produce the
     // overall ordered list of hosts for this site
@@ -550,7 +572,7 @@ async fn apply_mta_sts(
             // A transient fetch failure must not be treated as "impossible";
             // proceed as no-policy but re-attempt sooner than the full DNS TTL.
             tracing::debug!("MTA-STS policy fetch for {policy_domain} failed: {err:#}");
-            *expires = (*expires).min(Instant::now() + MTA_STS_FETCH_RETRY);
+            *expires = (*expires).min(Instant::now().saturating_add(mta_sts::DISCOVERY_RETRY));
             return Ok(PolicyMode::None);
         }
     };
@@ -588,12 +610,11 @@ async fn apply_mta_sts(
         }
     };
 
-    // Refresh in full: re-resolve when either the MX records or the policy
-    // expire. max_age is clamped on parse, but guard the addition anyway so an
-    // overflowing value expires immediately rather than panicking.
-    let policy_expires = Instant::now()
-        .checked_add(Duration::from_secs(policy.max_age))
-        .unwrap_or_else(Instant::now);
+    // max_age comes from the remote domain's policy and is capped on parse to
+    // the RFC 8461 limit of about a year. The addition saturates anyway rather
+    // than panicking.
+    let policy_expires = Instant::now().saturating_add(Duration::from_secs(policy.max_age));
+    // Re-resolve as soon as either the MX records or the policy expire.
     *expires = (*expires).min(policy_expires);
     Ok(mta_sts)
 }
@@ -702,7 +723,7 @@ impl MailExchanger {
             Err(err) => {
                 let error = format!(
                     "MX lookup for {domain_name} failed after {elapsed:?}: {err}",
-                    elapsed = start.elapsed()
+                    elapsed = start.saturating_elapsed()
                 );
                 tracing::debug!(
                     target: "mx_resolve",
@@ -786,7 +807,7 @@ impl MailExchanger {
             ?hosts,
             is_mx,
             is_secure,
-            elapsed_ms = start.elapsed().as_millis() as u64,
+            elapsed_ms = start.saturating_elapsed().as_millis() as u64,
             "resolved MX to site_name"
         );
         let mx = Self {
@@ -1476,11 +1497,40 @@ $ORIGIN example.com.
 "#;
 
     #[tokio::test]
+    async fn mta_sts_mode_survives_mx_lookup_failure() {
+        let resolver = TestResolver::default()
+            .with_servfail("example.com")
+            .unwrap();
+        k9::assert_equal!(
+            mta_sts_mode_for_domain("example.com", Some(&resolver)).await,
+            PolicyMode::None
+        );
+
+        mta_sts::set_test_policies(BTreeMap::from([(
+            "example.com".to_string(),
+            MtaStsPolicy::parse(
+                "version: STSv1\nmode: enforce\nmx: mx.example.com\nmax_age: 86400",
+            )
+            .unwrap(),
+        )]));
+        k9::assert_equal!(
+            mta_sts_mode_for_domain("example.com", Some(&resolver)).await,
+            PolicyMode::Enforce
+        );
+        k9::assert_equal!(
+            mta_sts_mode_for_domain("example.com:2525", Some(&resolver)).await,
+            PolicyMode::Enforce
+        );
+    }
+
+    #[tokio::test]
     async fn servfail_mx_is_indeterminate_not_implicit_mx() {
         // A SERVFAIL on the MX query must be a temporary failure, not treated
         // as NODATA (which would synthesise the A/AAAA of the domain as an
         // implicit MX and deliver on the back of a failed lookup).
-        let resolver = TestResolver::default().with_servfail("example.com");
+        let resolver = TestResolver::default()
+            .with_servfail("example.com")
+            .unwrap();
         let name = fully_qualify("example.com").unwrap();
         let err = lookup_mx_record_limited(
             &name,
@@ -1514,7 +1564,8 @@ $ORIGIN example.com.
         let resolver = TestResolver::default()
             .with_zone(EXAMPLE_MX_ZONE)
             .unwrap()
-            .with_bogus("example.com");
+            .with_bogus("example.com")
+            .unwrap();
         let err = lookup_mx_record_limited(
             &name,
             Some(&resolver),

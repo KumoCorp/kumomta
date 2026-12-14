@@ -6,7 +6,9 @@ use crate::decompress::{FileDecompressor, NextLine, DEFAULT_MAX_LINE_SIZE};
 use anyhow::Context;
 use camino::Utf8PathBuf;
 use filenamegen::Glob;
+use futures::future::BoxFuture;
 use futures::Stream;
+use kumo_chrono_helper::Instant;
 use notify::event::{CreateKind, ModifyKind};
 use notify::{Event, EventKind, Watcher};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,12 @@ fn default_max_line_size() -> usize {
 // ConsumerConfig
 // ---------------------------------------------------------------------------
 
+/// Decides whether a record is added to a consumer's batch, resolving to
+/// `Ok(false)` to drop it. The filter may await other work, such as a Lua
+/// function that calls async kumo APIs.
+pub type RecordFilter =
+    Box<dyn for<'a> Fn(&'a serde_json::Value) -> BoxFuture<'a, anyhow::Result<bool>> + Send>;
+
 /// Per-consumer batching, checkpoint, and filter configuration.
 pub struct ConsumerConfig {
     /// A name that identifies this consumer.  Returned by
@@ -55,7 +63,7 @@ pub struct ConsumerConfig {
     pub checkpoint_name: Option<String>,
     /// Optional filter applied to each record.  If the filter returns
     /// `Ok(false)` the record is not added to this consumer's batch.
-    pub filter: Option<Box<dyn Fn(&serde_json::Value) -> anyhow::Result<bool> + Send>>,
+    pub filter: Option<RecordFilter>,
 }
 
 impl ConsumerConfig {
@@ -86,7 +94,9 @@ impl ConsumerConfig {
 
     pub fn filter<F>(mut self, f: F) -> Self
     where
-        F: Fn(&serde_json::Value) -> anyhow::Result<bool> + Send + 'static,
+        F: for<'a> Fn(&'a serde_json::Value) -> BoxFuture<'a, anyhow::Result<bool>>
+            + Send
+            + 'static,
     {
         self.filter = Some(Box::new(f));
         self
@@ -200,12 +210,11 @@ impl MultiConsumerTailerConfig {
                 (None, Some(cp)) => {
                     earliest_checkpoint = Some(cp.clone());
                 }
-                (Some(existing), Some(cp)) => {
-                    if cp.file < existing.file
-                        || (cp.file == existing.file && cp.line < existing.line)
-                    {
-                        earliest_checkpoint = Some(cp.clone());
-                    }
+                (Some(existing), Some(cp))
+                    if (cp.file < existing.file
+                        || (cp.file == existing.file && cp.line < existing.line)) =>
+                {
+                    earliest_checkpoint = Some(cp.clone());
                 }
                 _ => {}
             }
@@ -403,14 +412,15 @@ impl LogTailerConfig {
 
     /// Build a single-consumer tailer.
     pub async fn build(self) -> anyhow::Result<LogTailer> {
-        self.build_with_filter(None::<fn(&serde_json::Value) -> anyhow::Result<bool>>)
-            .await
+        self.build_with_filter(None::<RecordFilter>).await
     }
 
     /// Build a single-consumer tailer with an optional record filter.
     pub async fn build_with_filter<F>(self, filter: Option<F>) -> anyhow::Result<LogTailer>
     where
-        F: Fn(&serde_json::Value) -> anyhow::Result<bool> + Send + 'static,
+        F: for<'a> Fn(&'a serde_json::Value) -> BoxFuture<'a, anyhow::Result<bool>>
+            + Send
+            + 'static,
     {
         let mut consumer = ConsumerConfig::new("default")
             .max_batch_size(self.max_batch_size)
@@ -649,8 +659,7 @@ fn make_multi_stream(
     let max_batch_sizes: Vec<usize> = consumers.iter().map(|c| c.max_batch_size).collect();
     let max_batch_latencies: Vec<Duration> =
         consumers.iter().map(|c| c.max_batch_latency).collect();
-    let filters: Vec<Option<Box<dyn Fn(&serde_json::Value) -> anyhow::Result<bool> + Send>>> =
-        consumers.into_iter().map(|c| c.filter).collect();
+    let filters: Vec<Option<RecordFilter>> = consumers.into_iter().map(|c| c.filter).collect();
 
     async_stream::try_stream! {
         let mut last_processed: Option<Utf8PathBuf> = None;
@@ -768,7 +777,7 @@ fn make_multi_stream(
             let mut batches: Vec<LogBatch> = (0..num_consumers)
                 .map(|i| LogBatch::with_consumer_name(consumer_names[i].clone()))
                 .collect();
-            let mut deadlines: Vec<Option<tokio::time::Instant>> = vec![None; num_consumers];
+            let mut deadlines: Vec<Option<Instant>> = vec![None; num_consumers];
 
             while decomp.is_some() {
                 if shared.closed.load(Ordering::SeqCst) {
@@ -782,7 +791,7 @@ fn make_multi_stream(
                     }
 
                     // Check if any consumer already has a ready batch
-                    let now = tokio::time::Instant::now();
+                    let now = Instant::now();
                     let any_ready = (0..num_consumers).any(|i| {
                         !batches[i].is_empty()
                             && (batches[i].len() >= max_batch_sizes[i]
@@ -813,7 +822,7 @@ fn make_multi_stream(
                                             continue;
                                         }
                                         if let Some(ref f) = filters[i] {
-                                            if !f(&value)? {
+                                            if !f(&value).await? {
                                                 continue;
                                             }
                                         }
@@ -831,7 +840,7 @@ fn make_multi_stream(
                                         // Start the deadline timer on first record
                                         if deadlines[i].is_none() {
                                             deadlines[i] = Some(
-                                                tokio::time::Instant::now() + max_batch_latencies[i],
+                                                Instant::now().saturating_add(max_batch_latencies[i]),
                                             );
                                         }
                                     }
@@ -927,7 +936,7 @@ fn make_multi_stream(
 
                                 if let Some(deadline) = earliest_deadline {
                                     let remaining = deadline.saturating_duration_since(
-                                        tokio::time::Instant::now(),
+                                        Instant::now(),
                                     );
                                     if remaining.is_zero() {
                                         break 'fill;
@@ -1004,7 +1013,7 @@ fn make_multi_stream(
                 }
 
                 // Determine which batches are ready to yield
-                let now = tokio::time::Instant::now();
+                let now = Instant::now();
                 let mut ready: Vec<LogBatch> = Vec::new();
                 for i in 0..num_consumers {
                     let is_ready = !batches[i].is_empty()

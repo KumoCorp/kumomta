@@ -238,7 +238,7 @@ fn generate_path_op(
 
             for p in params {
                 writeln!(&mut output, "  * `{name}` - {required} {type}. {description}",
-                    name = &p.name,
+                    name = p.name,
                     required = if matches!(p.required, Required::True) { "required" } else { "optional"},
                     description = rewrap(p.description.as_deref().unwrap_or(""), "\n    "),
                     type = schema_link(api, p.schema.as_ref(), schema_dir).as_deref().unwrap_or(""),
@@ -290,7 +290,7 @@ fn generate_path_op(
         for (status, resp) in &op.responses.responses {
             match resp {
                 RefOr::T(resp) => {
-                    writeln!(&mut output, "### Status {status}\n{}\n", &resp.description)?;
+                    writeln!(&mut output, "### Status {status}\n{}\n", resp.description)?;
 
                     for (ct, content) in &resp.content {
                         writeln!(&mut output, "\n`Content-Type: {ct}`\n")?;

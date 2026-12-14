@@ -100,15 +100,44 @@ The parameters it accepts are:
      * `populate_timeout` - optional duration string. The effective default
        value is `120 seconds`.  Specifies how long to allow the cache population
        function to run before generating a timeout error. {{since('2025.05.06-b29689af', inline=True)}}
+
+       {{since('dev', inline=True)}} For a `detached` cache this is a hard
+       limit. A population function that is still running when the timeout
+       elapses is cancelled. The resulting timeout error is cached for 60
+       seconds.
+
+       For a cache that is not `detached`, the population function is never
+       cancelled. The timeout is only how long other callers wait for the
+       function to finish.
      * `retry_on_populate_timeout` - optional boolean that defaults to `false`.
        If `true`, if the `populate_timeout` is reached, then instead of generating
        an error, memoize will retry the population attempt.
        {{since('2025.05.06-b29689af', inline=True)}}
+
+       A lookup makes up to three attempts, each waiting up to
+       `populate_timeout` for the same run of the population function.
+
+       {{since('dev', inline=True)}} For a `detached` cache, setting this
+       allows the population function to run for up to three times
+       `populate_timeout` before it is cancelled, matching the total time
+       across the three attempts.
      * `allow_stale_reads` - optional boolean that defaults to `false`.  If
        `true` then `invalidate_with_epoch` will be assumed to `false` and a
        cache lookup will be allowed to return with the last populated value in
        the case that the item has expired and the cache population takes longer
        than the `populate_timeout`. {{since('2025.05.06-b29689af', inline=True)}}
+
+       {{since('dev', inline=True)}} An expired item triggers one refresh no
+       matter how many lookups arrive while it is expired. With `detached`
+       population (the default for a call made at file scope) every lookup,
+       including the one that triggers the refresh, returns the last populated
+       value without waiting; otherwise the triggering lookup waits for the
+       refresh it started. If the refresh fails, or in a detached populate
+       exceeds `populate_timeout`, the last populated value continues to be
+       served for 60 seconds, after which the next lookup starts another
+       refresh. An inline refresh still running after `populate_timeout` is
+       assumed to be stuck: the next lookup starts another refresh rather than
+       continuing to serve the last populated value.
      * `detached` - optional boolean.  {{since('dev', inline=True)}}
        When `true`, a cache miss runs the cache population function on a
        separate task, with a freshly loaded config context, rather than inline

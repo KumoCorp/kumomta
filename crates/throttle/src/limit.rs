@@ -1,10 +1,11 @@
 use crate::{Error, LimitSpec, REDIS};
 use anyhow::{anyhow, Context};
+use kumo_chrono_helper::Instant;
 use mod_redis::{RedisConnection, Script};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -269,7 +270,7 @@ impl LeaseSet {
         members.retain(|_k, expiry| *expiry > now);
 
         if members.len() as u64 + 1 <= limit {
-            members.insert(uuid, now + duration);
+            members.insert(uuid, now.saturating_add(duration));
             return true;
         }
 
@@ -300,7 +301,9 @@ impl LeaseSet {
                         .cloned()
                         .min()
                         .expect("some elements");
-                    return Err(Error::TooManyLeases(min_expiration - Instant::now()));
+                    return Err(Error::TooManyLeases(
+                        min_expiration.saturating_duration_since(Instant::now()),
+                    ));
                 }
                 Ok(_) => {
                     // Try to acquire again
@@ -313,7 +316,7 @@ impl LeaseSet {
     fn extend(&self, uuid: Uuid, duration: Duration) -> Result<(), Error> {
         match self.members.lock().get_mut(&uuid) {
             Some(entry) => {
-                *entry = Instant::now() + duration;
+                *entry = Instant::now().saturating_add(duration);
                 Ok(())
             }
             None => Err(Error::NonExistentLease),
@@ -396,14 +399,19 @@ mod test {
 
         // We can acquire another after waiting for some number of leases to expire
         let _lease4 = limit
-            .acquire_lease_memory(&key, start + limit.duration + limit.duration)
+            .acquire_lease_memory(
+                &key,
+                start
+                    .checked_add(limit.duration + limit.duration)
+                    .expect("test deadline is representable"),
+            )
             .await
             .unwrap();
 
         assert!(
-            start.elapsed() > limit.duration,
+            start.saturating_elapsed() > limit.duration,
             "elapsed is {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
     }
 
@@ -454,14 +462,20 @@ mod test {
 
         // We can acquire another after waiting for some number of leases to expire
         let mut lease4 = limit
-            .acquire_lease_redis(&conn, &key, start + limit.duration + limit.duration)
+            .acquire_lease_redis(
+                &conn,
+                &key,
+                start
+                    .checked_add(limit.duration + limit.duration)
+                    .expect("test deadline is representable"),
+            )
             .await
             .unwrap();
 
         assert!(
-            start.elapsed() > limit.duration,
+            start.saturating_elapsed() > limit.duration,
             "elapsed is {:?}",
-            start.elapsed()
+            start.saturating_elapsed()
         );
 
         lease1.release_redis(&conn).await;

@@ -20,7 +20,8 @@ async fn dmarc_both_spf_and_dkim_fail_returns_fail() {
             "_dmarc.example.com",
             "v=DMARC1; p=reject; aspf=r; adkim=r; rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -44,7 +45,8 @@ async fn dmarc_dkim_relaxed_subdomain() {
             "v=DMARC1; p=reject; adkim=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "sample.example.com",
@@ -67,7 +69,8 @@ async fn dmarc_dkim_relaxed_subdomain_reverse() {
             "v=DMARC1; p=reject; adkim=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -90,7 +93,8 @@ async fn dmarc_dkim_relaxed_subdomain_deep() {
             "v=DMARC1; p=reject; adkim=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "a.b.c.sample.example.com",
@@ -113,7 +117,8 @@ async fn dmarc_dkim_relaxed_subdomain_fail() {
             "v=DMARC1; p=reject; adkim=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "sample.example.com",
@@ -136,7 +141,8 @@ async fn dmarc_dkim_relaxed_subdomain_sp_quarantine_fail() {
             "v=DMARC1; p=reject; sp=quarantine; adkim=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "sample.example.com",
@@ -159,7 +165,8 @@ async fn dmarc_dkim_strict_subdomain() {
             "v=DMARC1; p=reject; adkim=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -182,7 +189,8 @@ async fn dmarc_dkim_strict_subdomain_fail() {
             "v=DMARC1; p=reject; adkim=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "sample.example.com",
@@ -205,7 +213,8 @@ async fn dmarc_dkim_ignores_non_pass_results() {
             "v=DMARC1; p=reject; adkim=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let mut dkim_fail = AuthenticationResult {
         method: "dkim".into(),
@@ -263,7 +272,8 @@ async fn dmarc_dkim_continues_until_aligned_result() {
             "v=DMARC1; p=reject; adkim=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let mut dkim_unaligned = AuthenticationResult {
         method: "dkim".into(),
@@ -321,7 +331,8 @@ async fn dmarc_dkim_relaxed_illformed() {
             "v=DMARC1; p=reject; adkim=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -345,7 +356,8 @@ async fn dmarc_dkim_strict_illformed() {
             "v=DMARC1; p=reject; adkim=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -369,7 +381,8 @@ async fn dmarc_spf_relaxed_subdomain() {
             "v=DMARC1; p=reject; aspf=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -392,7 +405,8 @@ async fn dmarc_spf_relaxed_subdomain_deep() {
             "v=DMARC1; p=reject; aspf=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -415,7 +429,8 @@ async fn dmarc_spf_relaxed_subdomain_fail() {
             "v=DMARC1; p=reject; aspf=r; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -438,7 +453,8 @@ async fn dmarc_spf_strict_subdomain() {
             "v=DMARC1; p=reject; aspf=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(TestData {
         from_domain: "example.com",
@@ -461,7 +477,8 @@ async fn dmarc_spf_ignores_non_pass_result() {
             "v=DMARC1; p=reject; aspf=s; adkim=s; \
             rua=mailto:dmarc-feedback@example.com"
                 .to_string(),
-        );
+        )
+        .unwrap();
 
     let mut dkim_pass = AuthenticationResult {
         method: "dkim".into(),
@@ -516,7 +533,8 @@ async fn dmarc_pct_rate() {
                 "v=DMARC1; p=reject; aspf=s; pct={pct}; \
                 rua=mailto:dmarc-feedback@example.com"
             ),
-        );
+        )
+        .unwrap();
 
     for _ in 0..iters {
         let result = evaluate_ip(TestData {

@@ -52,10 +52,12 @@ pub(crate) mod test {
 
     #[tokio::test]
     async fn test_parse_dns_record() {
-        let resolver = TestResolver::default().with_txt(
-            "_mta-sts.gmail.com",
-            "v=STSv1; id=20190429T010101;".to_owned(),
-        );
+        let resolver = TestResolver::default()
+            .with_txt(
+                "_mta-sts.gmail.com",
+                "v=STSv1; id=20190429T010101;".to_owned(),
+            )
+            .unwrap();
 
         let result = resolve_dns_record("gmail.com", &resolver).await.unwrap();
 

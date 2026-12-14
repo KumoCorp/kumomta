@@ -1,13 +1,13 @@
 use chrono::format::StrftimeItems;
-use chrono::{DateTime, Datelike, LocalResult, TimeZone, Timelike, Utc};
+use chrono::{LocalResult, Utc};
 use config::{any_err, get_or_create_module, get_or_create_sub_module};
 use humantime::format_duration;
+use kumo_chrono_helper::{duration_from_secs_f64, DateTime};
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::HistogramTimer;
 use mlua::{
     FromLua, IntoLua, Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, UserDataRef,
 };
-use tokio::time::Duration;
 
 declare_metric! {
 /// How many seconds something user-defined took to run in your lua policy.
@@ -91,7 +91,7 @@ impl UserData for Timer {
 }
 
 async fn sleep(_lua: Lua, seconds: f64) -> mlua::Result<()> {
-    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    tokio::time::sleep(duration_from_secs_f64(seconds).map_err(any_err)?).await;
     Ok(())
 }
 
@@ -122,7 +122,7 @@ impl From<TimeDelta> for chrono::TimeDelta {
 
 impl Time {
     fn now(_lua: &Lua, _: ()) -> mlua::Result<Self> {
-        Ok(Self { t: Utc::now() })
+        Ok(Self { t: DateTime::now() })
     }
 
     fn from_unix_timestamp(_lua: &Lua, seconds: mlua::Value) -> mlua::Result<Self> {
@@ -166,7 +166,7 @@ impl Time {
         _lua: &Lua,
         (year, month, day, h, m, s): (i32, u32, u32, u32, u32, u32),
     ) -> mlua::Result<Self> {
-        match Utc.with_ymd_and_hms(year, month, day, h, m, s) {
+        match DateTime::with_ymd_and_hms(&Utc, year, month, day, h, m, s) {
             LocalResult::Single(t) => Ok(Self { t }),
             // I'm not sure that these LocalResult variants are possible
             // with UTC, but I'm filling them in with a reasonable error case.
@@ -241,7 +241,7 @@ impl UserData for Time {
         });
         fields.add_field_method_get("rfc3339", |_, this| Ok(this.t.to_rfc3339()));
         fields.add_field_method_get("elapsed", |_, this| {
-            let now = Utc::now();
+            let now = DateTime::now();
             Ok(TimeDelta(now.signed_duration_since(this.t)))
         });
     }
@@ -253,7 +253,7 @@ impl TimeDelta {
             mlua::Value::Integer(seconds) => chrono::TimeDelta::try_seconds(seconds)
                 .ok_or_else(|| mlua::Error::external("seconds out of range"))?,
             mlua::Value::Number(n) => {
-                let d = Duration::from_secs_f64(n);
+                let d = duration_from_secs_f64(n).map_err(any_err)?;
                 chrono::TimeDelta::from_std(d).map_err(any_err)?
             }
             mlua::Value::String(s) => {

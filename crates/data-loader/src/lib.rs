@@ -95,7 +95,7 @@ impl KeySource {
                 event_args,
             } => {
                 let mut config = config::load_config().await?;
-                let sig = config::CallbackSignature::<mlua::MultiValue, mlua::String>::new(
+                let sig = config::CallbackSignature::<mlua::MultiValue, mlua::LuaString>::new(
                     event_name.clone(),
                 );
 

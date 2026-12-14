@@ -1,8 +1,9 @@
 use crate::diagnostic_logging::LoggingConfig;
 use crate::nodeid::NodeId;
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use config::RegisterFunc;
+use kumo_chrono_helper::{DateTime, SaturatingSum};
 use kumo_machine_info::MachineInfo;
 use kumo_prometheus::declare_metric;
 use kumo_server_lifecycle::LifeCycle;
@@ -12,7 +13,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::LazyLock;
 
-pub static ONLINE_SINCE: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
+pub static ONLINE_SINCE: LazyLock<DateTime<Utc>> = LazyLock::new(DateTime::now);
 pub static MACHINE_INFO: LazyLock<Mutex<Option<MachineInfo>>> = LazyLock::new(|| Mutex::new(None));
 
 pub struct StartConfig<'a> {
@@ -183,7 +184,11 @@ fn start_cpu_usage_monitor() {
 
             let num_cpus = sys.cpus().len() as i64;
 
-            let sys_usage = sys.cpus().iter().map(|cpu| cpu.cpu_usage()).sum::<f32>() as i64;
+            let sys_usage = sys
+                .cpus()
+                .iter()
+                .map(|cpu| cpu.cpu_usage())
+                .saturating_sum() as i64;
             SYS_CPU_USAGE.set(sys_usage);
             SYS_CPU_USAGE_NORM.set(sys_usage / num_cpus);
 

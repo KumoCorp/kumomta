@@ -1,10 +1,11 @@
 #![allow(clippy::result_large_err)]
 use crate::client_types::*;
-use crate::parser::{Command, Domain, EsmtpParameter, ForwardPath, ReversePath};
+use crate::parser::{Command, Domain, EsmtpParameter, ForwardPath, ReversePath, REDACTED};
 use crate::{AsyncReadAndWrite, BoxedAsyncReadAndWrite};
 use bstr::ByteSlice;
 use hickory_proto::rr::rdata::TLSA;
 use hickory_proto::rr::Name;
+use kumo_chrono_helper::{Instant, SaturatingSum};
 use memchr::memmem::Finder;
 use nom_utils::DomainString;
 use openssl::x509::{X509Ref, X509};
@@ -17,7 +18,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tracing::Level;
 
@@ -433,10 +434,10 @@ impl SmtpClient {
         command: Option<&Command>,
         timeout_duration: Duration,
     ) -> Result<Response, ClientError> {
-        let deadline = Instant::now() + timeout_duration;
+        let deadline = Instant::now().saturating_add(timeout_duration);
 
         if let Some(sock) = self.socket.as_mut() {
-            match timeout_at(deadline, sock.flush()).await {
+            match timeout_at(deadline.into(), sock.flush()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     self.socket.take();
@@ -472,14 +473,14 @@ impl SmtpClient {
             .read_line(deadline.saturating_duration_since(Instant::now()), command)
             .await?;
         tracing::trace!("recv<-{}: {line}", self.hostname);
-        let mut parsed = parse_response_line(&line)?;
+        let mut parsed = parse_response_line(&line).map_err(ClientError::MalformedResponseLine)?;
         let mut response_builder = ResponseBuilder::new(&parsed);
 
         while !parsed.is_final {
             let per_line =
                 Duration::from_secs(60).min(deadline.saturating_duration_since(Instant::now()));
             line = self.read_line(per_line, command).await?;
-            parsed = parse_response_line(&line)?;
+            parsed = parse_response_line(&line).map_err(ClientError::MalformedResponseLine)?;
             response_builder
                 .add_line(&parsed)
                 .map_err(ClientError::MalformedResponseLine)?;
@@ -546,10 +547,10 @@ impl SmtpClient {
     }
 
     async fn write_pipeline_request(&mut self, commands: &[Command]) -> Result<(), ClientError> {
-        let total_timeout: Duration = commands
+        let total_timeout = commands
             .iter()
             .map(|cmd| cmd.client_timeout_request(&self.timeouts))
-            .sum();
+            .saturating_sum();
 
         let mut lines: Vec<String> = vec![];
         let mut all: Vec<u8> = vec![];
@@ -734,6 +735,12 @@ impl SmtpClient {
         self.ehlo_common(response)
     }
 
+    /// Returns the capabilities from the server's most recent `EHLO` or
+    /// `LHLO` response, keyed by upper-cased capability name.
+    pub fn capabilities(&self) -> &HashMap<String, EsmtpCapability> {
+        &self.capabilities
+    }
+
     fn ehlo_common(
         &mut self,
         response: Response,
@@ -783,6 +790,79 @@ impl SmtpClient {
         }
 
         Ok(())
+    }
+
+    /// Authenticate using the LOGIN mechanism, sending the username and
+    /// then the password to the server. Returns an error if the server
+    /// rejects either value.
+    pub async fn auth_login(
+        &mut self,
+        username: &str,
+        password: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let password = password.unwrap_or("");
+
+        let response = self
+            .send_command(&Command::Auth {
+                sasl_mech: "LOGIN".to_string(),
+                initial_response: None,
+            })
+            .await?;
+        if response.code != 334 {
+            return Err(ClientError::Rejected(response));
+        }
+
+        // Sent in reply to the challenge rather than as an initial-response,
+        // because some servers that offer LOGIN reject an initial-response.
+        let response = self
+            .send_sasl_response(&data_encoding::BASE64.encode(username.as_bytes()))
+            .await?;
+        if response.code != 334 {
+            return Err(ClientError::Rejected(response));
+        }
+
+        let response = self
+            .send_sasl_response(&data_encoding::BASE64.encode(password.as_bytes()))
+            .await?;
+        if response.code != 235 {
+            return Err(ClientError::Rejected(response));
+        }
+
+        Ok(())
+    }
+
+    /// Send `response` as one line of a SASL exchange and wait for the
+    /// server's reply.  `response` is sent as-is: it is normally base64
+    /// encoded by the caller, or `*` to cancel the exchange.  Traces show
+    /// a redacted placeholder in place of `response`, because it usually
+    /// holds a credential.
+    pub async fn send_sasl_response(&mut self, response: &str) -> Result<Response, ClientError> {
+        let line = format!("{response}\r\n");
+
+        tracing::trace!("send->{}: {REDACTED}", self.hostname);
+        if self.socket.is_some() {
+            if let Some(tracer) = &self.tracer {
+                WriteTracer::trace(tracer, &format!("{REDACTED}\r\n"));
+            }
+        }
+
+        let timeout_duration = self.timeouts.auth_timeout;
+        let write_timeout = timeout_duration.min(Duration::from_secs(60));
+        self.write_all_with_timeout(
+            write_timeout,
+            line.as_bytes(),
+            || ClientError::TimeOutRequest {
+                duration: write_timeout,
+                commands: vec![],
+            },
+            |error| ClientError::WriteError {
+                error,
+                commands: vec![],
+            },
+        )
+        .await?;
+
+        self.read_response(None, timeout_duration).await
     }
 
     /// Send the STARTTLS command and, if the server accepts it, perform the TLS
@@ -1217,24 +1297,6 @@ impl Drop for SmtpClient {
         }
     }
 }
-fn parse_response_line(line: &'_ str) -> Result<ResponseLine<'_>, ClientError> {
-    if line.len() < 4 {
-        return Err(ClientError::MalformedResponseLine(line.to_string()));
-    }
-
-    match line.as_bytes()[3] {
-        b' ' | b'-' => match line[0..3].parse::<u16>() {
-            Ok(code) => Ok(ResponseLine {
-                code,
-                is_final: line.as_bytes()[3] == b' ',
-                content: &line[4..],
-            }),
-            Err(_) => Err(ClientError::MalformedResponseLine(line.to_string())),
-        },
-        _ => Err(ClientError::MalformedResponseLine(line.to_string())),
-    }
-}
-
 fn apply_dot_stuffing(data: &[u8]) -> Option<Vec<u8>> {
     static LFDOT: LazyLock<Finder> = LazyLock::new(|| memchr::memmem::Finder::new("\n."));
 
@@ -1324,122 +1386,6 @@ mod test {
         panic!("{resp:#?}");
     }
     */
-
-    #[test]
-    fn response_line_parsing() {
-        assert_eq!(
-            parse_response_line("220 woot").unwrap(),
-            ResponseLine {
-                code: 220,
-                is_final: true,
-                content: "woot"
-            }
-        );
-        assert_eq!(
-            parse_response_line("220-woot").unwrap(),
-            ResponseLine {
-                code: 220,
-                is_final: false,
-                content: "woot"
-            }
-        );
-
-        assert!(matches!(
-            parse_response_line("220_woot"),
-            Err(ClientError::MalformedResponseLine(_))
-        ));
-        assert!(matches!(
-            parse_response_line("not really"),
-            Err(ClientError::MalformedResponseLine(_))
-        ));
-    }
-
-    fn parse_multi_line(lines: &[&str]) -> Result<Response, ClientError> {
-        let mut parsed = parse_response_line(lines[0])?;
-        let mut b = ResponseBuilder::new(&parsed);
-        for line in &lines[1..] {
-            parsed = parse_response_line(line)?;
-            b.add_line(&parsed)
-                .map_err(ClientError::MalformedResponseLine)?;
-        }
-        assert!(parsed.is_final);
-        Ok(b.build(None))
-    }
-
-    #[test]
-    fn multi_line_response() {
-        assert_eq!(
-            parse_multi_line(&["220-woot", "220-more", "220 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: None,
-                content: "woot\nmore\ndone".to_string(),
-                command: None
-            }
-        );
-
-        let res = parse_multi_line(&["220-woot", "221-more", "220 done"]).unwrap_err();
-        assert!(
-            matches!(
-                    res,
-                ClientError::MalformedResponseLine(ref err) if err == "221-more"
-            ),
-            "got error {res:?}"
-        );
-
-        let res = parse_multi_line(&["220-woot", "220-more", "221 done"]).unwrap_err();
-        assert!(
-            matches!(
-                    res,
-                ClientError::MalformedResponseLine(ref err) if err == "221 done"
-            ),
-            "got error {res:?}"
-        );
-
-        assert_eq!(
-            parse_multi_line(&["220-4.1.0 woot", "220-more", "220 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: Some(EnhancedStatusCode {
-                    class: 4,
-                    subject: 1,
-                    detail: 0
-                }),
-                content: "woot\nmore\ndone".to_string(),
-                command: None
-            }
-        );
-
-        // Confirm that we strip the enhanced status code from each line
-        assert_eq!(
-            parse_multi_line(&["220-4.1.0 woot", "220-4.1.0 more", "220 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: Some(EnhancedStatusCode {
-                    class: 4,
-                    subject: 1,
-                    detail: 0
-                }),
-                content: "woot\nmore\ndone".to_string(),
-                command: None
-            }
-        );
-
-        // ... but only if the code matches that of the first line
-        assert_eq!(
-            parse_multi_line(&["220-4.1.0 woot", "220-4.1.0 more", "220 5.5.5 done",]).unwrap(),
-            Response {
-                code: 220,
-                enhanced_code: Some(EnhancedStatusCode {
-                    class: 4,
-                    subject: 1,
-                    detail: 0
-                }),
-                content: "woot\nmore\n5.5.5 done".to_string(),
-                command: None
-            }
-        );
-    }
 
     #[test]
     fn test_extract_hostname() {

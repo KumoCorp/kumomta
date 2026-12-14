@@ -2674,10 +2674,7 @@ impl EncodeHeaderValue for MimeParameters {
 
                         let mut encoded: Vec<u8> = vec![];
 
-                        loop {
-                            let Some((start, end, c)) = chars.next() else {
-                                break;
-                            };
+                        while let Some((start, end, c)) = chars.next() {
                             let s = &value[start..end];
 
                             if use_quoted_string {
@@ -2767,8 +2764,8 @@ impl EncodeHeaderValue for MimeParameters {
 
                         let line = format!(
                             "{name}{section}{uses_encoding}={charset}{charset_tick}{lang}{lang_tick}{value}",
-                            name = &p.name,
-                            value = &p.value
+                            name = p.name,
+                            value = p.value
                         );
                         result.push_str(&line);
                     }

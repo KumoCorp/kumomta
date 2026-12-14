@@ -32,6 +32,17 @@ pub fn set_diagnostic_log_filter(new_filter: &str) -> anyhow::Result<()> {
     (func)(new_filter)
 }
 
+/// Builds an `EnvFilter` from `spec` that always shows deprecation
+/// warnings unless `spec` overrides their level.
+fn build_filter(spec: &str) -> anyhow::Result<EnvFilter> {
+    // EnvFilter keeps the last directive it sees for a given target and
+    // discards any earlier one for that same target. Prepending our
+    // directive before `spec` means a `deprecation=...` directive in `spec`
+    // is the later one and overrides it.
+    let spec = format!("{}=warn,{spec}", config::DEPRECATION_TARGET);
+    EnvFilter::try_new(spec).map_err(Into::into)
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[clap(rename_all = "kebab_case")]
 pub enum DiagnosticFormat {
@@ -67,7 +78,7 @@ impl LoggingConfig<'_> {
             DiagnosticFormat::Json => layer.json().boxed(),
         };
 
-        let env_filter = EnvFilter::try_new(
+        let env_filter = build_filter(
             std::env::var(self.filter_env_var)
                 .as_deref()
                 .unwrap_or(self.default_filter),
@@ -79,7 +90,7 @@ impl LoggingConfig<'_> {
 
         TRACING_FILTER_RELOAD_HANDLE
             .set(Box::new(move |new_filter: &str| {
-                let f = EnvFilter::try_new(new_filter)
+                let f = build_filter(new_filter)
                     .with_context(|| format!("parsing log filter '{new_filter}'"))?;
                 reload_handle.reload(f).context("applying new log filter")
             }))
@@ -87,5 +98,61 @@ impl LoggingConfig<'_> {
 
         metrics::set_global_recorder(metrics_prometheus::Recorder::builder().build())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::Context;
+
+    /// Records the target of every event delivered to this layer.
+    struct CaptureTargets(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for CaptureTargets {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(event.metadata().target().to_string());
+        }
+    }
+
+    /// Returns the targets that pass the filter built from `spec`.
+    fn passed_targets(spec: &str) -> Vec<String> {
+        let captured = Arc::new(Mutex::new(vec![]));
+        let subscriber = tracing_subscriber::registry()
+            .with(CaptureTargets(Arc::clone(&captured)).with_filter(build_filter(spec).unwrap()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: config::DEPRECATION_TARGET, "deprecated");
+            tracing::warn!(target: "unlisted", "unlisted");
+        });
+        let targets = captured.lock().unwrap().clone();
+        targets
+    }
+
+    #[test]
+    fn deprecations_pass_filters_that_omit_them() {
+        k9::assert_equal!(passed_targets("kumod=info"), vec!["deprecation"]);
+        k9::assert_equal!(passed_targets("error"), vec!["deprecation"]);
+        k9::assert_equal!(passed_targets(""), vec!["deprecation"]);
+        k9::assert_equal!(
+            passed_targets("unlisted=warn"),
+            vec!["deprecation", "unlisted"]
+        );
+    }
+
+    #[test]
+    fn operator_can_silence_deprecations() {
+        k9::assert_equal!(
+            passed_targets("deprecation=off,unlisted=warn"),
+            vec!["unlisted"]
+        );
+    }
+
+    #[test]
+    fn invalid_filter_is_rejected() {
+        build_filter("kumod=bogus").unwrap_err();
     }
 }

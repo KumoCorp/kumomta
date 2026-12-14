@@ -465,25 +465,38 @@ b=dzdVyOfAKCdLXdJOc9G2q8LoXSlEniSbav+yuU4zGeeruD00lszZ
 
     #[test]
     fn test_validate_header_expired_in_drift() {
-        let mut now = chrono::Utc::now().naive_utc();
-        now -= chrono::Duration::try_seconds(1).expect("1 second to be valid");
+        let now =
+            kumo_chrono_helper::DateTime::now().saturating_sub(std::time::Duration::from_secs(1));
 
-        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.and_utc().timestamp());
+        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.timestamp());
 
         assert!(DKIMHeader::parse(&header).is_ok());
     }
 
     #[test]
     fn test_validate_header_expired() {
-        let mut now = chrono::Utc::now().naive_utc();
-        now -= chrono::Duration::try_hours(3).expect("3 hours to be legit");
+        let now = kumo_chrono_helper::DateTime::now()
+            .saturating_sub(std::time::Duration::from_secs(3 * 60 * 60));
 
-        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.and_utc().timestamp());
+        let header = format!("v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}", now.timestamp());
 
         assert_eq!(
             DKIMHeader::parse(&header).unwrap_err(),
             DKIMError::SignatureExpired
         );
+    }
+
+    #[test]
+    fn test_validate_header_expiry_at_range_end() {
+        // The largest x= that parses, a value fully controlled by the remote
+        // signer: verification must not panic on the resulting overflow, and
+        // correctly treats it as not expired.
+        let header = format!(
+            "v=1; a=rsa-sha256; d=example.net; s=brisbane; i=foo@example.net; h=From:B; bh=hash; b=hash; x={}",
+            kumo_chrono_helper::DateTime::MAX_UTC.timestamp()
+        );
+
+        assert!(DKIMHeader::parse(&header).is_ok());
     }
 
     #[tokio::test]
@@ -600,7 +613,7 @@ b=dzdVyOfAKCdLXdJOc9G2q8LoXSlEniSbav+yuU4zGeeruD00lszZ
             result.props.get("header.x").unwrap().to_str().unwrap(),
             x_value
         );
-        assert!(result.props.get("header.b").is_none());
+        assert!(!result.props.contains_key("header.b"));
     }
 
     #[tokio::test]
@@ -698,8 +711,9 @@ Joe.
             .get_raw_value_string()
             .unwrap();
 
-        let resolver =
-            TestResolver::default().with_txt(NEW_ENGLAND_DKIM.0, NEW_ENGLAND_DKIM.1.to_owned());
+        let resolver = TestResolver::default()
+            .with_txt(NEW_ENGLAND_DKIM.0, NEW_ENGLAND_DKIM.1.to_owned())
+            .unwrap();
 
         verify_email_header(
             &resolver,

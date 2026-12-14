@@ -96,7 +96,7 @@ impl LuaUserData for AsyncFile {
         );
         methods.add_async_method(
             "write",
-            move |_lua, this: LuaUserDataRef<AsyncFile>, buf: mlua::String| async move {
+            move |_lua, this: LuaUserDataRef<AsyncFile>, buf: mlua::LuaString| async move {
                 this.do_write(&buf.as_bytes()).await.map_err(any_err)
             },
         );

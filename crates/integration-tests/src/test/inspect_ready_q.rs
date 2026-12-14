@@ -31,7 +31,9 @@ async fn inspect_and_abort() -> anyhow::Result<()> {
     let api = daemon.source.api_client();
 
     // Wait for the dispatcher to spawn and be observable.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = kumo_chrono_helper::Instant::now()
+        .checked_add(Duration::from_secs(30))
+        .expect("test deadline is representable");
     let dispatcher_session_id: Uuid = loop {
         let resp = api
             .admin_inspect_ready_q_v1(&InspectReadyQV1Request {
@@ -58,7 +60,7 @@ async fn inspect_and_abort() -> anyhow::Result<()> {
             }
         }
         anyhow::ensure!(
-            std::time::Instant::now() < deadline,
+            kumo_chrono_helper::Instant::now() < deadline,
             "timed out waiting for dispatcher to appear in inspect-ready-q"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -113,7 +115,9 @@ async fn inspect_and_abort() -> anyhow::Result<()> {
     // for the observed dispatcher to be gone: either no dispatcher is
     // momentarily present, or the one present has a different
     // session_id than the one we aborted.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = kumo_chrono_helper::Instant::now()
+        .checked_add(Duration::from_secs(30))
+        .expect("test deadline is representable");
     loop {
         let resp = api
             .admin_inspect_ready_q_v1(&InspectReadyQV1Request {
@@ -130,7 +134,7 @@ async fn inspect_and_abort() -> anyhow::Result<()> {
             break;
         }
         anyhow::ensure!(
-            std::time::Instant::now() < deadline,
+            kumo_chrono_helper::Instant::now() < deadline,
             "timed out waiting for aborted dispatcher {dispatcher_session_id} to go away"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
