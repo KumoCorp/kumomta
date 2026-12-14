@@ -3,7 +3,8 @@ use crate::{
     MimeParameters, Result, SharedString,
 };
 use bstr::BString;
-use chrono::{DateTime, FixedOffset, TimeZone};
+use chrono::{FixedOffset, TimeZone};
+use kumo_chrono_helper::DateTime;
 use pastey::paste;
 
 /// Represents an ordered list of headers.

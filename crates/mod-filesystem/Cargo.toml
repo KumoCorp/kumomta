@@ -14,6 +14,7 @@ config = { path = "../config" }
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"]}
 tokio = {workspace=true}
 linkme.workspace = true
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 lruttl = {path="../lruttl"}
 serde = {workspace=true}
 mod-time = {path="../mod-time"}

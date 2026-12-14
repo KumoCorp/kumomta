@@ -1,9 +1,10 @@
 use crate::ColorMode;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use cidr_map::CidrSet;
 use clap::Parser;
 use futures::{SinkExt, StreamExt};
 use kumo_api_types::{TraceSmtpClientV1Event, TraceSmtpClientV1Payload, TraceSmtpClientV1Request};
+use kumo_chrono_helper::DateTime;
 use reqwest::Url;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -296,7 +297,10 @@ impl TraceSmtpClientCommand {
                         }
                     }
 
-                    let delta = match meta_by_conn.get(&key).map(|m| event.when - m.opened) {
+                    let delta = match meta_by_conn
+                        .get(&key)
+                        .map(|m| event.when.signed_duration_since(m.opened))
+                    {
                         Some(delta) => {
                             let delta = delta.to_std().unwrap();
                             format!("{delta: >5.0?}")

@@ -5,8 +5,9 @@ use crate::{
 };
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use flume::Sender;
+use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use rocksdb::perf::get_memory_usage_stats;
 use rocksdb::properties::{
@@ -20,7 +21,7 @@ use rocksdb::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at};
@@ -386,7 +387,7 @@ impl RocksSpool {
             }
         }
 
-        let spool_deadline = Instant::now() + self.store_deadline;
+        let spool_deadline = Instant::now().saturating_add(self.store_deadline);
         let (effective_deadline, caller_wins) =
             select_effective_deadline(caller_deadline, spool_deadline);
 
@@ -729,6 +730,11 @@ impl Spool for RocksSpool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn after(base: Instant, delay: Duration) -> Instant {
+        base.checked_add(delay)
+            .expect("test instant is representable")
+    }
     use k9::assert_equal;
 
     /// The caller's deadline binds only when it is sooner than the spool's own
@@ -737,15 +743,15 @@ mod test {
     #[test]
     fn effective_deadline_prefers_the_sooner_caller_deadline() {
         let base = Instant::now();
-        let spool = base + Duration::from_secs(10);
+        let spool = after(base, Duration::from_secs(10));
 
-        let sooner = base + Duration::from_secs(1);
+        let sooner = after(base, Duration::from_secs(1));
         assert_equal!(
             select_effective_deadline(Some(sooner), spool),
             (sooner, true)
         );
 
-        let later = base + Duration::from_secs(20);
+        let later = after(base, Duration::from_secs(20));
         assert_equal!(
             select_effective_deadline(Some(later), spool),
             (spool, false)
@@ -794,7 +800,7 @@ mod test {
         {
             // Verify that we can enumerate them
             let (tx, rx) = flume::bounded(32);
-            spool.enumerate(tx, Utc::now())?;
+            spool.enumerate(tx, DateTime::now())?;
             let mut count = 0;
 
             while let Ok(item) = rx.recv_async().await {
@@ -833,7 +839,7 @@ mod test {
         for _ in 0..2 {
             // Verify that we can enumerate them
             let (tx, rx) = flume::bounded(32);
-            spool.enumerate(tx, Utc::now())?;
+            spool.enumerate(tx, DateTime::now())?;
             let mut unexpected = vec![];
 
             while let Ok(item) = rx.recv_async().await {

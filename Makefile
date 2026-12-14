@@ -28,7 +28,16 @@ fc:
 test-lua:
 	cargo run -p run-lua-tests
 
-test: build test-lua test-live-dns
+validate-bounces:
+	# The rule files are loaded in the order listed; the first matching rule
+	# wins, so bounces.toml's rules take precedence over iana.toml's.
+	cargo run -p validate-bounces -- \
+		assets/community/bounces.toml \
+		assets/bounce_classifier/iana.toml \
+		--samples crates/validate-bounces/sample_bounces.toml \
+		--samples crates/validate-bounces/sample_iana.toml
+
+test: build test-lua test-live-dns validate-bounces
 	./docs/update-openapi.sh
 	RUST_BACKTRACE=1 cargo nextest run --no-fail-fast
 
@@ -51,7 +60,7 @@ macro-kumod:
 	RUSTFLAGS="-Z macro-backtrace --cfg tokio_unstable" cargo +nightly check -p kumod
 
 clippy:
-	cargo clippy
+	cargo clippy --workspace --all-targets
 
 fmt:
 	cargo +nightly fmt

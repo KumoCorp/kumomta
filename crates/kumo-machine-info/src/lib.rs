@@ -1,5 +1,6 @@
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 use kumo_mac_address::get_mac_address;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::Method;

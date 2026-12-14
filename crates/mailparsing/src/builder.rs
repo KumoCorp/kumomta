@@ -1,5 +1,6 @@
 use crate::mimepart::AttachmentOptions;
 use crate::{HeaderMap, MailParsingError, MimePart};
+use kumo_chrono_helper::DateTime;
 
 #[derive(Default)]
 pub struct MessageBuilder<'a> {
@@ -163,7 +164,7 @@ impl<'a> MessageBuilder<'a> {
                         .expect("test date to be valid"),
                 )?;
             } else {
-                root.headers_mut().set_date(chrono::Utc::now())?;
+                root.headers_mut().set_date(DateTime::now())?;
             };
         }
 

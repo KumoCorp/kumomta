@@ -540,7 +540,12 @@ function mod:setup_with_automation(options)
     )
     ]]
 
-    if not params.refresh_strategy then
+    -- With stale shaping data allowed, the underlying cache ignores config
+    -- epoch changes. Leave the strategy at the Ttl default so ready queues
+    -- still pick up changes periodically.
+    if
+      not params.refresh_strategy and not options.allow_stale_shaping_data
+    then
       params.refresh_strategy = 'Epoch'
     end
 

@@ -167,38 +167,38 @@ impl ProviderSummaryCommand {
                     | "connection_count_by_provider_and_pool"
                     | "total_messages_fail_by_provider_and_source"
                     | "total_messages_transfail_by_provider_and_source"
-                    | "queued_count_by_provider_and_pool" => {
-                        if self.by_pool {
-                            let provider = m.labels().get("provider").unwrap();
-                            let pool = m.labels().get("pool").unwrap();
-                            let value = m.value() as usize;
+                    | "queued_count_by_provider_and_pool"
+                        if self.by_pool =>
+                    {
+                        let provider = m.labels().get("provider").unwrap();
+                        let pool = m.labels().get("pool").unwrap();
+                        let value = m.value() as usize;
 
-                            let entry = provider_by_pool
-                                .entry((provider.to_string(), pool.to_string()))
-                                .or_insert_with(|| ProviderMetrics {
-                                    name: provider.to_string(),
-                                    pool: Some(pool.to_string()),
-                                    ..Default::default()
-                                });
+                        let entry = provider_by_pool
+                            .entry((provider.to_string(), pool.to_string()))
+                            .or_insert_with(|| ProviderMetrics {
+                                name: provider.to_string(),
+                                pool: Some(pool.to_string()),
+                                ..Default::default()
+                            });
 
-                            match name {
-                                "total_messages_delivered_by_provider_and_source" => {
-                                    entry.delivered += value;
-                                }
-                                "total_messages_fail_by_provider_and_source" => {
-                                    entry.fail += value;
-                                }
-                                "total_messages_transfail_by_provider_and_source" => {
-                                    entry.transfail += value;
-                                }
-                                "queued_count_by_provider_and_pool" => {
-                                    entry.queue_size += value;
-                                }
-                                "connection_count_by_provider_and_pool" => {
-                                    entry.connections += value;
-                                }
-                                _ => {}
+                        match name {
+                            "total_messages_delivered_by_provider_and_source" => {
+                                entry.delivered += value;
                             }
+                            "total_messages_fail_by_provider_and_source" => {
+                                entry.fail += value;
+                            }
+                            "total_messages_transfail_by_provider_and_source" => {
+                                entry.transfail += value;
+                            }
+                            "queued_count_by_provider_and_pool" => {
+                                entry.queue_size += value;
+                            }
+                            "connection_count_by_provider_and_pool" => {
+                                entry.connections += value;
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}

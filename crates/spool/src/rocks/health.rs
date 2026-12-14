@@ -1,8 +1,9 @@
 //! Coordinates write pauses and automatic retries after spool errors.
 
+use kumo_chrono_helper::Instant;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Timing and toggle that govern when the gate latches and when it may
 /// reopen on its own.
@@ -274,7 +275,9 @@ impl State {
 
         if let Some(latched_at) = self.latched_at {
             let quiet_since = self.last_error_at.unwrap_or(latched_at).max(latched_at);
-            if policy.allow_unlatch && now.duration_since(quiet_since) >= policy.unlatch_duration {
+            if policy.allow_unlatch
+                && now.saturating_duration_since(quiet_since) >= policy.unlatch_duration
+            {
                 self.latched_at = None;
                 self.unhealthy_since = None;
                 self.last_error_at = None;
@@ -288,7 +291,7 @@ impl State {
             // scheduling after a paranoid-check failure, dropping
             // compaction-pending and is-write-stopped to zero. Use error
             // history to cover that case.
-            if now.duration_since(since) >= policy.latch_duration {
+            if now.saturating_duration_since(since) >= policy.latch_duration {
                 self.latched_at = Some(now);
                 return Some(Transition::Latched { fatal: false });
             }
@@ -300,6 +303,11 @@ impl State {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn after(base: Instant, delay: Duration) -> Instant {
+        base.checked_add(delay)
+            .expect("test instant is representable")
+    }
     use k9::assert_equal;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -337,7 +345,7 @@ mod test {
         let mut state = State::new(7);
         for (seconds, bg) in [(0, 7), (60, 0), (120, 7)] {
             assert_equal!(
-                state.tick(now + Duration::from_secs(seconds), bg, policy()),
+                state.tick(after(now, Duration::from_secs(seconds)), bg, policy()),
                 None
             );
             assert_equal!(state.unhealthy_since, None);
@@ -372,7 +380,7 @@ mod test {
             let mut bg = 7;
             assert_equal!(state.tick(start, bg, policy()), None);
             for incident in 0..3 {
-                let now = start + Duration::from_secs(incident * 3600);
+                let now = after(start, Duration::from_secs(incident * 3600));
                 if foreground {
                     assert_equal!(state.foreground_error(now, false), None);
                 } else {
@@ -380,23 +388,23 @@ mod test {
                 }
                 assert_equal!(state.tick(now, bg, policy()), None);
                 assert_equal!(
-                    state.tick(now + Duration::from_secs(14), bg, policy()),
+                    state.tick(after(now, Duration::from_secs(14)), bg, policy()),
                     None
                 );
                 assert_equal!(
-                    state.tick(now + Duration::from_secs(15), bg, policy()),
+                    state.tick(after(now, Duration::from_secs(15)), bg, policy()),
                     Some(Transition::Latched { fatal: false })
                 );
                 assert_equal!(
-                    state.tick(now + Duration::from_secs(44), bg, policy()),
+                    state.tick(after(now, Duration::from_secs(44)), bg, policy()),
                     None
                 );
                 assert_equal!(
-                    state.tick(now + Duration::from_secs(45), bg, policy()),
+                    state.tick(after(now, Duration::from_secs(45)), bg, policy()),
                     Some(Transition::Cleared)
                 );
                 assert_equal!(
-                    state.tick(now + Duration::from_secs(3599), bg, policy()),
+                    state.tick(after(now, Duration::from_secs(3599)), bg, policy()),
                     None
                 );
                 assert_equal!(state.latched_at, None);
@@ -414,20 +422,23 @@ mod test {
                 state.foreground_error(now, true),
                 Some(Transition::Latched { fatal: true })
             );
-            assert_equal!(state.tick(now + Duration::from_secs(10), 1, policy()), None);
+            assert_equal!(
+                state.tick(after(now, Duration::from_secs(10)), 1, policy()),
+                None
+            );
             if foreground_last {
                 assert_equal!(
-                    state.foreground_error(now + Duration::from_secs(20), false),
+                    state.foreground_error(after(now, Duration::from_secs(20)), false),
                     None
                 );
             }
             let quiet_end = if foreground_last { 50 } else { 40 };
             assert_equal!(
-                state.tick(now + Duration::from_secs(quiet_end - 1), 1, policy()),
+                state.tick(after(now, Duration::from_secs(quiet_end - 1)), 1, policy()),
                 None
             );
             assert_equal!(
-                state.tick(now + Duration::from_secs(quiet_end), 1, policy()),
+                state.tick(after(now, Duration::from_secs(quiet_end)), 1, policy()),
                 Some(Transition::Cleared)
             );
         }
@@ -443,7 +454,10 @@ mod test {
             state.foreground_error(now, true),
             Some(Transition::Latched { fatal: true })
         );
-        assert_equal!(state.tick(now + Duration::from_secs(3600), 0, policy), None);
+        assert_equal!(
+            state.tick(after(now, Duration::from_secs(3600)), 0, policy),
+            None
+        );
         assert_equal!(state.latched_at, Some(now));
     }
 
@@ -455,12 +469,15 @@ mod test {
         let mut state = State::new(0);
         assert_equal!(state.tick(now, 1, policy), None);
         assert_equal!(
-            state.tick(now + Duration::from_secs(15), 1, policy),
+            state.tick(after(now, Duration::from_secs(15)), 1, policy),
             Some(Transition::Latched { fatal: false })
         );
-        assert_equal!(state.tick(now + Duration::from_secs(15), 1, policy), None);
         assert_equal!(
-            state.tick(now + Duration::from_secs(16), 1, policy),
+            state.tick(after(now, Duration::from_secs(15)), 1, policy),
+            None
+        );
+        assert_equal!(
+            state.tick(after(now, Duration::from_secs(16)), 1, policy),
             Some(Transition::Cleared)
         );
     }
@@ -477,7 +494,7 @@ mod test {
             assert_equal!(health.record_foreground_error(true), false);
         }
         assert_equal!(health.state.lock().foreground_errors, 202);
-        let retry_at = Instant::now() + policy().unlatch_duration;
+        let retry_at = after(Instant::now(), policy().unlatch_duration);
         assert_equal!(
             health.update(|state| state.tick(retry_at, 0, policy())),
             false
@@ -494,7 +511,7 @@ mod test {
         for _ in 0..100 {
             let health = Arc::new(Health::new(0, policy(), "test".to_string()));
             let start = Instant::now();
-            let retry_at = start + Duration::from_secs(60);
+            let retry_at = after(start, Duration::from_secs(60));
             health.update(|state| state.foreground_error(start, true));
             let barrier = Arc::new(Barrier::new(2));
             thread::scope(|scope| {

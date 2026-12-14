@@ -61,7 +61,41 @@
   not set the global option, we will generate TransientFailure records instead
   of delivering mail on that egress path to protect you from this misconfiguration.
 
+* Passing a number with a fractional part, such as `1.5` or `'3.5'`, as an
+  integer argument to a KumoMTA Lua function is now an error that reports the
+  value as `out of range`. Previously the value was silently truncated toward
+  zero. Numbers with no fractional part, such as `2.0`, are still accepted.
+  This comes from our upgrade of the `mlua` Lua bindings to version 0.12. If
+  your policy computes such a value, round it explicitly with `math.floor` or
+  `math.ceil`. Integer fields in configuration tables already rejected
+  fractional numbers, and now also accept numbers with no fractional part,
+  such as `2.0`.
+
+* A queue configuration with a zero
+  [retry_interval](../reference/kumo/make_queue_config/retry_interval.md) or
+  [max_retry_interval](../reference/kumo/make_queue_config/max_retry_interval.md)
+  is now rejected as a configuration error when the queue config is loaded.
+  Previously such a value was accepted and could hang or panic when loading
+  the spool at startup.
+
+* [kumo.memoize](../reference/kumo/memoize.md) caches created at file scope now
+  run their population function on a separate task. A caller that is
+  cancelled (an HTTP request handler whose client disconnected) no longer
+  cancels the population function. That function is now cancelled if it runs
+  for longer than `populate_timeout` (120 seconds by default). Previously it
+  always ran to completion. If yours can take longer, raise
+  `populate_timeout`, set `retry_on_populate_timeout = true`, or set the new
+  `detached` option to `false` to restore the previous behavior. This also
+  applies to the `shaping.lua` and `sources.lua` helpers. #602
+
 ## Other Changes and Enhancements
+
+ * Queue Helper: `queue_module:setup_with_options` accepts new optional
+   `resolve_provider_cache_capacity` (default `128`) and
+   `resolve_provider_cache_ttl` (default `"1 minute"`) parameters that size
+   the cache used to infer the `provider_name` for each destination domain.
+   See
+   [Setup Options](../userguide/configuration/queuemanagement.md#setup-options).
 
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new
@@ -92,6 +126,12 @@
    [proxy_connections_denied_total](../reference/metrics/proxy-server/proxy_connections_denied_total.md)
    metric.
 
+ * New
+   [smtp_auth_mechanisms](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms.md)
+   option to configure which SMTP `AUTH` mechanisms are enabled.  We now also
+   support the legacy `LOGIN` mechanism, which you can enable using this
+   option. Thanks to @ewandennis! #694
+
  * You may now monitor the status of your log consumers via kumod metrics. For
    [configure_local_logs](../reference/kumo/configure_local_logs/index.md) and
    [kumo.jsonl.new_writer](../reference/kumo.jsonl/new_writer.md), the status of
@@ -116,11 +156,13 @@
    [kumo.configure_log_disposition_hook](../reference/kumo/configure_log_disposition_hook.md),
    letting you set options such as `per_record` through the helper. #499 #500 #519 #520
 
- * [kumo.memoize](../reference/kumo/memoize.md) caches now run the population
-   function that fills a cache miss on a separate task by default, rather than
-   on the calling task. A caller that is cancelled (an HTTP request handler
-   whose client disconnected) no longer cancels the cache population function.
-   The new `detached` memoize option can be used to override this if needed.  #602
+ * [kumo.memoize](../reference/kumo/memoize.md) caches with `allow_stale_reads`
+   now return an expired value immediately while one refresh runs, rather than
+   making callers wait up to `populate_timeout` for it. A refresh that fails,
+   or a detached refresh that times out, keeps the expired value rather than
+   caching the error. With `allow_stale_shaping_data` set, the `shaping.lua`
+   helper now refreshes each egress path config every `refresh_interval`
+   rather than only when the config epoch changes.
 
  * New [kumo.serde.load_files](../reference/kumo.serde/load_files.md) efficiently
    reads and parses a list of JSON and TOML files in a single call.
@@ -201,6 +243,17 @@
 
 ## Fixes
 
+ * When
+   [kumo.suspend_delivery_when_spool_unhealthy](../reference/kumo/suspend_delivery_when_spool_unhealthy.md)
+   suspended delivery because the local spool was unhealthy, messages in the
+   ready queue were erroneously considered to be immediately eligible for retry
+   and rapidly incremented the retry counter. This could cause an overflow
+   leading to a panic, or prematurely attempt to expire the message from spool.
+   The expiration attempt would fail but leave the system believing that it had
+   succeeded. `kumo.suspend_delivery_when_spool_unhealthy(false)` was the
+   mitigation. This is now fixed: suspending a message for an unhealthy spool
+   no longer counts as a delivery attempt or advances its retry backoff.
+
  * The [AAA accounting log](../reference/kumo.aaa/configure_acct_log.md)
    didn't finalize its active segment on shutdown, resulting in incomplete
    writes unless you had set `max_segment_duration` to a relatively short value.
@@ -218,8 +271,7 @@
    misclassify unsigned zones as DNSSEC-bogus and prevent delivery to the
    affected domains, due to an upstream hickory bug
    <https://github.com/hickory-dns/hickory-dns/issues/3974>. We now build
-   against a pre-release hickory, from its `release/0.26` branch,
-   until it is published as `0.26.4`. If you are a user of KumoMTA
+   against hickory `0.26.4`, which contains the fix. If you are a user of KumoMTA
    release `2026.09.22-a276d4a8` or `2026.09.29-b90d8bc1` you can switch to
    [kumo.dns.configure_unbound_resolver](../reference/kumo.dns/configure_unbound_resolver.md)
    in the meantime.  You only need to consider this if you require DNSSEC
@@ -240,7 +292,9 @@
    another of those domains established, if the domain that message is
    addressed to publishes an MTA-STS enforce policy. Such a message is now
    deferred and logs a TransientFailure record with additional information,
-   rather than being sent without TLS.
+   rather than being sent without TLS. An unexpired cached policy also now
+   stays in force when the domain's MX or policy lookups fail. Thanks to
+   @terrorobe! #674
 
  * DANE: new
    [kumo.dns.set_dane_enabled](../reference/kumo.dns/set_dane_enabled.md)
@@ -412,3 +466,18 @@
    Queued loggers only need the log record, but were retaining the
    original message until the record was processed. This could cause
    excessive memory usage when logging large messages.
+ * A filter function passed to
+   [kumo.jsonl.new_tailer](../reference/kumo.jsonl/new_tailer.md) or
+   [kumo.jsonl.new_multi_tailer](../reference/kumo.jsonl/new_multi_tailer.md)
+   failed with `attempt to yield across a C-call boundary` if it called an
+   async function, such as a [kumo.memoize](../reference/kumo/memoize.md)
+   cached function that needed to populate its value, or `kumo.time.sleep`.
+   Filters are now invoked asynchronously, and calling these functions from a
+   filter now works.
+
+ * A [retry_interval](../reference/kumo/make_queue_config/retry_interval.md) or
+   [max_retry_interval](../reference/kumo/make_queue_config/max_retry_interval.md)
+   of less than one second was treated as zero, and now backs off as
+   configured. Loading the spool at startup could hang or panic for a message
+   old enough to have had more than 65535 retry attempts, which a short
+   `max_retry_interval` makes possible. The attempt count now saturates.

@@ -10,18 +10,18 @@ pub mod mimepart;
 
 fn new_text_part(
     _: &Lua,
-    (content_type, content): (String, mlua::String),
+    (content_type, content): (String, mlua::LuaString),
 ) -> mlua::Result<PartRef> {
     let part = MimePart::new_text(&content_type, content.as_bytes().as_ref()).map_err(any_err)?;
     Ok(PartRef::new(part))
 }
 
-fn new_text_plain(_: &Lua, content: mlua::String) -> mlua::Result<PartRef> {
+fn new_text_plain(_: &Lua, content: mlua::LuaString) -> mlua::Result<PartRef> {
     let part = MimePart::new_text_plain(content.as_bytes().as_ref()).map_err(any_err)?;
     Ok(PartRef::new(part))
 }
 
-fn new_html(_: &Lua, content: mlua::String) -> mlua::Result<PartRef> {
+fn new_html(_: &Lua, content: mlua::LuaString) -> mlua::Result<PartRef> {
     let part = MimePart::new_html(content.as_bytes().as_ref()).map_err(any_err)?;
     Ok(PartRef::new(part))
 }
@@ -30,7 +30,7 @@ fn new_binary(
     _: &Lua,
     (content_type, content, options): (
         String,
-        mlua::String,
+        mlua::LuaString,
         Option<SerdeWrappedValue<AttachmentOptions>>,
     ),
 ) -> mlua::Result<PartRef> {
@@ -61,7 +61,7 @@ fn new_multipart(
     Ok(PartRef::new(part))
 }
 
-fn parse_eml(_: &Lua, eml_contents: mlua::String) -> mlua::Result<PartRef> {
+fn parse_eml(_: &Lua, eml_contents: mlua::LuaString) -> mlua::Result<PartRef> {
     let eml_contents = BString::new(eml_contents.as_bytes().to_vec());
     let part = MimePart::parse(eml_contents).map_err(any_err)?;
     Ok(PartRef::new(part))

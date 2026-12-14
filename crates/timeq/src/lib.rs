@@ -1,8 +1,9 @@
 use hierarchical_hash_wheel_timer::wheels::quad_wheel::no_prune;
 use hierarchical_hash_wheel_timer::wheels::Skip;
 pub use hierarchical_hash_wheel_timer::TimerError;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use hierarchical_hash_wheel_timer::wheels::quad_wheel::QuadWheelWithOverflow;
 pub use hierarchical_hash_wheel_timer::wheels::TimerEntryWithDelay;
@@ -76,7 +77,7 @@ impl<EntryType: TimerEntryWithDelay> TimeQ<EntryType> {
     /// Returns the set of items that need immediate action
     pub fn pop(&mut self) -> PopResult<EntryType> {
         let now = Instant::now();
-        let elapsed = now - self.last_check;
+        let elapsed = now.saturating_duration_since(self.last_check);
         self.last_check = now;
         let mut elapsed_ms = elapsed.as_millis() as u32;
         POP_INTERVAL.observe(elapsed.as_secs_f64());

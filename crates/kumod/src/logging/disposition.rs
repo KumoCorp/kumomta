@@ -1,8 +1,8 @@
 use crate::logging::Logger;
 use crate::smtp_server::RelayDisposition;
 use bounce_classify::BounceClass;
-use chrono::Utc;
 use config::{load_config, CallbackSignature};
+use kumo_chrono_helper::DateTime;
 use kumo_log_types::rfc3464::ReportAction;
 use kumo_log_types::MaybeProxiedSourceAddress;
 pub use kumo_log_types::*;
@@ -84,7 +84,7 @@ pub async fn log_disposition(args: LogDisposition<'_>) {
         }
     }
 
-    let now = Utc::now();
+    let now = DateTime::now();
     let nodeid = kumo_server_common::nodeid::NodeId::get_uuid();
 
     for logger in loggers.iter() {
@@ -264,7 +264,7 @@ pub async fn log_disposition(args: LogDisposition<'_>) {
                                 content,
                                 command: None,
                             },
-                            timestamp: recip.last_attempt_date.unwrap_or_else(|| Utc::now()),
+                            timestamp: recip.last_attempt_date.unwrap_or_else(|| DateTime::now()),
                             created: msg.id().created(),
                             num_attempts: 0,
                             egress_pool: None,

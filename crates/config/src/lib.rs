@@ -1,8 +1,10 @@
 use crate::epoch::{get_current_epoch, ConfigEpoch};
 pub use crate::field_names::struct_field_names;
+pub use crate::list::deserialize_optional_list;
 use crate::pool::{pool_get, pool_put};
 pub use crate::pool::{set_gc_on_put, set_max_age, set_max_spare, set_max_use};
 use anyhow::Context;
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
 use kumo_prometheus::prometheus::HistogramTimer;
 use mlua::{
@@ -17,10 +19,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Once};
-use std::time::Instant;
 
 pub mod epoch;
 mod field_names;
+mod list;
 mod pool;
 
 static POLICY_FILE: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
@@ -38,6 +40,13 @@ static LUA_COUNT: IntGauge("lua_count");
 
 static CALLBACK_ALLOWS_MULTIPLE: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The `tracing` target to use when logging that a policy uses a deprecated
+/// feature. The diagnostic log filter enables it at `warn` unless the operator's
+/// filter names this target explicitly. To get that guarantee, emit deprecation
+/// messages with `tracing::warn!(target: config::DEPRECATION_TARGET, ...)` (or
+/// `error!`) rather than relying on the emitting module's target being enabled.
+pub const DEPRECATION_TARGET: &str = "deprecation";
 
 pub static VALIDATE_ONLY: AtomicBool = AtomicBool::new(false);
 pub static VALIDATION_FAILED: AtomicBool = AtomicBool::new(false);
@@ -893,8 +902,8 @@ impl<'a, T: Default> CallbackDisposition<'a, T> {
     }
 }
 
-pub fn serialize_options() -> mlua::SerializeOptions {
-    mlua::SerializeOptions::new()
+pub fn serialize_options() -> mlua::serde::SerializeOptions {
+    mlua::serde::SerializeOptions::new()
         .serialize_none_to_null(false)
         .serialize_unit_to_null(false)
 }

@@ -96,7 +96,9 @@ impl Pool {
         let max_age = max_age();
         let (keep, expired): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pool)
             .into_iter()
-            .partition(|inner| inner.created.elapsed() < max_age && inner.epoch == epoch);
+            .partition(|inner| {
+                inner.created.saturating_elapsed() < max_age && inner.epoch == epoch
+            });
         self.pool = VecDeque::from(keep);
         if !expired.is_empty() {
             LUA_SPARE_COUNT.sub(expired.len() as i64);
@@ -112,7 +114,7 @@ impl Pool {
         let mut stale = vec![];
         while let Some(mut item) = self.pool.pop_front() {
             LUA_SPARE_COUNT.dec();
-            if item.created.elapsed() > max_age || item.epoch != get_current_epoch() {
+            if item.created.saturating_elapsed() > max_age || item.epoch != get_current_epoch() {
                 stale.push(item);
                 continue;
             }
@@ -142,7 +144,7 @@ pub(crate) fn pool_get() -> Option<LuaConfig> {
 }
 
 pub(crate) fn pool_put(config: LuaConfigInner) {
-    let reusable = config.created.elapsed() <= max_age()
+    let reusable = config.created.saturating_elapsed() <= max_age()
         && config.use_count + 1 <= MAX_USE.load(Ordering::Relaxed);
     if !reusable {
         discard(config);
@@ -181,8 +183,8 @@ pub(crate) fn pool_put(config: LuaConfigInner) {
 mod test {
     use super::*;
     use crate::epoch::bump_current_epoch;
+    use kumo_chrono_helper::Instant;
     use mlua::Lua;
-    use std::time::Instant;
 
     fn new_inner() -> LuaConfigInner {
         LuaConfigInner {

@@ -1,7 +1,7 @@
 use crate::logging::{LogCommand, LogRecordParams};
 use anyhow::Context;
-use chrono::Utc;
 use flume::Receiver;
+use kumo_chrono_helper::{DateTime, Instant};
 pub use kumo_log_types::*;
 use kumo_prometheus::declare_metric;
 use kumo_server_common::disk_space::MinFree;
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zstd::stream::write::Encoder;
 
 declare_metric! {
@@ -262,7 +262,7 @@ impl LogThreadState {
         let now = Instant::now();
         let due = self
             .last_oversize_warning
-            .map(|last| now.duration_since(last) >= OVERSIZE_WARN_INTERVAL)
+            .map(|last| now.saturating_duration_since(last) >= OVERSIZE_WARN_INTERVAL)
             .unwrap_or(true);
         if due {
             tracing::error!(
@@ -323,7 +323,7 @@ impl LogThreadState {
         }
 
         if !self.file_map.contains_key(&file_key) {
-            let now = Utc::now();
+            let now = DateTime::now();
 
             let mut base_name = now.format("%Y%m%d-%H%M%S%.f").to_string();
             if let Some(suffix) = &file_key.suffix {
@@ -377,7 +377,7 @@ impl LogThreadState {
                 expires: self
                     .params
                     .max_segment_duration
-                    .map(|duration| Instant::now() + duration),
+                    .map(|duration| Instant::now().saturating_add(duration)),
             };
 
             if let Some(per_rec) = self.per_record(record.kind) {
@@ -458,8 +458,8 @@ mod test {
                 enhanced_code: None,
             },
             peer_address: None,
-            timestamp: Utc::now(),
-            created: Utc::now(),
+            timestamp: DateTime::now(),
+            created: DateTime::now(),
             num_attempts: 0,
             bounce_classification: Default::default(),
             egress_pool: None,

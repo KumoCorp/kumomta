@@ -174,8 +174,11 @@ end)
             .output()
             .await?;
 
-        let combined = String::from_utf8_lossy(&output.stdout).to_string()
-            + &String::from_utf8_lossy(&output.stderr);
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         Ok(TestResult {
             name: test_file.to_string(),

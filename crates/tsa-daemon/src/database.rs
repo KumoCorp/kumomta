@@ -1,7 +1,8 @@
 use anyhow::Context;
+use kumo_chrono_helper::Instant;
 use sqlite::{Connection, ConnectionThreadSafe};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task::spawn_blocking;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,7 +34,7 @@ impl Database {
 
             err
         });
-        let took = start.elapsed();
+        let took = start.saturating_elapsed();
         if took > Duration::from_secs(1) {
             let is_ok = result.is_ok();
             tracing::warn!(

@@ -72,7 +72,7 @@ impl UserData for Builder {
              this,
              (content_type, data, opts): (
                 String,
-                mlua::String,
+                mlua::LuaString,
                 Option<SerdeWrappedValue<AttachmentOptions>>,
             )| {
                 this.mutate(|builder| {
