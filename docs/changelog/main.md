@@ -236,11 +236,6 @@
     * `SetDomainConfig` applies the override only to the triggering domain
       (`mx_rollup=false`).
 
- * The `queue.lua` helper loads a large `queues.toml` much faster. With
-   2000 domain entries the load went from roughly 300ms to under 50ms, and
-   resolving the configuration for a new scheduled queue from roughly 240us
-   to roughly 10us.
-
 ## Fixes
 
  * When
