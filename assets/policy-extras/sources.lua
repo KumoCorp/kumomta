@@ -158,8 +158,10 @@ sources:setup({'/opt/kumomta/etc/sources.toml'}, {
   -- reload keeps serving the previous data. A reload that exceeds
   -- sources_data_populate_timeout keeps serving the previous data too, but
   -- only in memoize's `detached` mode, which is the default when setup is
-  -- called at file scope. With this enabled, edits to the source files
-  -- take effect when cache_ttl expires, not on the next config reload.
+  -- called at file scope. With this enabled, a config reload does not
+  -- reload the source files; an edit is loaded once cache_ttl expires. A
+  -- queue that already exists may not pick the edit up until the next
+  -- config change after that.
   allow_stale_sources_data = false,
 
   -- Retry the load once more if it hits sources_data_populate_timeout.
