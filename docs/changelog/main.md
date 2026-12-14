@@ -462,6 +462,7 @@
    message. In practical terms, that meant that the maximum ingress rate
    possible would fall as the size of `queues.toml` increased.
 
+* Redis Cluster connections are no longer discarded during recycling when an individual primary becomes unavailable. Previously, the connection health check required every primary to respond to `PING`, causing otherwise usable connections to be rejected during failover. The check now requires only one primary to respond successfully, allowing redis-rs to retain the connection and recover from node failures. #663
  * A filter function passed to
    [kumo.jsonl.new_tailer](../reference/kumo.jsonl/new_tailer.md) or
    [kumo.jsonl.new_multi_tailer](../reference/kumo.jsonl/new_multi_tailer.md)
