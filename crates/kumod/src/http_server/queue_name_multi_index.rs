@@ -1,7 +1,7 @@
 use arc_swap::ArcSwap;
+use kumo_chrono_helper::Instant;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
 use uuid::Uuid;
 
 /// QueueNameMultiIndexMap is a data structure that keeps track
@@ -545,7 +545,7 @@ mod test {
         map.insert(Entry {
             id: Uuid::new_v4(),
             criteria: Criteria::new_match_all(),
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "any".to_string(),
         });
 
@@ -559,7 +559,7 @@ mod test {
         map.insert(Entry {
             id: Uuid::new_v4(),
             criteria: Criteria::new_match_all(),
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "a different any".to_string(),
         });
 
@@ -588,7 +588,7 @@ mod test {
                 routing_domain: None,
                 queue_names: ["some.full.queue.name".to_string()].into_iter().collect(),
             },
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "full queue".to_string(),
         });
 
@@ -622,7 +622,7 @@ mod test {
                 .into_iter()
                 .collect(),
             },
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "full queue".to_string(),
         });
 
@@ -661,7 +661,7 @@ mod test {
                 routing_domain: None,
                 queue_names: Default::default(),
             },
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "only domain".to_string(),
         });
 
@@ -714,7 +714,7 @@ mod test {
                 routing_domain: None,
                 queue_names: Default::default(),
             },
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "tenant and domain".to_string(),
         });
 
@@ -757,7 +757,7 @@ mod test {
                 routing_domain: None,
                 queue_names: Default::default(),
             },
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Instant::now().saturating_add(Duration::from_secs(60)),
             reason: "only domain".to_string(),
         });
 
@@ -807,7 +807,7 @@ mod test {
                                 routing_domain: rd.map(|s| s.to_string()),
                                 queue_names: Default::default(),
                             },
-                            expires: Instant::now() + Duration::from_secs(60),
+                            expires: Instant::now().saturating_add(Duration::from_secs(60)),
                             reason: reason.clone(),
                         });
 

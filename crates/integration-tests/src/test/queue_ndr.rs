@@ -230,7 +230,7 @@ DeliverySummary {
                 record.sender,
                 record.recipient.join(","),
                 record.response.content,
-                record.headers.get("Subject").unwrap().to_string(),
+                record.headers.get("Subject").unwrap(),
             ));
         }
     }

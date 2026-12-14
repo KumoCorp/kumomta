@@ -1,6 +1,6 @@
 use crate::logging::Logger;
 use bounce_classify::BounceClass;
-use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 pub use kumo_log_types::*;
 use rfc5321::Response;
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ pub async fn log_rejection(args: LogRejection) {
     if loggers.is_empty() {
         return;
     }
-    let now = Utc::now();
+    let now = DateTime::now();
     let nodeid = kumo_server_common::nodeid::NodeId::get_uuid();
 
     let kind = RecordType::Rejection;

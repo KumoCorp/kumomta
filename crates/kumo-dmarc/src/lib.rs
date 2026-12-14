@@ -12,8 +12,9 @@ use crate::types::report_metadata::ReportMetadata;
 use crate::types::results::{AuthResults, DmarcResult, PolicyEvaluated, Results, Row};
 pub use crate::types::results::{Disposition, DispositionWithContext};
 use bstr::BString;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use dns_resolver::Resolver;
+use kumo_chrono_helper::DateTime;
 use mailparsing::AuthenticationResult;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -207,7 +208,7 @@ impl<'a> DmarcContext<'a> {
                 org_name: reporting_info.org_name.to_string(),
                 email: reporting_info.email.to_string(),
                 extra_contact_info: reporting_info.extra_contact_info.to_owned(),
-                when: Utc::now(),
+                when: DateTime::now(),
                 error: error.to_string(),
                 domain: dmarc_domain.to_string(),
                 align_dkim: Some(record.align_dkim),
@@ -451,7 +452,7 @@ impl<'a> DmarcContext<'a> {
                     } else {
                         return DispositionWithContext {
                             result: x.into(),
-                            context: format!("no DMARC records found for {}", &self.from_domain),
+                            context: format!("no DMARC records found for {}", self.from_domain),
                             props: BTreeMap::new(),
                         };
                     }
@@ -461,7 +462,7 @@ impl<'a> DmarcContext<'a> {
 
         DispositionWithContext {
             result: Disposition::None,
-            context: format!("no DMARC records found for {}", &self.from_domain),
+            context: format!("no DMARC records found for {}", self.from_domain),
             props: BTreeMap::new(),
         }
     }

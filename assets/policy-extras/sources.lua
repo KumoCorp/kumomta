@@ -150,15 +150,18 @@ sources:setup({'/opt/kumomta/etc/sources.toml'}, {
   cache_ttl = '5 minutes',
 
   -- Bound how long a lookup waits for the data to be (re)loaded before it
-  -- gives up. Unset by default, which uses the built-in lruttl deadline.
+  -- gives up. Defaults to 120 seconds.
   sources_data_populate_timeout = '5s',
 
   -- When the cached data has expired and a reload is in flight, serve the
-  -- previous data to lookups rather than making them wait for the reload.
-  -- Defaults to false. This only takes effect once a lookup has waited
-  -- sources_data_populate_timeout, so set that to a small value alongside
-  -- it. Enabling this also means edits to the source files are not picked
-  -- up on a config reload; they apply only once cache_ttl expires.
+  -- previous data to lookups immediately. Defaults to false. A failed
+  -- reload keeps serving the previous data. A reload that exceeds
+  -- sources_data_populate_timeout keeps serving the previous data too, but
+  -- only in memoize's `detached` mode, which is the default when setup is
+  -- called at file scope. With this enabled, a config reload does not
+  -- reload the source files; an edit is loaded once cache_ttl expires. A
+  -- queue that already exists may not pick the edit up until the next
+  -- config change after that.
   allow_stale_sources_data = false,
 
   -- Retry the load once more if it hits sources_data_populate_timeout.

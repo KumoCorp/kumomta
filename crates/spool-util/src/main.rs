@@ -1,6 +1,6 @@
-use chrono::Utc;
 use clap::Parser;
 use human_bytes::human_bytes;
+use kumo_chrono_helper::DateTime;
 use spool::rocks::RocksSpool;
 use spool::{Spool, SpoolEntry};
 use std::path::PathBuf;
@@ -29,9 +29,9 @@ enum SubCommand {
 }
 
 async fn show_size_stats(label: &str, spool: &dyn Spool) -> anyhow::Result<()> {
-    let start = std::time::Instant::now();
+    let start = kumo_chrono_helper::Instant::now();
     let (tx, rx) = flume::bounded(1024);
-    spool.enumerate(tx, Utc::now())?;
+    spool.enumerate(tx, DateTime::now())?;
     let mut stats = incr_stats::incr::Stats::new();
     let mut hist = hdrhistogram::Histogram::<u64>::new(3)?;
     eprintln!("enumerating...");
@@ -47,7 +47,10 @@ async fn show_size_stats(label: &str, spool: &dyn Spool) -> anyhow::Result<()> {
         }
     }
 
-    println!("{label} size stats computed in {:?}", start.elapsed());
+    println!(
+        "{label} size stats computed in {:?}",
+        start.saturating_elapsed()
+    );
     println!("count = {}", stats.count());
     println!("min = {}", human_bytes(stats.min()?));
     println!("max = {}", human_bytes(stats.max()?));

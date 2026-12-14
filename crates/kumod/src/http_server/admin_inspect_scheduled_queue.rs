@@ -3,7 +3,7 @@ use axum::extract::{Json, Query};
 use kumo_api_types::{
     InspectMessageV1Response, InspectQueueV1Request, InspectQueueV1Response, MessageInformation,
 };
-use kumo_chrono_helper::Utc;
+use kumo_chrono_helper::DateTime;
 use kumo_server_common::http_server::AppError;
 use reqwest::StatusCode;
 
@@ -65,7 +65,7 @@ pub async fn inspect_v1(
     }
 
     let metrics = queue.metrics();
-    let now = Utc::now();
+    let now = DateTime::now();
 
     Ok(Json(InspectQueueV1Response {
         queue_name: request.queue_name,
@@ -73,7 +73,7 @@ pub async fn inspect_v1(
         num_scheduled: queue.queue_len(),
         queue_config: serde_json::to_value(&**queue.get_config().borrow())?,
         delayed_metric: metrics.scheduled.delay_gauge.get(),
-        last_changed: now - queue.get_last_change().elapsed(),
+        last_changed: now.saturating_sub(queue.get_last_change().saturating_elapsed()),
         now,
     }))
 }

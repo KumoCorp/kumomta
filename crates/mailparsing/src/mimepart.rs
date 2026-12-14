@@ -8,7 +8,7 @@ use crate::{
 use bstr::{BStr, BString, ByteSlice};
 use charset_normalizer_rs::entity::NormalizerSettings;
 use charset_normalizer_rs::Encoding;
-use chrono::Utc;
+use kumo_chrono_helper::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::borrow::Cow;
@@ -1160,7 +1160,7 @@ impl<'a> MimePart<'a> {
         let conformance = msg.deep_conformance_check();
 
         // Don't raise errors for things that we're going to fix anyway
-        let check = check - fix;
+        let check = check.difference(fix);
 
         if check.intersects(conformance) {
             let problems = check.intersection(conformance);
@@ -1215,7 +1215,7 @@ impl<'a> MimePart<'a> {
         }
 
         if to_fix.contains(MessageConformance::MISSING_DATE_HEADER) {
-            msg.headers_mut().set_date(Utc::now())?;
+            msg.headers_mut().set_date(DateTime::now())?;
         }
 
         if to_fix.contains(MessageConformance::MISSING_MIME_VERSION) {
@@ -2733,13 +2733,13 @@ Body\r
         assert_eq!(ct(&root), "multipart/mixed");
 
         // Structure check: root should have 1 part (multipart/related)
-        let [related_part] = &root.child_parts()[..] else {
+        let [related_part] = root.child_parts() else {
             panic!("root must have one child")
         };
         assert_eq!(ct(related_part), "multipart/related");
 
         // multipart/related should have 2 parts (text/html and image)
-        let [html_part, image_part] = &related_part.child_parts()[..] else {
+        let [html_part, image_part] = related_part.child_parts() else {
             panic!("related part must have two children")
         };
 

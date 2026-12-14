@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 humantime = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 serde = {workspace=true}
 
 [dev-dependencies]

@@ -12,6 +12,7 @@ futures-util = {workspace=true}
 hdrhistogram = {workspace=true}
 humansize = {workspace=true}
 humanize-rs = {workspace=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper"}
 lipsum = {workspace=true}
 mailparsing = {path="../mailparsing"}
 nix = {workspace=true, features=["resource"]}

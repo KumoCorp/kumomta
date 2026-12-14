@@ -90,7 +90,8 @@ kumo.on('init', function()
 end)
 
 kumo.on('smtp_server_message_received', function(msg)
-  -- no-op; we accept whatever the client sends
+  -- Tests set a per-message expiry via an X-Schedule header.
+  msg:import_scheduling_header 'X-Schedule'
 end)
 
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
@@ -111,8 +112,19 @@ kumo.on('get_egress_path_config', function(domain, source_name, _site_name)
   -- skips strict cert validation so the dispatcher gets far enough
   -- to load the message data from spool, which is the code path
   -- this test needs to exercise to surface a missing SST.
-  return kumo.make_egress_path {
+  local params = {
     prohibited_hosts = {},
     enable_tls = 'OpportunisticInsecure',
   }
+  -- KUMOD_EGRESS_CONNECTION_LIMIT and/or KUMOD_EGRESS_MAX_MESSAGE_RATE, when
+  -- set, throttle delivery. Unset, delivery is unthrottled.
+  local conn_limit = tonumber(os.getenv 'KUMOD_EGRESS_CONNECTION_LIMIT')
+  if conn_limit then
+    params.connection_limit = conn_limit
+  end
+  local max_rate = os.getenv 'KUMOD_EGRESS_MAX_MESSAGE_RATE'
+  if max_rate then
+    params.max_message_rate = max_rate
+  end
+  return kumo.make_egress_path(params)
 end)
