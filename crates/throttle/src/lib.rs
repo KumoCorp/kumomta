@@ -3,9 +3,13 @@
 //! to support using a redis-cell equipped redis server to share the throttles
 //! among multiple machines.
 #[cfg(feature = "redis")]
+use kumo_chrono_helper::duration_div;
+#[cfg(feature = "redis")]
 use mod_redis::RedisError;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::convert::TryFrom;
+#[cfg(feature = "redis")]
+use std::num::NonZeroU64;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -133,7 +137,8 @@ impl ThrottleSpec {
 
     /// Returns the throttle interval over which the burst applies
     pub fn interval(&self) -> Duration {
-        Duration::from_secs_f64(self.period as f64 / self.limit.max(1) as f64)
+        let limit = NonZeroU64::new(self.limit).unwrap_or(NonZeroU64::MIN);
+        duration_div(Duration::from_secs(self.period), limit)
     }
 
     pub fn as_local(&self) -> Self {
@@ -618,6 +623,33 @@ mod test {
         assert_eq!(burst.as_string(), "50/d,max_burst=1");
         assert_eq!(burst.burst(), 1);
         assert_eq!(format!("{:?}", burst.interval()), "1728s");
+    }
+
+    #[test]
+    fn interval_extremes() {
+        let spec = ThrottleSpec {
+            limit: 3,
+            period: 1,
+            max_burst: None,
+            force_local: false,
+        };
+        assert_eq!(spec.interval(), Duration::from_nanos(333_333_333));
+
+        let spec = ThrottleSpec {
+            limit: 1,
+            period: u64::MAX,
+            max_burst: None,
+            force_local: false,
+        };
+        assert_eq!(spec.interval(), Duration::from_secs(u64::MAX));
+
+        let spec = ThrottleSpec {
+            limit: 0,
+            period: 10,
+            max_burst: None,
+            force_local: false,
+        };
+        assert_eq!(spec.interval(), Duration::from_secs(10));
     }
 
     #[test]

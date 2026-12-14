@@ -8,7 +8,8 @@ async fn all() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 +all".to_string());
+        .with_txt("example.com", "v=spf1 +all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::LOCALHOST, &resolver).await;
     k9::assert_equal!(
@@ -27,7 +28,8 @@ async fn a() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 a -all".to_string());
+        .with_txt("example.com", "v=spf1 a -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::LOCALHOST, &resolver).await;
     k9::assert_equal!(
@@ -54,7 +56,8 @@ async fn a() {
         .unwrap()
         .with_zone(EXAMPLE_ORG)
         .unwrap()
-        .with_txt("example.com", "v=spf1 a:example.org -all".to_string());
+        .with_txt("example.com", "v=spf1 a:example.org -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 10]), &resolver).await;
     k9::assert_equal!(
@@ -73,7 +76,8 @@ async fn mx() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 mx -all".to_string());
+        .with_txt("example.com", "v=spf1 mx -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 129]), &resolver).await;
     k9::assert_equal!(
@@ -90,7 +94,8 @@ async fn mx() {
         .unwrap()
         .with_zone(EXAMPLE_ORG)
         .unwrap()
-        .with_txt("example.com", "v=spf1 mx:example.org -all".to_string());
+        .with_txt("example.com", "v=spf1 mx:example.org -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 140]), &resolver).await;
     k9::assert_equal!(
@@ -110,7 +115,8 @@ async fn mx() {
         .with_txt(
             "example.com",
             "v=spf1 mx/30 mx:example.org/30 -all".to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 131]), &resolver).await;
     k9::assert_equal!(
@@ -142,10 +148,12 @@ async fn underscores() {
             "under_score.com",
             "v=spf1 ip4:192.0.2.128/28 -all".to_string(),
         )
+        .unwrap()
         .with_txt(
             "example.com",
             "v=spf1 include:under_score.com -all".to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 65]), &resolver).await;
     k9::assert_equal!(
@@ -164,7 +172,8 @@ async fn ip4() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 ip4:192.0.2.128/28 -all".to_string());
+        .with_txt("example.com", "v=spf1 ip4:192.0.2.128/28 -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 65]), &resolver).await;
     k9::assert_equal!(
@@ -189,7 +198,8 @@ async fn ip4() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 ip4:192.0.2.128 -all".to_string());
+        .with_txt("example.com", "v=spf1 ip4:192.0.2.128 -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 65]), &resolver).await;
     k9::assert_equal!(
@@ -220,7 +230,8 @@ async fn ip6() {
         .with_txt(
             "example.com",
             "v=spf1 ip6:2a01:111:f400::/48 -all".to_string(),
-        );
+        )
+        .unwrap();
 
     let result = evaluate_ip(
         Ipv6Addr::from([
@@ -259,7 +270,8 @@ async fn ip6() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 ip6:2a01:111:f400:: -all".to_string());
+        .with_txt("example.com", "v=spf1 ip6:2a01:111:f400:: -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(
         Ipv6Addr::from([
@@ -303,7 +315,8 @@ async fn cidr_zero_matches_all() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 ip4:0.0.0.0/0 -all".to_string());
+        .with_txt("example.com", "v=spf1 ip4:0.0.0.0/0 -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([203, 0, 113, 200]), &resolver).await;
     k9::assert_equal!(
@@ -318,7 +331,8 @@ async fn cidr_zero_matches_all() {
     let resolver = TestResolver::default()
         .with_zone(EXAMPLE_COM)
         .unwrap()
-        .with_txt("example.com", "v=spf1 ip6:::/0 -all".to_string());
+        .with_txt("example.com", "v=spf1 ip6:::/0 -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(
         Ipv6Addr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x1]),
@@ -393,10 +407,12 @@ async fn test_yahoo() {
                 "v=spf1 redirect=_spf.mail.yahoo.com".to_string(),
             ],
         )
+        .unwrap()
         .with_txt(
             "_spf.mail.yahoo.com",
             "v=spf1 ptr:yahoo.com ptr:yahoo.net ?all".to_string(),
-        );
+        )
+        .unwrap();
     let ctx = SpfContext::new(
         "sender@yahoo.com",
         "yahoo.com",
@@ -424,7 +440,8 @@ async fn ptr() {
         .unwrap()
         .with_zone(ADDR_10)
         .unwrap()
-        .with_txt("example.com", "v=spf1 ptr -all".to_string());
+        .with_txt("example.com", "v=spf1 ptr -all".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 65]), &resolver).await;
     k9::assert_equal!(
@@ -461,13 +478,17 @@ async fn ptr() {
 async fn lookup_limits() {
     let mut resolver = TestResolver::default().with_zone(EXAMPLE_COM).unwrap();
     for i in 1..=15 {
-        resolver = resolver.with_txt(
-            &format!("inc{i}.com"),
-            format!("v=spf1 redirect=inc{}.com", i + 1),
-        );
+        resolver = resolver
+            .with_txt(
+                &format!("inc{i}.com"),
+                format!("v=spf1 redirect=inc{}.com", i + 1),
+            )
+            .unwrap();
     }
 
-    let resolver = resolver.with_txt("example.com", "v=spf1 redirect=inc1.com".to_string());
+    let resolver = resolver
+        .with_txt("example.com", "v=spf1 redirect=inc1.com".to_string())
+        .unwrap();
 
     let result = evaluate_ip(Ipv4Addr::from([192, 0, 2, 65]), &resolver).await;
     k9::assert_equal!(
@@ -581,7 +602,9 @@ async fn test_exp() {
             "%{i} is not one of %{d}'s designated mail servers. \
             See http://%{d}/why.html?s=%{S}&i=%{I}. Helo was %{h}",
         )
-        .with_txt("example.com", "v=spf1 mx -all exp=explain.example.com");
+        .unwrap()
+        .with_txt("example.com", "v=spf1 mx -all exp=explain.example.com")
+        .unwrap();
 
     let cx = SpfContext::new(
         "sender@example.com",
@@ -617,12 +640,14 @@ async fn no_records_for_exists_should_not_block_otherwise_satisfied_eval() {
             "greenhouse.io",
             "v=spf1 include:_spf.salesforce.com include:mg-spf.greenhouse.io ~all",
         )
+        .unwrap()
         .with_txt(
             "_spf.salesforce.com",
             // Note that we don't provide any of these IP._spf.mta.salesforce.com
             // A or AAAA entries, so the exists checks will all fail
             "v=spf1 exists:%{i}._spf.mta.salesforce.com -all",
         )
+        .unwrap()
         .with_txt(
             "mg-spf.greenhouse.io",
             "v=spf1 ip4:185.250.239.148 ip4:185.250.239.168 ip4:185.250.239.190 \
@@ -630,7 +655,8 @@ async fn no_records_for_exists_should_not_block_otherwise_satisfied_eval() {
                 ip4:198.61.254.21 ip4:209.61.151.236 ip4:209.61.151.249 \
                 ip4:209.61.151.251 ip4:69.72.40.93 ip4:69.72.40.94/31 \
                 ip4:69.72.40.96/30 ip4:69.72.47.205 ~all",
-        );
+        )
+        .unwrap();
 
     let cx = SpfContext::new(
         "sender@greenhouse.io",

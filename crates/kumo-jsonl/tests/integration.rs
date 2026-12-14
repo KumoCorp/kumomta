@@ -1,5 +1,6 @@
 use camino::Utf8PathBuf;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use kumo_chrono_helper::Instant;
 use kumo_jsonl::{
     ConsumerConfig, LogBatch, LogTailer, LogTailerConfig, LogWriter, LogWriterConfig,
     MultiConsumerTailerConfig,
@@ -526,9 +527,9 @@ async fn test_partial_batch_flushed_by_latency() {
         .unwrap();
     tokio::pin!(tailer);
 
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let batch = next_batch_with_timeout(&mut tailer).await;
-    let elapsed = start.elapsed();
+    let elapsed = start.saturating_elapsed();
 
     // Should have yielded all 3 records as a partial batch
     k9::assert_equal!(batch.len(), 3);
@@ -562,9 +563,9 @@ async fn test_partial_batch_from_done_file_yields_immediately() {
         .unwrap();
     tokio::pin!(tailer);
 
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let batch = next_batch_with_timeout(&mut tailer).await;
-    let elapsed = start.elapsed();
+    let elapsed = start.saturating_elapsed();
 
     // Should have yielded the 2 records without waiting
     k9::assert_equal!(batch.len(), 2);
@@ -686,7 +687,7 @@ async fn test_multi_consumer_differing_latency() {
     // First yield: only the fast consumer's batch should be ready
     // (its 200ms latency expires), while the slow consumer (10s)
     // is still accumulating.
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let timeout = tokio::time::sleep(Duration::from_secs(5));
     tokio::pin!(timeout);
 
@@ -694,7 +695,7 @@ async fn test_multi_consumer_differing_latency() {
         b = tailer.next() => b.expect("expected batches").expect("should be Ok"),
         _ = &mut timeout => panic!("timed out waiting for first yield"),
     };
-    let elapsed = start.elapsed();
+    let elapsed = start.saturating_elapsed();
 
     // Should have waited roughly the fast latency, not the slow one
     assert!(
@@ -925,9 +926,11 @@ async fn test_truncated_segment_skips_partial_trailing_data() {
     // and we MUST NOT see an Err.
     let mut saw_seg2 = false;
     let mut seg1_count = 0;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline - tokio::time::Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("test deadline is representable");
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let next = tokio::time::timeout(remaining, tailer.next()).await;
         match next {
             Ok(Some(Ok(batch))) => {
@@ -978,9 +981,11 @@ async fn test_foreign_non_zstd_file_is_skipped() {
     tokio::pin!(tailer);
 
     let mut all = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while all.len() < 2 && tokio::time::Instant::now() < deadline {
-        let remaining = deadline - tokio::time::Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("test deadline is representable");
+    while all.len() < 2 && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, tailer.next()).await {
             Ok(Some(Ok(b))) => all.extend(b.records().iter().cloned()),
             Ok(Some(Err(e))) => panic!("tailer must not error on foreign file: {e}"),
@@ -1015,9 +1020,11 @@ async fn test_foreign_non_jsonl_zstd_file_is_skipped() {
     tokio::pin!(tailer);
 
     let mut all = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while all.len() < 2 && tokio::time::Instant::now() < deadline {
-        let remaining = deadline - tokio::time::Instant::now();
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("test deadline is representable");
+    while all.len() < 2 && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, tailer.next()).await {
             Ok(Some(Ok(b))) => all.extend(b.records().iter().cloned()),
             Ok(Some(Err(e))) => panic!("tailer must not error on foreign zstd file: {e}"),
@@ -1115,7 +1122,7 @@ async fn test_filtered_consumer_advances_checkpoint() {
 
     let sink = ConsumerConfig::new("sink")
         .checkpoint_name("filter-cp")
-        .filter(|_record| Ok(false));
+        .filter(|_record| async move { Ok(false) }.boxed());
 
     let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![sink])
         .build()
@@ -1127,17 +1134,15 @@ async fn test_filtered_consumer_advances_checkpoint() {
     // new records.
     let timeout = tokio::time::sleep(Duration::from_millis(500));
     tokio::pin!(timeout);
-    loop {
-        tokio::select! {
-            b = tailer.next() => match b {
-                Some(Ok(batches)) => {
-                    panic!("unexpected batch from filter-all consumer: {} batches", batches.len())
-                }
-                Some(Err(e)) => panic!("unexpected error: {e}"),
-                None => break,
-            },
-            _ = &mut timeout => break,
-        }
+    tokio::select! {
+        b = tailer.next() => match b {
+            Some(Ok(batches)) => {
+                panic!("unexpected batch from filter-all consumer: {} batches", batches.len())
+            }
+            Some(Err(e)) => panic!("unexpected error: {e}"),
+            None => {}
+        },
+        _ = &mut timeout => {}
     }
     tailer.as_mut().close();
 
@@ -1164,7 +1169,7 @@ async fn test_filtered_flush_preserves_uncommitted_records() {
         let selective = ConsumerConfig::new("selective")
             .max_batch_size(1)
             .checkpoint_name("select-cp")
-            .filter(|record| Ok(record["keep"].as_bool().unwrap_or(false)));
+            .filter(|record| async move { Ok(record["keep"].as_bool().unwrap_or(false)) }.boxed());
 
         let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![selective])
             .build()
@@ -1201,7 +1206,7 @@ async fn test_filtered_flush_preserves_uncommitted_records() {
     let all = ConsumerConfig::new("all")
         .max_batch_size(10)
         .checkpoint_name("select-cp")
-        .filter(|_record| Ok(true));
+        .filter(|_record| async move { Ok(true) }.boxed());
     let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![all])
         .build()
         .await
@@ -1261,7 +1266,7 @@ async fn test_filtered_flush_resumes_after_dropped_batch() {
             .max_batch_size(1)
             .max_batch_latency(Duration::from_millis(50))
             .checkpoint_name("resume-cp")
-            .filter(|record| Ok(record["keep"].as_bool().unwrap_or(false)));
+            .filter(|record| async move { Ok(record["keep"].as_bool().unwrap_or(false)) }.boxed());
         let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![selective])
             .build()
             .await
@@ -1315,10 +1320,10 @@ async fn test_filtered_flush_does_not_regress_ahead_consumer() {
 
     let ahead = ConsumerConfig::new("ahead")
         .checkpoint_name("ahead-cp")
-        .filter(|_r| Ok(false));
+        .filter(|_r| async move { Ok(false) }.boxed());
     let behind = ConsumerConfig::new("behind")
         .checkpoint_name("behind-cp")
-        .filter(|_r| Ok(false));
+        .filter(|_r| async move { Ok(false) }.boxed());
 
     let tailer = MultiConsumerTailerConfig::new(log_dir.clone(), vec![ahead, behind])
         .build()
@@ -1329,15 +1334,13 @@ async fn test_filtered_flush_does_not_regress_ahead_consumer() {
     // Let the tailer scan to the end of the open segment and flush.
     let timeout = tokio::time::sleep(Duration::from_millis(500));
     tokio::pin!(timeout);
-    loop {
-        tokio::select! {
-            b = tailer.next() => match b {
-                Some(Ok(batches)) => panic!("unexpected batch: {} batches", batches.len()),
-                Some(Err(e)) => panic!("unexpected error: {e}"),
-                None => break,
-            },
-            _ = &mut timeout => break,
-        }
+    tokio::select! {
+        b = tailer.next() => match b {
+            Some(Ok(batches)) => panic!("unexpected batch: {} batches", batches.len()),
+            Some(Err(e)) => panic!("unexpected error: {e}"),
+            None => {}
+        },
+        _ = &mut timeout => {}
     }
     tailer.as_mut().close();
 

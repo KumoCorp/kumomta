@@ -260,7 +260,7 @@ mod test {
 
         let mut metric = Metric::new();
         metric.set_counter(Counter::new());
-        family.set_metric(vec![metric].into());
+        family.set_metric(vec![metric]);
 
         let mut buf = "{".into();
         metrics_to_partial_json(&[family], &mut buf);
@@ -335,8 +335,8 @@ mod test {
         let mut label = LabelPair::new();
         label.set_name("label_name".into());
         label.set_value("label_value".into());
-        metric.set_label(vec![label].into());
-        family.set_metric(vec![metric].into());
+        metric.set_label(vec![label]);
+        family.set_metric(vec![metric]);
 
         let mut buf = "{".into();
         metrics_to_partial_json(&[family], &mut buf);
@@ -371,16 +371,16 @@ mod test {
         let mut label = LabelPair::new();
         label.set_name("label_name".into());
         label.set_value("label_value".into());
-        metric.set_label(vec![label].into());
+        metric.set_label(vec![label]);
 
         let mut metric2 = Metric::new();
         metric2.set_counter(Counter::new());
         let mut label2 = LabelPair::new();
         label2.set_name("label_name".into());
         label2.set_value("2nd".into());
-        metric2.set_label(vec![label2].into());
+        metric2.set_label(vec![label2]);
 
-        family.set_metric(vec![metric, metric2].into());
+        family.set_metric(vec![metric, metric2]);
 
         let mut buf = "{".into();
         metrics_to_partial_json(&[family], &mut buf);
@@ -419,8 +419,8 @@ mod test {
         let mut label2 = LabelPair::new();
         label2.set_name("2nd_label_name".into());
         label2.set_value("2nd_label_value".into());
-        metric.set_label(vec![label1, label2].into());
-        family.set_metric(vec![metric].into());
+        metric.set_label(vec![label1, label2]);
+        family.set_metric(vec![metric]);
 
         let mut buf = "{".into();
         metrics_to_partial_json(&[family], &mut buf);
@@ -454,7 +454,7 @@ mod test {
 
         let mut metric = Metric::new();
         metric.set_counter(Counter::new());
-        family.set_metric(vec![metric].into());
+        family.set_metric(vec![metric]);
 
         let mut buf = "{".into();
         metrics_to_partial_json(&[family], &mut buf);

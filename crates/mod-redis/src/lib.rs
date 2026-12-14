@@ -1,6 +1,7 @@
 use anyhow::Context;
 use config::{any_err, from_lua_value, get_or_create_module};
 use deadpool::managed::{Manager, Metrics, Pool, RecycleError, RecycleResult};
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::declare_metric;
 use mlua::{Lua, MultiValue, UserData, UserDataMethods, Value};
 use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
@@ -17,7 +18,7 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub mod test;
 
@@ -91,7 +92,7 @@ impl RedisConnection {
     ) -> Result<T, E> {
         let now = Instant::now();
         let result = (fut).await;
-        let elapsed = now.elapsed().as_secs_f64();
+        let elapsed = now.saturating_elapsed().as_secs_f64();
         let status = if result.is_ok() { "ok" } else { "error" };
 
         if let Ok(hist) =

@@ -483,7 +483,7 @@ mod test {
     fn record_exceeding_cap_is_skipped() {
         let cap = 64 * 1024;
         let content = "x".repeat(cap * 2);
-        let seg = write_segment(&[content.clone()]);
+        let seg = write_segment(std::slice::from_ref(&content));
         let mut decompressor = FileDecompressor::open_with_max_line_size(seg.path(), cap).unwrap();
         match decompressor.next_line(0).unwrap() {
             NextLine::Skipped { byte_offset, bytes } => {
@@ -501,7 +501,7 @@ mod test {
     fn record_just_below_cap_is_read() {
         let cap = 64 * 1024;
         let content = "x".repeat(cap - 1);
-        let seg = write_segment(&[content.clone()]);
+        let seg = write_segment(std::slice::from_ref(&content));
         let mut decompressor = FileDecompressor::open_with_max_line_size(seg.path(), cap).unwrap();
         k9::assert_equal!(expect_line(&mut decompressor).text, content);
     }

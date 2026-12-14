@@ -35,7 +35,7 @@ async fn http_inject_size_limit() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .post(&format!(
+        .post(format!(
             "http://{}/api/inject/v1",
             daemon.source.listener("http")
         ))
@@ -108,7 +108,7 @@ async fn http_inject_size_limit_compressed() -> anyhow::Result<()> {
 
     let client = kumo_http_client::builder().build().unwrap();
     let response = client
-        .post(&format!(
+        .post(format!(
             "http://{}/api/inject/v1",
             daemon.source.listener("http")
         ))

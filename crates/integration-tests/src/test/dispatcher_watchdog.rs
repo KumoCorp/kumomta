@@ -1,5 +1,6 @@
 use crate::kumod::{DaemonWithMaildirOptions, MailGenParams};
 use anyhow::Context;
+use kumo_chrono_helper::SaturatingSum;
 use kumo_log_types::RecordType::Delayed;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -39,7 +40,7 @@ async fn dispatcher_watchdog_aborts_wedged_lua_send() -> anyhow::Result<()> {
                         .map(|s| s.contains("make.wedge_send"))
                         .unwrap_or(false)
             },
-            |values| values.iter().sum::<f64>() >= 1.0,
+            |values| values.iter().copied().saturating_sum() >= 1.0,
         )
         .await
         .context("waiting for watchdog abort to be recorded")?;

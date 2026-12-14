@@ -1,5 +1,6 @@
 use config::{any_err, from_lua_value, get_or_create_sub_module, SerdeWrappedValue};
 use futures_util::StreamExt;
+use kumo_chrono_helper::{duration_from_secs_f64, Instant};
 use mlua::prelude::LuaUserData;
 use mlua::{Lua, LuaSerdeExt, MetaMethod, UserDataMethods, Value};
 use reqwest::header::HeaderMap;
@@ -9,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
-use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 // Client ----
@@ -129,7 +129,7 @@ impl LuaUserData for RequestWrapper {
 
         methods.add_method("timeout", |_, this, duration: Value| {
             let duration = match duration {
-                Value::Number(n) => std::time::Duration::from_secs_f64(n),
+                Value::Number(n) => duration_from_secs_f64(n).map_err(any_err)?,
                 Value::String(s) => {
                     let s = s.to_str()?;
                     humantime::parse_duration(&s).map_err(any_err)?
@@ -329,7 +329,7 @@ impl ResponseWrapper {
         r.text().await.map_err(any_err)
     }
 
-    async fn bytes(&self, lua: &Lua) -> mlua::Result<mlua::String> {
+    async fn bytes(&self, lua: &Lua) -> mlua::Result<mlua::LuaString> {
         let r = self
             .response
             .lock()
@@ -462,7 +462,7 @@ impl LuaUserData for WebSocketStream {
 
         methods.add_async_method("recv_batch", |lua, this, duration| async move {
             let duration = match duration {
-                Value::Number(n) => std::time::Duration::from_secs_f64(n),
+                Value::Number(n) => duration_from_secs_f64(n).map_err(any_err)?,
                 Value::String(s) => {
                     let s = s.to_str()?;
                     humantime::parse_duration(&s).map_err(any_err)?
@@ -471,9 +471,9 @@ impl LuaUserData for WebSocketStream {
                     return Err(mlua::Error::external("invalid timeout duration"));
                 }
             };
-            let deadline = Instant::now() + duration;
+            let deadline = Instant::now().saturating_add(duration);
             let mut messages = vec![];
-            while let Ok(maybe_msg) = tokio::time::timeout_at(deadline, async {
+            while let Ok(maybe_msg) = tokio::time::timeout_at(deadline.into(), async {
                 let mut stream = this.stream.lock().await;
                 stream.next().await
             })
@@ -514,7 +514,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     http_mod.set(
         "build_url",
         lua.create_function(|_lua, (url, params): (String, HashMap<String, String>)| {
-            let url = Url::parse_with_params(&url, params.into_iter()).map_err(any_err)?;
+            let url = Url::parse_with_params(&url, params).map_err(any_err)?;
             let url: String = url.into();
             Ok(url)
         })?,

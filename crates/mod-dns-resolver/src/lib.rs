@@ -257,7 +257,9 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             }
 
             for name in servfail {
-                resolver = resolver.with_servfail(name);
+                resolver = resolver
+                    .with_servfail(name)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
             }
 
             Ok(resolver)
@@ -343,6 +345,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
         "configure_unbound_resolver",
         lua.create_function(move |lua, config: mlua::Value| {
             tracing::error!(
+                target: ::config::DEPRECATION_TARGET,
                 "kumo.dns.configure_unbound_resolver is deprecated and will be \
                  removed in a future release; use kumo.dns.configure_resolver instead"
             );

@@ -98,13 +98,15 @@ async fn wait_gauge(
     checkpoint_name: &str,
     condition: impl Fn(Option<i64>) -> bool,
 ) -> Option<i64> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = kumo_chrono_helper::Instant::now()
+        .checked_add(Duration::from_secs(15))
+        .expect("test deadline is representable");
     loop {
         let value = gauge_value(name, log_dir, checkpoint_name);
         if condition(value) {
             return value;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if kumo_chrono_helper::Instant::now() >= deadline {
             return value;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

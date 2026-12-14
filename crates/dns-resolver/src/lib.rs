@@ -7,12 +7,13 @@ use hickory_resolver::proto::ProtoError;
 use kumo_address::host::HostAddress;
 use kumo_address::host_or_socket::HostOrSocketAddress;
 use kumo_address::resolvable::ResolvableSocketAddr;
+use kumo_chrono_helper::Instant;
 use kumo_log_types::ResolvedAddress;
 use lruttl::declare_cache;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod resolver;
 #[cfg(feature = "unbound")]
@@ -572,7 +573,7 @@ pub async fn ip_lookup(
 
     if resolver.is_none() {
         if let Some(lookup) = IP_CACHE.lookup(&(key_fq.clone(), strategy)) {
-            return Ok((lookup.item, lookup.expiration.into()));
+            return Ok((lookup.item, lookup.expiration));
         }
     }
 
@@ -611,7 +612,7 @@ pub async fn ip_lookup(
 
     if resolver.is_none() {
         IP_CACHE
-            .insert((key_fq, strategy), result.clone(), exp.into())
+            .insert((key_fq, strategy), result.clone(), exp)
             .await;
     }
     Ok((result, exp))
@@ -664,7 +665,7 @@ fn combine_ip_families(
     });
     let mut exp = expires.unwrap_or(now);
     if !errors.is_empty() {
-        exp = exp.min(now + Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64));
+        exp = exp.min(now.saturating_add(Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64)));
     }
     Ok((result, exp))
 }
@@ -696,7 +697,7 @@ pub async fn ipv4_lookup(
     let key_fq = fully_qualify(key)?;
     if resolver.is_none() {
         if let Some(lookup) = IPV4_CACHE.lookup(&key_fq) {
-            return Ok((lookup.item, lookup.expiration.into()));
+            return Ok((lookup.item, lookup.expiration));
         }
     }
 
@@ -716,9 +717,7 @@ pub async fn ipv4_lookup(
     });
     let expires = answer.expires;
     if resolver.is_none() {
-        IPV4_CACHE
-            .insert(key_fq, result.clone(), expires.into())
-            .await;
+        IPV4_CACHE.insert(key_fq, result.clone(), expires).await;
     }
     Ok((result, expires))
 }
@@ -730,7 +729,7 @@ pub async fn ipv6_lookup(
     let key_fq = fully_qualify(key)?;
     if resolver.is_none() {
         if let Some(lookup) = IPV6_CACHE.lookup(&key_fq) {
-            return Ok((lookup.item, lookup.expiration.into()));
+            return Ok((lookup.item, lookup.expiration));
         }
     }
 
@@ -750,9 +749,7 @@ pub async fn ipv6_lookup(
     });
     let expires = answer.expires;
     if resolver.is_none() {
-        IPV6_CACHE
-            .insert(key_fq, result.clone(), expires.into())
-            .await;
+        IPV6_CACHE.insert(key_fq, result.clone(), expires).await;
     }
     Ok((result, expires))
 }
@@ -870,6 +867,11 @@ mod test {
         );
     }
 
+    fn after(now: Instant, delay: Duration) -> Instant {
+        now.checked_add(delay)
+            .expect("test instant is representable")
+    }
+
     fn v6_family(
         ttl: Duration,
         now: Instant,
@@ -879,7 +881,7 @@ mod test {
                 addrs: vec!["2001:db8::1".parse().unwrap()],
                 secure: false,
             }),
-            now + ttl,
+            after(now, ttl),
         )))
     }
 
@@ -898,7 +900,7 @@ mod test {
         k9::assert_equal!(result.addrs, vec!["2001:db8::1".parse::<IpAddr>().unwrap()]);
         k9::assert_equal!(
             exp,
-            now + Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64)
+            after(now, Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64))
         );
 
         // Both families succeed: the entry keeps the shorter of the two TTLs,
@@ -909,10 +911,10 @@ mod test {
                 addrs: vec!["192.0.2.1".parse().unwrap()],
                 secure: false,
             }),
-            now + v4_ttl,
+            after(now, v4_ttl),
         )));
         let (_, exp) = combine_ip_families([v4, v6_family(v6_ttl, now)], now).unwrap();
-        k9::assert_equal!(exp, now + v4_ttl);
+        k9::assert_equal!(exp, after(now, v4_ttl));
 
         // Every family failed and the address list is empty: the first error is
         // surfaced.
@@ -1321,8 +1323,9 @@ AnswerView {
 
     #[tokio::test]
     async fn txt_lookup_gmail() {
-        let resolver =
-            TestResolver::default().with_txt("_mta-sts.gmail.com", "v=STSv1; id=20190429T010101;");
+        let resolver = TestResolver::default()
+            .with_txt("_mta-sts.gmail.com", "v=STSv1; id=20190429T010101;")
+            .unwrap();
         let name = Name::from_str_relaxed("_mta-sts.gmail.com").unwrap();
         let answer = resolver.resolve(name, RecordType::TXT).await.unwrap();
         k9::snapshot!(

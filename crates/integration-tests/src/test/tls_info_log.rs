@@ -62,7 +62,7 @@ async fn tls_info_log() -> anyhow::Result<()> {
         .as_unstructured()
         .unwrap();
     println!("trace: {trace}");
-    assert!(trace.contains_str(&format!(
+    assert!(trace.contains_str(format!(
         "with ESMTPS ({}:{})",
         reception.tls_protocol_version.as_ref().unwrap(),
         reception.tls_cipher.as_ref().unwrap()

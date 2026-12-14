@@ -9,6 +9,7 @@ pub use kumo_api_client::Metric;
 use kumo_api_types::{
     TraceSmtpClientV1Event, TraceSmtpClientV1Request, TraceSmtpV1Event, TraceSmtpV1Request,
 };
+use kumo_chrono_helper::Instant;
 use kumo_log_types::*;
 use kumo_server_common::acct::AcctLogRecord;
 use maildir::{MailEntry, Maildir};
@@ -16,14 +17,14 @@ use mailparsing::MessageBuilder;
 use nix::unistd::{Uid, User};
 use parking_lot::Mutex;
 use rfc5321::parser::{ForwardPath, ReversePath};
-use rfc5321::{BatchSendSuccess, Response, SmtpClient, SmtpClientTimeouts};
+use rfc5321::{BatchSendSuccess, Response, SmtpClient, SmtpClientTimeouts, TlsOptions};
 use sqlite::{Connection, State};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -426,11 +427,11 @@ impl DaemonWithMaildir {
     }
 
     pub async fn trace_server(&self) -> anyhow::Result<ServerTracer> {
-        return Ok(self.source.trace_server().await?);
+        return self.source.trace_server().await;
     }
 
     pub async fn trace_sink(&self) -> anyhow::Result<ServerTracer> {
-        return Ok(self.sink.trace_server().await?);
+        return self.sink.trace_server().await;
     }
 
     pub async fn kcli_json<R: for<'a> serde::Deserialize<'a>>(
@@ -661,7 +662,7 @@ impl KumoDaemon {
             }
         }
 
-        let stdout_prefix = format!("{} stdout", &args.policy_file);
+        let stdout_prefix = format!("{} stdout", args.policy_file);
         tokio::spawn(async move {
             copy_stream_with_line_prefix(&stdout_prefix, &mut stdout, &mut tokio::io::stderr())
                 .await
@@ -695,7 +696,7 @@ impl KumoDaemon {
         }
 
         // Now just pipe the output through to the test harness
-        let stderr_prefix = format!("{} stderr", &args.policy_file);
+        let stderr_prefix = format!("{} stderr", args.policy_file);
         tokio::spawn(async move {
             copy_stream_with_line_prefix(&stderr_prefix, &mut stderr, &mut tokio::io::stderr())
                 .await
@@ -897,7 +898,7 @@ impl KumoDaemon {
         condition: impl Fn(&[f64]) -> bool,
     ) -> anyhow::Result<()> {
         let client = self.api_client();
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().saturating_add(timeout);
         loop {
             let values: Vec<f64> = client
                 .get_metrics(|m| if filter(m) { Some(m.value()) } else { None })
@@ -921,6 +922,23 @@ impl KumoDaemon {
         let banner = client.read_response(None, connect_timeout).await?;
         anyhow::ensure!(banner.code == 220, "unexpected banner: {banner:#?}");
         client.ehlo(host).await?;
+        Ok(client)
+    }
+
+    /// Returns an SMTP client that has negotiated STARTTLS and issued `EHLO`
+    /// again over the encrypted session, reflecting what the server
+    /// advertises under TLS in `capabilities()`. The daemon's self-signed
+    /// certificate is accepted.
+    pub async fn smtp_client_starttls(&self, host: &str) -> anyhow::Result<SmtpClient> {
+        let mut client = self.smtp_client(host).await?;
+        client
+            .starttls(TlsOptions {
+                insecure: true,
+                ..Default::default()
+            })
+            .await
+            .context("starttls")?;
+        client.ehlo(host).await.context("ehlo after starttls")?;
         Ok(client)
     }
 

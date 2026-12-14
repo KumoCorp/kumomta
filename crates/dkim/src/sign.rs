@@ -6,6 +6,7 @@ use crate::{
 };
 use data_encoding::BASE64;
 use ed25519_dalek::Signer as _;
+use kumo_chrono_helper::{DateTime, Utc};
 use mailparsing::Header;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ pub struct SignerBuilder {
     private_key: Option<Arc<DkimPrivateKey>>,
     selector: Option<String>,
     signing_domain: Option<String>,
-    time: Option<chrono::DateTime<chrono::offset::Utc>>,
+    time: Option<DateTime<Utc>>,
     header_canonicalization: canonicalization::Type,
     body_canonicalization: canonicalization::Type,
     expiry: Option<chrono::Duration>,
@@ -95,7 +96,7 @@ impl SignerBuilder {
     }
 
     /// Specify current time. Mostly used for testing
-    pub fn with_time(mut self, value: chrono::DateTime<chrono::offset::Utc>) -> Self {
+    pub fn with_time(mut self, value: DateTime<Utc>) -> Self {
         self.time = Some(value);
         self
     }
@@ -158,7 +159,7 @@ pub struct Signer {
     body_canonicalization: canonicalization::Type,
     expiry: Option<chrono::Duration>,
     hash_algo: hash::HashAlgo,
-    time: Option<chrono::DateTime<chrono::offset::Utc>>,
+    time: Option<DateTime<Utc>>,
     over_sign: bool,
 }
 
@@ -256,7 +257,7 @@ impl Signer {
         header_name: &str,
         additional_tags: &[(&str, String)],
     ) -> Result<TaggedHeaderBuilder, DKIMError> {
-        let now = chrono::offset::Utc::now();
+        let now = DateTime::now();
 
         let mut builder = TaggedHeaderBuilder::new();
 
@@ -340,7 +341,6 @@ impl Signer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use std::fs;
 
     #[test]
@@ -354,7 +354,9 @@ Hello Alice
         let email = ParsedEmail::parse(raw_email).unwrap();
 
         let private_key = DkimPrivateKey::rsa_key_file("./test/keys/2022.private").unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
@@ -394,7 +396,9 @@ Hello Alice
         let email = ParsedEmail::parse(raw_email).unwrap();
 
         let private_key = DkimPrivateKey::rsa_key_file("./test/keys/2022.private").unwrap();
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers(["From", "Subject"])
@@ -435,7 +439,9 @@ Hello Alice
         let data = std::fs::read("./test/keys/2022.private").unwrap();
         let pkey = openssl::rsa::Rsa::private_key_from_pem(&data).unwrap();
 
-        let time = chrono::Utc.with_ymd_and_hms(2021, 1, 1, 0, 0, 1).unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2021, 1, 1, 0, 0, 1)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers([
@@ -492,9 +498,9 @@ Joe."#
         key_bytes.copy_from_slice(&file_decoded);
         let secret_key = ed25519_dalek::SigningKey::from_bytes(&key_bytes);
 
-        let time = chrono::Utc
-            .with_ymd_and_hms(2018, 6, 10, 13, 38, 29)
-            .unwrap();
+        let time =
+            kumo_chrono_helper::DateTime::with_ymd_and_hms(&chrono::Utc, 2018, 6, 10, 13, 38, 29)
+                .unwrap();
 
         let signer = SignerBuilder::new()
             .with_signed_headers([

@@ -1,7 +1,8 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use kumo_api_types::{TraceSmtpClientV1Event, TraceSmtpClientV1Payload, TraceSmtpClientV1Request};
+use kumo_chrono_helper::DateTime;
 use parking_lot::Mutex;
 use rfc5321::DeferredTracer;
 use std::net::{IpAddr, SocketAddr};
@@ -55,7 +56,7 @@ impl SmtpClientTracerImpl {
         SmtpClientTraceManager::submit(|| SmtpClientTraceEvent {
             conn_meta: meta.clone(),
             payload: SmtpClientTraceEventPayload::BeginSession,
-            when: Utc::now(),
+            when: DateTime::now(),
         });
 
         Self {
@@ -85,7 +86,7 @@ impl SmtpClientTracerImpl {
         SmtpClientTraceManager::submit(|| SmtpClientTraceEvent {
             conn_meta: self.clone_meta(),
             payload: f(),
-            when: Utc::now(),
+            when: DateTime::now(),
         })
     }
 
@@ -116,7 +117,7 @@ impl rfc5321::SmtpClientTracer for SmtpClientTracerImpl {
             SmtpClientTraceEvent {
                 conn_meta: self.meta.lock().clone(),
                 payload,
-                when: Utc::now(),
+                when: DateTime::now(),
             }
         });
     }
@@ -127,7 +128,7 @@ impl rfc5321::SmtpClientTracer for SmtpClientTracerImpl {
             SmtpClientTraceEvent {
                 conn_meta: self.meta.lock().clone(),
                 payload,
-                when: Utc::now(),
+                when: DateTime::now(),
             }
         });
     }
@@ -255,7 +256,7 @@ async fn process_websocket_inner(
                 }
                 let event = TraceSmtpClientV1Event {
                     conn_meta: serde_json::Value::Null,
-                    when: Utc::now(),
+                    when: DateTime::now(),
                     payload: TraceSmtpClientV1Payload::Diagnostic {
                         level: tracing::Level::ERROR.to_string(),
                         message,

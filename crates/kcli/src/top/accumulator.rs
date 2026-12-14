@@ -1,5 +1,5 @@
+use kumo_chrono_helper::Instant;
 use kumo_prometheus::parser::Metric;
-use tokio::time::Instant;
 
 #[allow(unused)]
 pub enum AccumulatorTarget {
@@ -173,7 +173,7 @@ impl Accumulator for RateAccumulator {
         let value = self.accumulator.commit();
 
         let result = if let Some((when, prior_value)) = self.prior.take() {
-            let elapsed = when.elapsed().as_secs_f64();
+            let elapsed = when.saturating_elapsed().as_secs_f64();
 
             (value - prior_value) / elapsed
         } else {
@@ -210,10 +210,8 @@ impl Accumulator for ThreadPoolAccumulator {
                     self.size = metric.value();
                 }
             }
-            "thread_pool_parked" => {
-                if metric.label_is("pool", &self.pool) {
-                    self.parked = metric.value();
-                }
+            "thread_pool_parked" if metric.label_is("pool", &self.pool) => {
+                self.parked = metric.value();
             }
             _ => {}
         }
