@@ -427,3 +427,4 @@
    compiled `queues.toml` domain map from such a cache for every received
    message. In practical terms, that meant that the maximum ingress rate
    possible would fall as the size of `queues.toml` increased.
+ * `SingletonWheel V1` now checks that a `Message` from an older scheduled queue that exceed a set time are returned to the timer wheel in order to prevent head-of-line blocking.  
