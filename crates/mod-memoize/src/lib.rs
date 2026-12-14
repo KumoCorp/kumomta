@@ -320,6 +320,11 @@ struct MemoizeCache {
 
 static CACHES: LazyLock<DashMap<String, MemoizeCache>> = LazyLock::new(DashMap::new);
 
+/// How many times a lookup is attempted before its last error is returned.
+/// Attempts after the first are made when `retry_on_populate_timeout` is
+/// set, or when a detached populate was abandoned.
+const LOOKUP_ATTEMPTS: u32 = 3;
+
 type CacheKey = (Option<ConfigEpoch>, String);
 
 fn get_cache_by_name(
@@ -435,6 +440,7 @@ async fn populate_detached(
     cache: &LruCacheWithTtl<CacheKey, CacheEntry>,
     key: &CacheKey,
     ttl: Duration,
+    populate_timeout: Duration,
     cache_name: String,
     registry_name: String,
     args: Vec<serde_json::Value>,
@@ -450,7 +456,6 @@ async fn populate_detached(
     let config = load_config().await?;
     let handoff = Arc::new(Mutex::new(Some(config)));
 
-    let populate_timeout = cache.get_sema_timeout();
     let make_fut = {
         let handoff = handoff.clone();
         move || {
@@ -613,7 +618,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 
                     let mut last_failure = None;
 
-                    for _attempt in 0..3 {
+                    for _attempt in 0..LOOKUP_ATTEMPTS {
                         // We use the epoch from the start of the lookup as part
                         // of the cache key. If the epoch changes while we are in
                         // the middle of computing this value then subsequent calls
@@ -640,10 +645,17 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 
                         let value_result = if run_detached {
                             let args = multi_value_to_json_args(&lua, params.clone())?;
+                            let wait_per_attempt = cache.get_sema_timeout();
+                            let populate_timeout = if retry_on_populate_timeout {
+                                wait_per_attempt.saturating_mul(LOOKUP_ATTEMPTS)
+                            } else {
+                                wait_per_attempt
+                            };
                             populate_detached(
                                 &cache,
                                 &key,
                                 ttl,
+                                populate_timeout,
                                 cache_name.clone(),
                                 registry_name.clone(),
                                 args,
