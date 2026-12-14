@@ -45,7 +45,7 @@ pub struct WheelV1Entry {
 }
 
 impl WheelV1Entry {
-    pub fn upgrade(self) -> Option<(Message, QueueHandle)> {
+    pub fn upgrade(&self) -> Option<(Message, QueueHandle)> {
         let message = self.weak.upgrade()?;
         let queue = self.queue.upgrade()?;
         Some((message, queue))
