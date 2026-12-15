@@ -1,6 +1,6 @@
 # selection_strategy
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Optional string. Controls how a source is chosen from the pool each time a
 message moves from its scheduled queue into a ready queue.

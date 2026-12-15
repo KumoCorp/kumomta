@@ -79,7 +79,7 @@ end)
 
 ## AUTH LOGIN
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 KumoMTA uses `AUTH PLAIN` by default. `AUTH LOGIN` is a legacy mechanism and
 should be avoided. It is enabled by listing it in the listener's

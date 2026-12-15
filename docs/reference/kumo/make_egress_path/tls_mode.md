@@ -1,6 +1,6 @@
 # tls_mode
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Selects how TLS is established when connecting to the destination. This is a
 separate axis from [enable_tls](enable_tls.md): `enable_tls` expresses the

@@ -135,11 +135,11 @@ The following options are supported:
   site, and caches the result per destination domain and routing domain.
   If you send to more distinct domains within the cache TTL than this
   capacity, entries are evicted and recomputed, each needing an MX lookup.
-  {{since('dev', inline=True)}}
+  {{since('2026.12.14-73ab3827', inline=True)}}
 
 * `resolve_provider_cache_ttl` - optional duration string, defaults to
   `"1 minute"`. How long an inferred `provider_name` is cached.
-  {{since('dev', inline=True)}}
+  {{since('2026.12.14-73ab3827', inline=True)}}
 
 ## Configuring Message Life and Retry Times Using Lua
 

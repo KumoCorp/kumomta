@@ -1,6 +1,6 @@
 # smtp_auth_mechanisms
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 The list of SASL mechanisms that this listener accepts for SMTP `AUTH`.  The
 default is `{ "PLAIN" }`.

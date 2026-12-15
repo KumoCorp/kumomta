@@ -110,7 +110,7 @@ log_hooks:new_disposition_hook {
 
   -- Optionally filter/restrict which log records will trigger
   -- and call your `hook` function below.
-  -- {{since('dev', inline=True)}}
+  -- {{since('2026.12.14-73ab3827', inline=True)}}
   log_parameters = {
     per_record = {
       Any = { enable = false },

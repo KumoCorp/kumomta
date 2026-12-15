@@ -17,7 +17,7 @@ are looked up against the MX hostname (the DANE reference identifier), not the
 envelope/routing domain. A destination given as an IP address literal is never
 DANE-eligible (there is no name to query).
 
-| DNSSEC chain to MX host | `TLSA` lookup result | Effective `enable_tls`, earlier versions | Effective `enable_tls` {{since('dev', inline=True)}} | Outcome |
+| DNSSEC chain to MX host | `TLSA` lookup result | Effective `enable_tls`, earlier versions | Effective `enable_tls` {{since('2026.12.14-73ab3827', inline=True)}} | Outcome |
 |---|---|---|---|---|
 | Not secure | *(not queried)* | your configured value | your configured value | DANE does not apply. MTA-STS may still apply. |
 | Secure | usable DANE-TA(2)/DANE-EE(3) record(s) | `Required`, with the server certificate checked against the `TLSA` records | `Required`, with the server certificate checked against the `TLSA` records | deliver only if the certificate matches a record; otherwise defer and try the next host |

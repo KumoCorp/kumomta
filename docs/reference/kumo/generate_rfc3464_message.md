@@ -48,7 +48,7 @@ where this function comes in.
 The `OPT_ORIG_MSG` parameter is an optional [Message](../message/index.md) that
 will used to provide the original message content in the report.
 
-{{since('dev', indent=True)}}
+{{since('2026.12.14-73ab3827', indent=True)}}
     The generated report must always be 7-bit clean, which means that
     non-conforming 8-bit header or body content cannot always be included
     directly. A best effort is made to include what can be represented:

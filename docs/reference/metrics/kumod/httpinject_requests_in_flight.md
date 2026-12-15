@@ -7,5 +7,5 @@ Type: Gauge
 The number of HTTP injection requests currently being served.
 
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 

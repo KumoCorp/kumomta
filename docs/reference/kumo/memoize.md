@@ -101,7 +101,7 @@ The parameters it accepts are:
        value is `120 seconds`.  Specifies how long to allow the cache population
        function to run before generating a timeout error. {{since('2025.05.06-b29689af', inline=True)}}
 
-       {{since('dev', inline=True)}} For a `detached` cache this is a hard
+       {{since('2026.12.14-73ab3827', inline=True)}} For a `detached` cache this is a hard
        limit. A population function that is still running when the timeout
        elapses is cancelled. The resulting timeout error is cached for 60
        seconds.
@@ -117,7 +117,7 @@ The parameters it accepts are:
        A lookup makes up to three attempts, each waiting up to
        `populate_timeout` for the same run of the population function.
 
-       {{since('dev', inline=True)}} For a `detached` cache, setting this
+       {{since('2026.12.14-73ab3827', inline=True)}} For a `detached` cache, setting this
        allows the population function to run for up to three times
        `populate_timeout` before it is cancelled, matching the total time
        across the three attempts.
@@ -127,7 +127,7 @@ The parameters it accepts are:
        the case that the item has expired and the cache population takes longer
        than the `populate_timeout`. {{since('2025.05.06-b29689af', inline=True)}}
 
-       {{since('dev', inline=True)}} An expired item triggers one refresh no
+       {{since('2026.12.14-73ab3827', inline=True)}} An expired item triggers one refresh no
        matter how many lookups arrive while it is expired. With `detached`
        population (the default for a call made at file scope) every lookup,
        including the one that triggers the refresh, returns the last populated
@@ -138,7 +138,7 @@ The parameters it accepts are:
        refresh. An inline refresh still running after `populate_timeout` is
        assumed to be stuck: the next lookup starts another refresh rather than
        continuing to serve the last populated value.
-     * `detached` - optional boolean.  {{since('dev', inline=True)}}
+     * `detached` - optional boolean.  {{since('2026.12.14-73ab3827', inline=True)}}
        When `true`, a cache miss runs the cache population function on a
        separate task, with a freshly loaded config context, rather than inline
        on the calling task.  Running detached makes the completion of the cache

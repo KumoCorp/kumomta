@@ -67,7 +67,7 @@ static HTTPINJECT_CONCURRENCY: LazyLock<ArcSwap<Semaphore>> =
 declare_metric! {
 /// The number of HTTP injection requests currently being served.
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static HTTPINJECT_IN_FLIGHT: IntGauge("httpinject_requests_in_flight");
 }
 
@@ -76,7 +76,7 @@ declare_metric! {
 /// concurrency limit set by
 /// [kumo.set_httpinject_concurrency_limit](../../kumo/set_httpinject_concurrency_limit.md).
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static HTTPINJECT_REJECTED: IntCounter("httpinject_requests_rejected_total");
 }
 

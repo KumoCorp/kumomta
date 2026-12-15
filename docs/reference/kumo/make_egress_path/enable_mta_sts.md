@@ -39,7 +39,7 @@ the `mx` fields place restrictions on the allowable list of MX hosts.
 The effective value of `enable_tls` depends on the policy `mode`, the value
 configured for this egress path, and the KumoMTA version:
 
-| MTA-STS `mode` | Configured `enable_tls` | Earlier versions | {{since('dev', inline=True)}} |
+| MTA-STS `mode` | Configured `enable_tls` | Earlier versions | {{since('2026.12.14-73ab3827', inline=True)}} |
 | --- | --- | --- | --- |
 | `enforce` | Any value | `Required` | `Required` |
 | `testing` | `Opportunistic` | `OpportunisticInsecure` | `Opportunistic` |
@@ -49,7 +49,7 @@ configured for this egress path, and the KumoMTA version:
 | `testing` | `Disabled` | `OpportunisticInsecure` | `Disabled` |
 | `none` | Any value | The configured value | The configured value |
 
-{{since('dev', indent=True)}}
+{{since('2026.12.14-73ab3827', indent=True)}}
     A policy can only raise the effective `enable_tls`, never lower it. In
     earlier versions a `testing` policy replaced any configured value with the
     weaker `OpportunisticInsecure`, dropping certificate verification and

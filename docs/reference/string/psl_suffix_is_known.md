@@ -4,7 +4,7 @@
 kumo.string.psl_suffix_is_known(STRING)
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Check whether the public suffix is explicitly listed in Mozilla's [Public Suffix
 List](https://publicsuffix.org/).
