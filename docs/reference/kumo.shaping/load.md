@@ -187,7 +187,7 @@ The following fields are possible in an automation rule:
       `site_name` unless the rule was defined in a domain block with
       `mx_rollup=false`. Use `SetProviderConfig` instead to cover every
       `site_name` a `provider` block matches. The rollup for a rule in a
-      `provider` block is {{since('dev', inline=True)}}. Before that a
+      `provider` block is {{since('2026.12.14-73ab3827', inline=True)}}. Before that a
       `provider`-block `SetConfig` behaved like `SetDomainConfig`.
     * `{SetDomainConfig{name="NAME", value="VALUE"}}` - define a configuration
       override that sets `NAME=VALUE`, but with `mx_rollup=false`, even if the
@@ -204,7 +204,7 @@ The following fields are possible in an automation rule:
       provider, are static configuration in the `provider` block definition and
       cannot be set here. Matched outside a `provider` block the action has no
       effect.
-      {{since('dev', inline=True)}}
+      {{since('2026.12.14-73ab3827', inline=True)}}
  * `trigger` - optional. Can be one of:
     * `"Immediate"` - this is the default. The action is taken each time a `regex` matches.
     * `{Threshold="10/hr"}` - defines a threshold; the action won't trigger in this case until 10 events have occurred in the preceding hour.

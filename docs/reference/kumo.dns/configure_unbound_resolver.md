@@ -12,7 +12,7 @@ kumo.dns.configure_unbound_resolver { PARAMS }
 
 !!! warning
     This function is deprecated and will be removed in a future release.
-    Calling it logs an error {{since('dev', inline=True)}}. Use
+    Calling it logs an error {{since('2026.12.14-73ab3827', inline=True)}}. Use
     [kumo.dns.configure_resolver](configure_resolver.md) instead.
     The only reason to consider using the `configure_unbound_resolver`
     was if you required DANE support, but the hickory resolver has

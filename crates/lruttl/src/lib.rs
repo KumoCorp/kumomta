@@ -746,11 +746,16 @@ impl<
         self.inner.allow_stale_reads.load(Ordering::Relaxed)
     }
 
-    /// Sets whether an expired entry may be served while it is refreshed. When
-    /// enabled, a lookup of an expired entry starts a refresh, and every
-    /// lookup made while that refresh runs returns the expired value without
-    /// waiting for it. A failed refresh keeps serving the expired value for
-    /// 60 seconds before the next refresh is attempted.
+    /// Sets whether an expired entry may be served while it is refreshed.
+    /// When enabled:
+    ///
+    /// * The first lookup of an expired entry starts a refresh. Lookups made
+    ///   while that refresh is running return the expired value without
+    ///   waiting for it.
+    /// * A refresh still running after the populate timeout is assumed to be
+    ///   stuck, and the next lookup starts a new refresh.
+    /// * A failed refresh keeps the expired value for 60 seconds before the
+    ///   next refresh is attempted.
     pub fn set_allow_stale_reads(&self, value: bool) {
         self.inner.allow_stale_reads.store(value, Ordering::Relaxed);
     }
@@ -882,11 +887,16 @@ impl<
         item
     }
 
+    /// Returns the current state of the entry for `name`, creating an absent
+    /// entry and starting a new populate when the entry is expired or its
+    /// current populate is stuck past deadline. `held` is the populate whose
+    /// permit the caller holds, if any. That populate is never replaced.
     fn clone_item_state(
         &self,
         name: &K,
         deadline: Instant,
         timeout_duration: Duration,
+        held: Option<&Arc<InFlight<V>>>,
     ) -> (ItemState<V>, Instant) {
         let mut is_new = false;
         let mut entry = self.inner.cache.entry(name.clone()).or_insert_with(|| {
@@ -903,12 +913,27 @@ impl<
         // the new call look stuck to the next caller.
         let now = Instant::now();
         let populate_deadline = now.saturating_add(timeout_duration);
+        let past_deadline = now >= entry.expiration;
+        let is_held =
+            |in_flight: &Arc<InFlight<V>>| held.is_some_and(|held| Arc::ptr_eq(held, in_flight));
         match &entry.value().item {
+            ItemState::Pending(in_flight)
+            | ItemState::Refreshing {
+                pending: in_flight, ..
+            } if past_deadline && !in_flight.sema.is_closed() && is_held(in_flight) => {
+                // The caller holds this populate's permit and is about to run
+                // it, which makes now the start of its deadline. If we treated
+                // it as stuck anyway, the caller would give up its permit and
+                // start a new populate with that same instant as its deadline;
+                // with a zero timeout_duration the new populate would look
+                // stuck again immediately, repeating forever.
+                entry.value_mut().expiration = populate_deadline;
+            }
             ItemState::Pending(in_flight) => {
                 if in_flight.sema.is_closed() {
                     entry.value_mut().item = ItemState::Pending(InFlight::new());
                     entry.value_mut().expiration = populate_deadline;
-                } else if now >= entry.expiration {
+                } else if past_deadline {
                     // Exceeded deadline without closing the semaphore.
                     // Perhaps there is some blocking issue preventing progress?
                     // Force it into an error state to help unclog the rest of
@@ -932,7 +957,7 @@ impl<
                 // A refresh still running past its deadline is replaced.
                 // Otherwise a hung refresh would serve the expired value
                 // indefinitely and never try to refresh it again.
-                let stuck = !pending.sema.is_closed() && now >= entry.expiration;
+                let stuck = !pending.sema.is_closed() && past_deadline;
                 if stuck {
                     tracing::warn!(
                         "{} refresh for {name:?} has not completed within the \
@@ -950,7 +975,7 @@ impl<
                 }
             }
             ItemState::Present(item) => {
-                if now >= entry.expiration {
+                if past_deadline {
                     // Expired; we will need to fetch it
                     let pending = InFlight::new();
                     if self.allow_stale_reads() {
@@ -965,7 +990,7 @@ impl<
                 }
             }
             ItemState::Failed(_) => {
-                if now >= entry.expiration {
+                if past_deadline {
                     // Expired; we will need to fetch it
                     entry.value_mut().item = ItemState::Pending(InFlight::new());
                     entry.value_mut().expiration = populate_deadline;
@@ -999,7 +1024,7 @@ impl<
         // enforced by the timeout_at in wait_in_flight.
         loop {
             let (stale_value, in_flight) =
-                match self.clone_item_state(name, deadline, timeout_duration) {
+                match self.clone_item_state(name, deadline, timeout_duration, None) {
                     (ItemState::Present(item), expiration) => {
                         return Acquisition::Resolved(Ok(ItemLookup {
                             item,
@@ -1047,27 +1072,28 @@ impl<
 
             // While we slept, someone else may have satisfied
             // the lookup; check it
-            let current = match self.clone_item_state(name, deadline, timeout_duration) {
-                (ItemState::Present(item), expiration) => {
-                    return Acquisition::Resolved(Ok(ItemLookup {
-                        item,
-                        expiration,
-                        is_fresh: false,
-                    }));
-                }
-                (ItemState::Failed(error), _) => {
-                    self.inner.hit_counter.inc();
-                    return Acquisition::Resolved(Err(error));
-                }
-                (
-                    ItemState::Refreshing {
-                        stale_value: _,
-                        pending,
-                    },
-                    _,
-                ) => pending,
-                (ItemState::Pending(current), _) => current,
-            };
+            let current =
+                match self.clone_item_state(name, deadline, timeout_duration, Some(&in_flight)) {
+                    (ItemState::Present(item), expiration) => {
+                        return Acquisition::Resolved(Ok(ItemLookup {
+                            item,
+                            expiration,
+                            is_fresh: false,
+                        }));
+                    }
+                    (ItemState::Failed(error), _) => {
+                        self.inner.hit_counter.inc();
+                        return Acquisition::Resolved(Err(error));
+                    }
+                    (
+                        ItemState::Refreshing {
+                            stale_value: _,
+                            pending,
+                        },
+                        _,
+                    ) => pending,
+                    (ItemState::Pending(current), _) => current,
+                };
 
             // The entry may no longer track this in-flight populate: a
             // stuck-entry takeover swaps it for a new one, and this caller
@@ -1209,7 +1235,7 @@ impl<
         let future_result = fut.await.map_err(|err| Arc::new(err.into()));
         populate_timer.observe_duration();
 
-        let is_fresh = future_result.is_ok();
+        let succeeded = future_result.is_ok();
         if future_result.is_err() && stale_value.is_some() {
             self.inner.stale_counter.inc();
         }
@@ -1220,30 +1246,53 @@ impl<
             stale_value.map(|(item, _)| item),
         );
         in_flight.record(outcome.clone());
-
-        // A stuck-entry swap in clone_item_state may have already replaced
-        // this entry with a new populate. If so, this outcome belongs to the
-        // old one and must not overwrite the replacement.
-        if let Some(mut entry) = self.inner.cache.get_mut(name) {
-            let is_current = match &entry.item {
-                ItemState::Pending(current)
-                | ItemState::Refreshing {
-                    pending: current, ..
-                } => Arc::ptr_eq(current, &in_flight),
-                ItemState::Present(_) | ItemState::Failed(_) => false,
-            };
-            if is_current {
-                entry.item = state;
-                entry.expiration = expiration;
-                entry.last_tick = self.inc_tick().into();
-            }
-        }
+        // This store must complete before the deferred close above runs.
+        self.store_settled(name, &in_flight, state, expiration, succeeded);
         self.inner.maybe_evict();
         outcome.map(|(item, expiration)| ItemLookup {
             item,
             expiration,
-            is_fresh,
+            is_fresh: succeeded,
         })
+    }
+
+    /// Writes `state` into the entry for `name`, unless the entry has been
+    /// removed or another populate has already written its result there.
+    /// `succeeded` says whether the populate produced a value. If two
+    /// populates for the same entry both finish, the first call wins and the
+    /// second is a no-op.
+    fn store_settled(
+        &self,
+        name: &K,
+        in_flight: &Arc<InFlight<V>>,
+        state: ItemState<V>,
+        expiration: Instant,
+        succeeded: bool,
+    ) {
+        let Some(mut entry) = self.inner.cache.get_mut(name) else {
+            return;
+        };
+        let store = match &entry.item {
+            // A stuck-entry swap in clone_item_state can leave the entry
+            // tracking a newer populate while this one is still running. A
+            // value this one produced is stored regardless: discarding it
+            // would mean a populate that always outlasts its deadline is
+            // never cached. A failure is left for the newer populate to
+            // settle.
+            ItemState::Pending(current)
+            | ItemState::Refreshing {
+                pending: current, ..
+            } => succeeded || Arc::ptr_eq(current, in_flight),
+            // Another populate already settled the entry, and its result is
+            // kept. Neither result is known to be the better one, and keeping
+            // the first means a settled value never changes under a reader.
+            ItemState::Present(_) | ItemState::Failed(_) => false,
+        };
+        if store {
+            entry.item = state;
+            entry.expiration = expiration;
+            entry.last_tick = self.inc_tick().into();
+        }
     }
 
     /// Decides what a finished populate leaves behind in the cache.
@@ -1367,30 +1416,14 @@ impl<
                     ))),
                 };
                 populate_timer.observe_duration();
+                let succeeded = populate_result.is_ok();
                 let (state, expiration, outcome) =
                     this.settle_populate(&key, populate_result, ttl_func, stale_item);
 
                 // Record the outcome before the semaphore closes: a waiter
                 // unblocked by that close reads it from task_in_flight.
                 task_in_flight.record(outcome);
-
-                // Only store the outcome in the entry if the entry still tracks
-                // this populate. It may have been replaced by a stuck-entry
-                // swap in clone_item_state.
-                if let Some(mut entry) = this.inner.cache.get_mut(&key) {
-                    let is_current = match &entry.item {
-                        ItemState::Pending(current)
-                        | ItemState::Refreshing {
-                            pending: current, ..
-                        } => Arc::ptr_eq(current, &task_in_flight),
-                        ItemState::Present(_) | ItemState::Failed(_) => false,
-                    };
-                    if is_current {
-                        entry.item = state;
-                        entry.expiration = expiration;
-                        entry.last_tick = this.inc_tick().into();
-                    }
-                }
+                this.store_settled(&key, &task_in_flight, state, expiration, succeeded);
                 this.inner.maybe_evict();
             })
             .map_err(|err| {
@@ -1455,6 +1488,7 @@ impl<
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::sync::atomic::AtomicU64;
     use test_log::test; // run with RUST_LOG=lruttl=trace to trace
 
     #[test(tokio::test)]
@@ -2063,6 +2097,218 @@ mod test {
         assert_eq!(cache.get(&key), Some(3));
     }
 
+    /// Returns the value the cache holds for `key`, or `None` while the entry
+    /// is absent, failed, or still being populated.
+    fn settled_value(cache: &LruCacheWithTtl<String, u64>, key: &String) -> Option<u64> {
+        cache
+            .inner
+            .cache
+            .get(key)
+            .and_then(|entry| match &entry.item {
+                ItemState::Present(item) => Some(*item),
+                _ => None,
+            })
+    }
+
+    /// Runs a populate that takes longer than the populate deadline and then
+    /// yields `slow_result`, while a second caller takes the entry over as
+    /// stuck and populates 3. Returns what the cache holds once the slow
+    /// populate has finished with the takeover still running, and again once
+    /// the takeover has finished.
+    async fn slow_populate_taken_over(
+        cache: Arc<LruCacheWithTtl<String, u64>>,
+        slow_result: Result<u64, &'static str>,
+    ) -> (Option<u64>, Option<u64>) {
+        use tokio::sync::Notify;
+
+        cache.set_sema_timeout(Duration::from_millis(50));
+        let key = "k".to_string();
+
+        let slow = {
+            let cache = cache.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        slow_result.map_err(|err| anyhow::anyhow!(err))
+                    })
+                    .await
+            })
+        };
+
+        // Let the populate deadline pass, then start the takeover and hold it
+        // on a gate until the slow populate has finished.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let gate = Arc::new(Notify::new());
+        let takeover_started = Arc::new(AtomicUsize::new(0));
+        let takeover = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let gate = gate.clone();
+            let takeover_started = takeover_started.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                        takeover_started.fetch_add(1, Ordering::SeqCst);
+                        gate.notified().await;
+                        Ok::<_, anyhow::Error>(3u64)
+                    })
+                    .await
+            })
+        };
+        while takeover_started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let _ = slow.await.unwrap();
+        let after_slow = settled_value(&cache, &key);
+
+        gate.notify_one();
+        assert_eq!(takeover.await.unwrap().unwrap().item, 3);
+        (after_slow, settled_value(&cache, &key))
+    }
+
+    /// A populate slower than the populate deadline still gets its value
+    /// cached when another caller has taken the entry over in the meantime.
+    /// Otherwise a populate that is always that slow would never be cached.
+    #[test(tokio::test)]
+    async fn slow_populate_is_cached_despite_takeover() {
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "slow_populate_takeover",
+            16,
+        ));
+        assert_eq!(
+            slow_populate_taken_over(cache, Ok(2)).await,
+            (Some(2), Some(2))
+        );
+    }
+
+    /// Like `slow_populate_is_cached_despite_takeover`, but the slow populate
+    /// refreshes an already-expired entry instead of starting from cold.
+    #[test(tokio::test)]
+    async fn stale_reads_slow_refresh_is_cached_despite_takeover() {
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "stale_slow_refresh_takeover",
+            16,
+        ));
+        cache.set_allow_stale_reads(true);
+        insert_expired(&cache, &"k".to_string(), 1).await;
+        assert_eq!(
+            slow_populate_taken_over(cache, Ok(2)).await,
+            (Some(2), Some(2))
+        );
+    }
+
+    /// Verifies that a failed, taken-over populate does not settle the entry,
+    /// leaving the later value from the populate that took it over intact.
+    #[test(tokio::test)]
+    async fn failed_slow_populate_leaves_entry_to_takeover() {
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "failed_slow_populate_takeover",
+            16,
+        ));
+        assert_eq!(
+            slow_populate_taken_over(cache, Err("backend down")).await,
+            (None, Some(3))
+        );
+    }
+
+    /// Like `failed_slow_populate_leaves_entry_to_takeover`, but the entry
+    /// starts out `Refreshing` instead of `Pending`: stale reads are enabled
+    /// and the failed populate is a refresh of an already-expired entry. The
+    /// failure must not settle the entry back to the stale value, which would
+    /// overwrite the takeover's result.
+    #[test(tokio::test)]
+    async fn stale_reads_failed_slow_refresh_leaves_entry_to_takeover() {
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "stale_failed_slow_refresh_takeover",
+            16,
+        ));
+        cache.set_allow_stale_reads(true);
+        insert_expired(&cache, &"k".to_string(), 1).await;
+        assert_eq!(
+            slow_populate_taken_over(cache, Err("backend down")).await,
+            (None, Some(3))
+        );
+    }
+
+    /// Verifies that a populate's failure does not re-insert its entry after
+    /// the entry was removed from the cache while the populate was still
+    /// running.
+    #[test(tokio::test)]
+    async fn failed_populate_does_not_resurrect_removed_entry() {
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(LruCacheWithTtl::<String, u64>::new(
+            "stale_no_resurrect",
+            16,
+        ));
+        let key = "k".to_string();
+
+        let gate = Arc::new(Notify::new());
+        let populate = {
+            let cache = cache.clone();
+            let key = key.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_try_insert(&key, |_| Duration::from_secs(86400), async move {
+                        gate.notified().await;
+                        anyhow::bail!("backend down")
+                    })
+                    .await
+            })
+        };
+        // Wait until the spawned populate has created the cache entry.
+        while cache.inner.cache.get(&key).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cache.clear();
+        // Let the populate proceed to its failure now that the entry is gone.
+        gate.notify_waiters();
+        assert!(populate.await.unwrap().is_err());
+        assert!(
+            cache.inner.cache.get(&key).is_none(),
+            "a failed populate must not re-add an entry that was removed while it ran"
+        );
+    }
+
+    /// A populate deadline that has already passed when the refresh starts
+    /// must not make the caller treat its own refresh as stuck.
+    #[test(tokio::test)]
+    async fn stale_reads_zero_populate_deadline_still_refreshes() {
+        let cache = LruCacheWithTtl::<String, u64>::new("stale_reads_zero_deadline", 16);
+        cache.set_allow_stale_reads(true);
+        cache.set_sema_timeout(Duration::ZERO);
+        let key = "k".to_string();
+        insert_expired(&cache, &key, 1).await;
+
+        let refreshed = cache
+            .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                Ok::<_, anyhow::Error>(2u64)
+            })
+            .await
+            .unwrap();
+        assert_eq!(refreshed.item, 2);
+    }
+
+    /// The cold-miss form of `stale_reads_zero_populate_deadline_still_refreshes`.
+    #[test(tokio::test)]
+    async fn zero_populate_deadline_still_populates() {
+        let cache = LruCacheWithTtl::<String, u64>::new("zero_deadline", 16);
+        cache.set_sema_timeout(Duration::ZERO);
+        let key = "k".to_string();
+
+        let populated = cache
+            .get_or_try_insert(&key, |_| Duration::from_secs(86400), async {
+                Ok::<_, anyhow::Error>(2u64)
+            })
+            .await
+            .unwrap();
+        assert_eq!(populated.item, 2);
+    }
+
     /// With stale reads allowed, a failed refresh keeps the expired value
     /// instead of caching the failure, and another refresh doesn't start until
     /// the failure backoff elapses.
@@ -2414,6 +2660,89 @@ mod test {
         }
         for task in tasks {
             task.await.unwrap();
+        }
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+    async fn stale_reads_concurrent_refreshes_are_single_flight() {
+        const KEYS: usize = 4;
+        const TASKS: usize = 32;
+        const LOOKUPS: usize = 300;
+
+        let cache = Arc::new(LruCacheWithTtl::<usize, u64>::new(
+            "stale_reads_single_flight",
+            16,
+        ));
+        cache.set_allow_stale_reads(true);
+        let generation: Arc<Vec<AtomicU64>> =
+            Arc::new((0..KEYS).map(|_| AtomicU64::new(0)).collect());
+        let running: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..KEYS).map(|_| AtomicUsize::new(0)).collect());
+
+        let mut tasks = vec![];
+        for task in 0..TASKS {
+            let cache = cache.clone();
+            let generation = generation.clone();
+            let running = running.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut newest_seen = [0u64; KEYS];
+                for i in 0..LOOKUPS {
+                    let key = (task * 7 + i * 13) % KEYS;
+                    let populate = {
+                        let generation = generation.clone();
+                        let running = running.clone();
+                        async move {
+                            assert_eq!(
+                                running[key].fetch_add(1, Ordering::SeqCst),
+                                0,
+                                "two populates ran at once for key {key}"
+                            );
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            let value = generation[key].fetch_add(1, Ordering::SeqCst) + 1;
+                            running[key].fetch_sub(1, Ordering::SeqCst);
+                            Ok::<_, anyhow::Error>(value)
+                        }
+                    };
+                    // Chosen shorter than a lookup takes, to make most
+                    // lookups hit an expired entry.
+                    let ttl = Duration::from_millis(2);
+                    let lookup = if task % 2 == 0 {
+                        cache.get_or_try_insert(&key, move |_| ttl, populate).await
+                    } else {
+                        cache
+                            .get_or_try_insert_detached(
+                                &key,
+                                move |_| ttl,
+                                move || populate,
+                                Duration::from_secs(60),
+                            )
+                            .await
+                    };
+                    match lookup {
+                        Ok(lookup) => {
+                            assert!(
+                                lookup.item >= newest_seen[key],
+                                "task {task} key {key}: saw {} after {}",
+                                lookup.item,
+                                newest_seen[key]
+                            );
+                            newest_seen[key] = lookup.item;
+                        }
+                        Err(err) => panic!("task {task} lookup {i} of key {key}: {err:#}"),
+                    }
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        for key in 0..KEYS {
+            assert!(
+                generation[key].load(Ordering::SeqCst) > 5,
+                "key {key} was refreshed only {} times",
+                generation[key].load(Ordering::SeqCst)
+            );
         }
     }
 

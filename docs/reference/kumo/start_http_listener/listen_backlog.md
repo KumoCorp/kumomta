@@ -1,6 +1,6 @@
 # listen_backlog
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Sets the accept-queue depth requested of the kernel via `listen(2)` for this
 listener. This is the number of fully established connections the kernel will

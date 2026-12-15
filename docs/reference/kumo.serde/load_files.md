@@ -4,7 +4,7 @@
 kumo.serde.load_files { FILENAME, ... }
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Reads and parses a list of files in one call, returning their parsed
 values in the same order as the input list. A file whose name ends in

@@ -9,5 +9,5 @@ concurrency limit set by
 [kumo.set_httpinject_concurrency_limit](../../kumo/set_httpinject_concurrency_limit.md).
 
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 

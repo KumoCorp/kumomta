@@ -57,7 +57,7 @@ declare_metric! {
 /// total number of accept() errors that caused the listener to pause before
 /// retrying, such as file-descriptor exhaustion
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 pub static ACCEPT_ERRORS: PruningCounterRegistry<ServiceKey>("total_accept_errors");
 }
 

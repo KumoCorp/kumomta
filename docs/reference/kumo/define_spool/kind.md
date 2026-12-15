@@ -10,7 +10,7 @@ default. The possible options are:
     The `"LocalDisk"` kind is deprecated and will be removed in a future
     release. Defining a spool with it will log an error. Use `"RocksDB"` instead.
     Earlier versions allowed omitting `kind` and assumed that you meant `LocalDisk`.
-    {{since('dev', inline=True)}}
+    {{since('2026.12.14-73ab3827', inline=True)}}
 
 `"LocalDisk"`'s performance characteristics are strongly coupled with your
 local storage device and filesystem performance.

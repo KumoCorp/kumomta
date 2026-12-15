@@ -443,7 +443,7 @@
   {
     "name": "httpinject_requests_in_flight",
     "help": "The number of HTTP injection requests currently being served.",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Gauge",
     "label_names": [],
     "buckets": [],
@@ -452,7 +452,7 @@
   {
     "name": "httpinject_requests_rejected_total",
     "help": "Total number of HTTP injection requests rejected for exceeding the\nconcurrency limit set by\n[kumo.set_httpinject_concurrency_limit](../../kumo/set_httpinject_concurrency_limit.md).",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Counter",
     "label_names": [],
     "buckets": [],
@@ -641,7 +641,7 @@
   {
     "name": "lruttl_populate_duration",
     "help": "how long, in seconds, the work to populate a lruttl cache entry took,\nfrom starting it until it produced a value or an error. A lookup that\nfinds the entry already being populated waits for this duration before\nit sees a value, and fails once it reaches the populate deadline. A\npopulate that approaches that deadline is the direct cause of a lookup\ntimeout for that cache.",
-    "doc": "{{since('dev')}}\n\nThe `cache_name` label identifies which cache.  See [kumo.set_lruttl_cache_capacity](../../kumo/set_lruttl_cache_capacity.md) for a list of caches.",
+    "doc": "{{since('2026.12.14-73ab3827')}}\n\nThe `cache_name` label identifies which cache.  See [kumo.set_lruttl_cache_capacity](../../kumo/set_lruttl_cache_capacity.md) for a list of caches.",
     "metric_type": "Histogram",
     "label_names": [
       "cache_name"
@@ -1392,7 +1392,7 @@
   {
     "name": "thread_pool_alive_tasks",
     "help": "number of tasks currently alive in a thread pool",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Gauge",
     "label_names": [
       "pool"
@@ -1403,7 +1403,7 @@
   {
     "name": "thread_pool_blocking_queue_depth",
     "help": "number of blocking tasks waiting for a thread in a thread pool's\nblocking pool",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Gauge",
     "label_names": [
       "pool"
@@ -1414,7 +1414,7 @@
   {
     "name": "thread_pool_blocking_threads",
     "help": "number of threads in a thread pool's blocking pool, which runs\nspawn_blocking work and file IO",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Gauge",
     "label_names": [
       "pool"
@@ -1425,7 +1425,7 @@
   {
     "name": "thread_pool_busy_seconds",
     "help": "total time in seconds that a thread pool's workers have spent running\ntasks, summed across its workers. Refreshed once per second by the\nruntime metrics sampler.",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Counter",
     "label_names": [
       "pool"
@@ -1436,7 +1436,7 @@
   {
     "name": "thread_pool_global_queue_depth",
     "help": "number of tasks waiting in a thread pool's global queue for a worker\nto pick them up. A sustained non-zero value means the pool's workers\ncannot keep up with the work scheduled on that pool.",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Gauge",
     "label_names": [
       "pool"
@@ -1447,7 +1447,7 @@
   {
     "name": "thread_pool_idle_blocking_threads",
     "help": "number of idle threads in a thread pool's blocking pool",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Gauge",
     "label_names": [
       "pool"
@@ -1564,7 +1564,7 @@
   {
     "name": "total_accept_errors",
     "help": "total number of accept() errors that caused the listener to pause before\nretrying, such as file-descriptor exhaustion",
-    "doc": "{{since('dev')}}",
+    "doc": "{{since('2026.12.14-73ab3827')}}",
     "metric_type": "Counter",
     "label_names": [
       "service"
