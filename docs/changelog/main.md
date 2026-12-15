@@ -5,7 +5,7 @@
 ## Other Changes and Enhancements
 
 ## Fixes
-
+* Add a connection-level retry that disables TLS and sends cleartext and remove `site_has_broken_tls` as a condition for flagging `has_broken_tls` to prevent the dispatcher from skipping all future TLS checks.
 
 
 
