@@ -193,7 +193,7 @@ pub struct SmtpDispatcher {
     ehlo_name: String,
     tls_info: Option<TlsInformation>,
     tracer: Arc<SmtpClientTracerImpl>,
-    site_has_broken_tls: bool,
+    retry_without_tls: bool,
     terminated_ok: bool,
     attempted_message_send: bool,
     treat_mx_list_as_secure: bool,
@@ -376,7 +376,7 @@ impl SmtpDispatcher {
             tls_info: None,
             source_address: None,
             tracer,
-            site_has_broken_tls: false,
+            retry_without_tls: false,
             terminated_ok: false,
             attempted_message_send: false,
             treat_mx_list_as_secure: proto_config.treat_mx_list_as_secure,
@@ -534,6 +534,8 @@ impl SmtpDispatcher {
             .addresses
             .pop()
             .ok_or_else(|| anyhow::anyhow!("no more addresses to try!"))?;
+
+        let retry_without_tls = std::mem::take(&mut self.retry_without_tls);
 
         let ehlo_name = self.ehlo_name.to_string();
         let mx_host = address.name.to_string();
@@ -716,6 +718,7 @@ impl SmtpDispatcher {
                     helo_verb,
                     has_tls,
                     enable_tls,
+                    retry_without_tls,
                 )
                 .await?
             }
@@ -793,8 +796,9 @@ impl SmtpDispatcher {
         helo_verb: &str,
         has_tls: bool,
         mut enable_tls: Tls,
+        retry_without_tls: bool,
     ) -> anyhow::Result<bool> {
-        let broken_tls = self.has_broken_tls(&dispatcher.name);
+        let broken_tls = retry_without_tls || self.has_broken_tls(&dispatcher.name);
 
         let mut dane_tlsa = vec![];
         let mut mta_sts_eligible = true;
@@ -1035,6 +1039,7 @@ impl SmtpDispatcher {
                         if enable_tls.is_opportunistic()
                             && path_config.opportunistic_tls_reconnect_on_failed_handshake
                         {
+                            self.retry_without_tls = true;
                             self.addresses.push(address.clone());
                             anyhow::bail!(
                                 "TLS handshake failed: {handshake_error}, will \
@@ -1066,9 +1071,10 @@ impl SmtpDispatcher {
                         if enable_tls.is_opportunistic()
                             && path_config.opportunistic_tls_reconnect_on_failed_handshake
                         {
+                            self.retry_without_tls = true;
                             self.addresses.push(address.clone());
                             anyhow::bail!(
-                                "{helo_verb} after STARTLS failed {err:#}, \
+                                "{helo_verb} after STARTTLS failed {err:#}, \
                                 will re-connect in the clear because \
                                 opportunistic_tls_reconnect_on_failed_handshake=true"
                             );
@@ -1108,7 +1114,6 @@ impl SmtpDispatcher {
             None => None,
         };
         if let Some(duration) = duration {
-            self.site_has_broken_tls = true;
             let expiration = kumo_chrono_helper::Instant::now().saturating_add(duration);
             BROKEN_TLS_BY_SITE
                 .insert(site_name.to_string(), (), expiration)
@@ -1117,7 +1122,7 @@ impl SmtpDispatcher {
     }
 
     fn has_broken_tls(&self, site_name: &str) -> bool {
-        self.site_has_broken_tls || BROKEN_TLS_BY_SITE.get(site_name).is_some()
+        BROKEN_TLS_BY_SITE.get(site_name).is_some()
     }
 
     /// Checks whether the shared connection this message would be sent over can
