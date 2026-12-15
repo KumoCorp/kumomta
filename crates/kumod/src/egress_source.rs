@@ -1,6 +1,6 @@
 use crate::http_server::admin_suspend_ready_q_v1::AdminSuspendReadyQEntry;
 use crate::queue::{opt_timeout_at, Queue, QueueConfig, ReadyQueueFull};
-use crate::ready_queue::{ReadyQueueHandle, ReadyQueueManager, ReadyQueueName};
+use crate::ready_queue::{mx_policy, ReadyQueueHandle, ReadyQueueManager, ReadyQueueName};
 use anyhow::Context;
 use config::epoch::ConfigEpoch;
 use config::{CallbackSignature, LuaConfig};
@@ -14,6 +14,7 @@ use kumo_log_types::MaybeProxiedSourceAddress;
 use kumo_prometheus::declare_metric;
 use kumo_server_common::config_handle::ConfigHandle;
 use lruttl::declare_cache;
+use message::message::MxPolicy;
 use message::Message;
 use mlua::prelude::LuaUserData;
 use parking_lot::FairMutex as Mutex;
@@ -946,7 +947,7 @@ impl EgressPoolSourceSelector {
                     )
                     .await
                     {
-                        Ok(site) => {
+                        Ok((site, policy)) => {
                             match site.make_reservation() {
                                 Some(reservation) => {
                                     match get_source_selection_throttle_delay(
@@ -964,6 +965,7 @@ impl EgressPoolSourceSelector {
                                                 )
                                                 .await?;
                                             }
+                                            msg.set_ready_queue_policy(policy);
                                             site.redeem_reservation(
                                                 msg,
                                                 reservation,
@@ -1089,10 +1091,10 @@ async fn resolve_queue(
     egress_pool: &str,
     epoch: ConfigEpoch,
     deadline: Option<Instant>,
-) -> anyhow::Result<ReadyQueueHandle> {
+) -> anyhow::Result<(ReadyQueueHandle, Option<MxPolicy>)> {
     if let Some(ready_name) = &ready_queue_name {
         if let Some(site) = ReadyQueueManager::get_by_ready_queue_name(&ready_name.name) {
-            return Ok(site);
+            return Ok((site, ready_name.name.mx.as_deref().map(mx_policy)));
         }
     }
 

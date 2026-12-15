@@ -130,17 +130,23 @@ fn dane_diagnostics(events: &[TraceSmtpClientV1Event]) -> Vec<String> {
 }
 
 fn tls_authenticated(events: &[TraceSmtpClientV1Event]) -> Option<bool> {
+    tls_handshakes(events).next().map(|(_, verified)| verified)
+}
+
+pub(super) fn tls_handshakes(
+    events: &[TraceSmtpClientV1Event],
+) -> impl Iterator<Item = (&TraceSmtpClientV1Event, bool)> {
     let re = Regex::new(r"authenticated: (true|false)").unwrap();
-    for event in events {
+    events.iter().filter_map(move |event| {
         if let TraceSmtpClientV1Payload::Diagnostic { message, .. } = &event.payload {
             if message.starts_with("TLS handshake ->") {
                 if let Some(caps) = re.captures(message) {
-                    return Some(&caps[1] == "true");
+                    return Some((event, &caps[1] == "true"));
                 }
             }
         }
-    }
-    None
+        None
+    })
 }
 
 async fn run_scenario(scenario: Scenario, expect: ExpectDelivery) -> anyhow::Result<Outcome> {

@@ -30,10 +30,11 @@ The `result` label is one of:
     DNSSEC-validated, so DANE does not apply. A persistently high value here
     with none of the other results can indicate that the resolver is not
     performing DNSSEC validation.
-  * `tempfail`: the TLSA lookup could not be securely resolved (SERVFAIL,
-    timeout, or bogus); delivery is deferred.
+  * `tempfail`: the TLSA or CNAME lookup could not be securely resolved.
+    KumoMTA skips this MX and may still deliver through another MX.
 
-These are counters; reason about them as rates.
+Counts DANE policy evaluations during connection setup and before
+connection reuse. These are counters; reason about them as rates.
 
 **Confirming DANE is working:** with `enable_dane = true`, a healthy
 deployment shows a steady stream of `not_applicable` (most DNSSEC-signed
@@ -49,11 +50,10 @@ message to an address there and confirm that `ok` increments.
 **What to alert on:**
 
   * A sustained or rising rate of `tempfail` is the highest-signal problem:
-    each one is a *deferred delivery* because the TLSA lookup could not be
-    securely resolved. This usually points at resolver or upstream-DNS
-    trouble (SERVFAIL, timeouts, bogus answers), and only rarely at an
-    active downgrade attempt; either way, mail is being delayed, so it is
-    worth paging on.
+    it means KumoMTA cannot determine the TLS policy for some MX hosts,
+    usually because of resolver or upstream DNS trouble (SERVFAIL,
+    timeouts, bogus answers). Check delivery logs for deferrals; the
+    counter measures MX evaluations, not final message outcomes.
   * `ok` pinned at zero while `insecure_chain` is high (with
     `enable_dane = true`) indicates a non-validating resolver, i.e. DANE is
     not engaging at all.

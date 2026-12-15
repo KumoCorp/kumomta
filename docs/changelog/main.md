@@ -6,6 +6,14 @@
 
 ## Fixes
 
+ * For normal MX delivery, KumoMTA uses each message's TLS requirements when
+   opening or reusing a connection. If a shared connection doesn't meet the
+   message's MTA-STS or DANE requirements, KumoMTA can retry the same MX and
+   other eligible MX hosts, including ones already tried for an earlier message.
+   If the message still can't be delivered because of its TLS policy, KumoMTA
+   defers it without counting that failure toward the shared ready queue's
+   backoff threshold.
+
 
 
 

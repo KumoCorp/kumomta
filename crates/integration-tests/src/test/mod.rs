@@ -58,6 +58,7 @@ mod resolve_egress_path;
 mod retry_schedule;
 mod rewrite_server_response;
 mod runtime_and_populate_metrics;
+mod shared_mx_tls;
 mod smtp_auth_login;
 mod source_health;
 mod source_selection_rate;

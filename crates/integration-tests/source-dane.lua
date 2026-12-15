@@ -12,8 +12,10 @@ local kumo = require 'kumo'
 
 local TEST_DIR = os.getenv 'KUMOD_TEST_DIR'
 local SINK_PORT = tonumber(os.getenv 'KUMOD_SMTP_SINK_PORT')
+local ROTATED_TLSA = os.getenv 'KUMOD_DANE_ROTATED_TLSA'
+local SHARED_MX_WITHOUT_TLSA = os.getenv 'KUMOD_DANE_SHARED_MX_WITHOUT_TLSA'
 
-local function configure_resolver()
+local function configure_resolver(tlsa)
   -- When set, the MX host is a CNAME into a separate, unsigned zone (its A
   -- record is therefore insecure), while the MX and TLSA records remain in the
   -- secure dane.example zone. This models RFC 7672 section 2.2.2: DANE must
@@ -36,7 +38,6 @@ $ORIGIN dane.example.
     mx_address_record
   )
 
-  local tlsa = os.getenv 'KUMOD_DANE_TLSA'
   if tlsa then
     zone = zone
       .. string.format('_%d._tcp.mx 3600 IN TLSA %s\n', SINK_PORT, tlsa)
@@ -48,6 +49,17 @@ $ORIGIN dane.example.
       secure = os.getenv 'KUMOD_DANE_SECURE' == 'true',
     },
   }
+
+  if SHARED_MX_WITHOUT_TLSA then
+    assert(not tlsa, 'the shared MX fixture must not publish TLSA records')
+    zones[#zones + 1] = {
+      zone = [[
+$ORIGIN unsigned-mx.example.
+@ 3600 IN MX 10 mx.dane.example.
+]],
+      secure = false,
+    }
+  end
 
   if cname_unsigned then
     zones[#zones + 1] = {
@@ -79,7 +91,7 @@ kumo.on('init', function()
     max_segment_duration = '1s',
   }
 
-  configure_resolver()
+  configure_resolver(os.getenv 'KUMOD_DANE_TLSA')
 
   -- KUMOD_DANE_SKIP_GLOBAL leaves set_dane_enabled off.
   if os.getenv 'KUMOD_DANE_SKIP_GLOBAL' ~= 'true' then
@@ -112,6 +124,14 @@ kumo.on('init', function()
     path = TEST_DIR .. '/meta-spool',
   }
 end)
+
+if ROTATED_TLSA then
+  kumo.on('smtp_server_message_received', function(msg)
+    if msg:recipient().user == 'second' then
+      configure_resolver(ROTATED_TLSA)
+    end
+  end)
+end
 
 kumo.on('get_queue_config', function(domain, _tenant, _campaign)
   -- An explicit egress pool ensures our get_egress_source (and thus
@@ -159,8 +179,13 @@ kumo.on('get_egress_source', function(source_name)
 end)
 
 kumo.on('get_egress_path_config', function(_domain, _source_name, _site_name)
+  local handoff = ROTATED_TLSA or SHARED_MX_WITHOUT_TLSA
   return kumo.make_egress_path {
     enable_dane = true,
+    connection_limit = handoff and 1,
+    idle_timeout = handoff and '1 minute',
+    -- Use the trusted test CA even if a rollover incorrectly falls back to PKIX.
+    tls_prefer_openssl = ROTATED_TLSA and true,
     -- When DANE does not apply (insecure chain), fall back to opportunistic
     -- TLS that tolerates the sink's self-signed certificate.
     enable_tls = 'OpportunisticInsecure',

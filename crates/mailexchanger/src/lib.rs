@@ -69,6 +69,7 @@ pub async fn mta_sts_mode_for_domain(
 /// `kumo.dns.set_dane_enabled`, since the per-egress-path `enable_dane` is not
 /// yet known at resolution time.
 static DANE_ENABLED: AtomicBool = AtomicBool::new(false);
+const DANE_INSECURE_PREFIX: &str = "[dane-insecure]";
 
 /// Enables or disables the TLSA probe. Takes effect only for resolutions
 /// performed after the call: already-cached resolutions keep the site_name
@@ -640,6 +641,12 @@ async fn host_set_publishes_dane(hosts: &[String]) -> bool {
 }
 
 impl MailExchanger {
+    /// Whether this site can include DNSSEC-secure MX selections. This does
+    /// not imply that the connected MX and port have usable TLSA records.
+    pub fn site_may_use_dane(&self) -> bool {
+        !self.is_domain_literal && !self.site_name.starts_with(DANE_INSECURE_PREFIX)
+    }
+
     pub async fn resolve(domain_name: &str) -> anyhow::Result<Arc<Self>> {
         Self::resolve_via(domain_name, None).await
     }
@@ -796,7 +803,7 @@ impl MailExchanger {
 
         let factored = factor_names(&hosts);
         let site_name = if dane_insecure {
-            format!("[dane-insecure]{factored}")
+            format!("{DANE_INSECURE_PREFIX}{factored}")
         } else {
             factored
         };
