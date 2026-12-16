@@ -1588,7 +1588,7 @@ impl Message {
             let conformance = self
                 .with_headers(|parsed| Ok(parsed.headers().header_presence_conformance()))
                 .await?;
-            let rejects = (check - fix) & conformance;
+            let rejects = check.difference(fix) & conformance;
             let needs_fix = fix & conformance;
             if rejects.is_empty() && needs_fix.is_empty() {
                 return Ok(());
