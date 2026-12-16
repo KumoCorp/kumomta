@@ -32,8 +32,7 @@ fn header_block() -> String {
     s
 }
 
-fn message_bytes() -> Vec<u8> {
-    let mut v = header_block().into_bytes();
+fn append_body(mut v: Vec<u8>) -> Vec<u8> {
     v.extend_from_slice(b"--my-boundary\r\n");
     v.extend_from_slice(b"Content-Type: text/plain\r\n\r\n");
     let filler = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. ";
@@ -45,15 +44,33 @@ fn message_bytes() -> Vec<u8> {
     v
 }
 
-fn new_message() -> Message {
+fn message_bytes() -> Vec<u8> {
+    append_body(header_block().into_bytes())
+}
+
+/// Returns workload fixture bytes that already include a MIME-Version header,
+/// unlike `message_bytes()`.
+fn message_bytes_conformant() -> Vec<u8> {
+    let mut header = header_block();
+    // Insert before the blank line (the trailing "\r\n") that ends the block.
+    let blank = header.len() - 2;
+    header.insert_str(blank, "MIME-Version: 1.0\r\n");
+    append_body(header.into_bytes())
+}
+
+fn message_from(bytes: Vec<u8>) -> Message {
     Message::new_dirty(
         SpoolId::new(),
         EnvelopeAddress::parse("sender@example.com").unwrap(),
         vec![EnvelopeAddress::parse("recip@example.com").unwrap()],
         serde_json::json!({}),
-        Arc::new(message_bytes().into_boxed_slice()),
+        Arc::new(bytes.into_boxed_slice()),
     )
     .unwrap()
+}
+
+fn new_message() -> Message {
+    message_from(message_bytes())
 }
 
 fn sign_key() -> DkimPrivateKey {
@@ -71,8 +88,8 @@ fn sign_headers() -> Vec<String> {
     v
 }
 
-fn run_iteration(rt: &tokio::runtime::Runtime, signer: &Signer) {
-    let msg = new_message();
+fn run_iteration(rt: &tokio::runtime::Runtime, signer: &Signer, make: impl Fn() -> Message) {
+    let msg = make();
 
     rt.block_on(async {
         msg.get_first_named_header_value("X-Example-0")
@@ -179,7 +196,14 @@ fn criterion_benchmark(c: &mut Criterion) {
     group.sampling_mode(SamplingMode::Flat);
     group.throughput(Throughput::Bytes(bytes.len() as u64));
     group.bench_function("reception", |b| {
-        b.iter(|| run_iteration(&rt, std::hint::black_box(&signer)))
+        b.iter(|| run_iteration(&rt, std::hint::black_box(&signer), new_message))
+    });
+    group.bench_function("reception_conformant", |b| {
+        b.iter(|| {
+            run_iteration(&rt, std::hint::black_box(&signer), || {
+                message_from(message_bytes_conformant())
+            })
+        })
     });
     group.finish();
 }

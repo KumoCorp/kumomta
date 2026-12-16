@@ -1577,6 +1577,24 @@ impl Message {
         fix: MessageConformance,
         settings: Option<&CheckFixSettings>,
     ) -> anyhow::Result<()> {
+        // When check and fix together only ask about missing Date,
+        // Message-ID, or MIME-Version headers, we can answer from the cached
+        // header parse instead of building the full MIME tree and decoding
+        // every part body.
+        let header_only = MessageConformance::MISSING_DATE_HEADER
+            | MessageConformance::MISSING_MESSAGE_ID_HEADER
+            | MessageConformance::MISSING_MIME_VERSION;
+        if (check | fix).difference(header_only).is_empty() {
+            let conformance = self
+                .with_headers(|parsed| Ok(parsed.headers().header_presence_conformance()))
+                .await?;
+            let rejects = (check - fix) & conformance;
+            let needs_fix = fix & conformance;
+            if rejects.is_empty() && needs_fix.is_empty() {
+                return Ok(());
+            }
+        }
+
         let data = self.data().await?;
         let data_bytes = data.as_ref().as_ref();
         let msg = MimePart::parse(data_bytes)?;
@@ -2981,6 +2999,130 @@ Body\r
 
 "#
         );
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_present_headers_is_noop() {
+        let msg = new_msg_body(
+            "Date: Tue, 1 Jul 2003 10:52:37 +0200\r\n\
+Message-ID: <abc@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Subject: hi\r\n\r\nBody",
+        );
+        // Prime the header cache.
+        msg.get_first_named_header_value("Subject").await.unwrap();
+        let before = data_as_string(&msg);
+        let miss_before = HEADER_PARSE_CACHE_MISS.get();
+
+        msg.check_fix_conformance(
+            MessageConformance::empty(),
+            MessageConformance::MISSING_DATE_HEADER
+                | MessageConformance::MISSING_MESSAGE_ID_HEADER
+                | MessageConformance::MISSING_MIME_VERSION,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The header-presence fast path must not force a second parse.
+        k9::assert_equal!(data_as_string(&msg), before);
+        assert!(msg.msg_and_id.inner.lock().parsed_headers.is_some());
+        k9::assert_equal!(HEADER_PARSE_CACHE_MISS.get() - miss_before, 0);
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_replaces_present_but_malformed_headers() {
+        // header_presence_conformance flags a present-but-unparseable header as
+        // missing. Fixing it must replace that header in place (the full path),
+        // not leave the malformed one first and append a duplicate.
+        let msg = new_msg_body(
+            "Date: bogus\r\n\
+Message-ID: <<a@b.com>>\r\n\
+MIME-Version: 2.0\r\n\
+Subject: hi\r\n\r\nBody",
+        );
+        let all_three = MessageConformance::MISSING_DATE_HEADER
+            | MessageConformance::MISSING_MESSAGE_ID_HEADER
+            | MessageConformance::MISSING_MIME_VERSION;
+
+        msg.check_fix_conformance(MessageConformance::empty(), all_three, None)
+            .await
+            .unwrap();
+
+        // A follow-up check finds nothing left to fix.
+        msg.check_fix_conformance(all_three, MessageConformance::empty(), None)
+            .await
+            .unwrap();
+
+        // Each header occurs exactly once: the malformed value was replaced,
+        // not duplicated.
+        k9::assert_equal!(
+            msg.get_all_named_header_values("Date").await.unwrap().len(),
+            1
+        );
+        k9::assert_equal!(
+            msg.get_all_named_header_values("Message-ID")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        k9::assert_equal!(
+            msg.get_all_named_header_values("MIME-Version")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_fixes_lf_only_message() {
+        // Fixing a missing header on this LF-only message must succeed,
+        // not error.
+        let msg = new_msg_body(
+            "Subject: hi\n\
+Message-ID: <a@b.com>\n\
+MIME-Version: 1.0\n\nBody",
+        );
+        msg.check_fix_conformance(
+            MessageConformance::empty(),
+            MessageConformance::MISSING_DATE_HEADER,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg
+            .get_first_named_header_value("Date")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_blank_line_in_body_is_not_a_splice_target() {
+        // The body here contains a second CRLF blank line between "line1"
+        // and "line2". Fixing a missing Date header must add it to the real
+        // header block, which ends at the first blank line.
+        let msg = new_msg_body(
+            "Subject: hi\n\
+Message-ID: <a@b.com>\n\
+MIME-Version: 1.0\n\nline1\r\n\r\nline2",
+        );
+        msg.check_fix_conformance(
+            MessageConformance::empty(),
+            MessageConformance::MISSING_DATE_HEADER,
+            None,
+        )
+        .await
+        .unwrap();
+        // Date is found by the header parser, which stops at the first
+        // blank line.
+        assert!(msg
+            .get_first_named_header_value("Date")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

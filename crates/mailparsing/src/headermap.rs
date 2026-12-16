@@ -1,6 +1,6 @@
 use crate::{
-    AddressList, AuthenticationResults, Header, MailParsingError, Mailbox, MailboxList, MessageID,
-    MimeParameters, Result, SharedString,
+    AddressList, AuthenticationResults, Header, MailParsingError, Mailbox, MailboxList,
+    MessageConformance, MessageID, MimeParameters, Result, SharedString,
 };
 use bstr::BString;
 use chrono::{FixedOffset, TimeZone};
@@ -141,6 +141,37 @@ impl<'a> HeaderMap<'a> {
     pub fn append_header<V: Into<SharedString<'a>>>(&mut self, name: &str, v: V) {
         self.headers
             .push(Header::new_unstructured(name.to_string(), v));
+    }
+
+    /// Returns the MISSING_DATE_HEADER, MISSING_MESSAGE_ID_HEADER, and
+    /// MISSING_MIME_VERSION bits of `MessageConformance`, computed from this
+    /// header block.
+    pub fn header_presence_conformance(&self) -> MessageConformance {
+        let mut conformance = MessageConformance::empty();
+
+        // `get_first` requires the receiver borrow to equal the map's `'a`
+        // parameter. This method's short `&self` borrow can't satisfy that.
+        let find = |name: &str| {
+            self.headers
+                .iter()
+                .find(|hdr| hdr.get_name().eq_ignore_ascii_case(name.as_bytes()))
+        };
+
+        conformance.set(
+            MessageConformance::MISSING_DATE_HEADER,
+            find("Date").is_none_or(|hdr| hdr.as_date().is_err()),
+        );
+        conformance.set(
+            MessageConformance::MISSING_MESSAGE_ID_HEADER,
+            find("Message-ID").is_none_or(|hdr| hdr.as_message_id().is_err()),
+        );
+        conformance.set(
+            MessageConformance::MISSING_MIME_VERSION,
+            find("MIME-Version")
+                .is_none_or(|hdr| !matches!(hdr.as_unstructured(), Ok(v) if v == "1.0")),
+        );
+
+        conformance
     }
 
     pub fn get_first(&'a self, name: &str) -> Option<&'a Header<'a>> {
