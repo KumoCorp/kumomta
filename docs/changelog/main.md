@@ -11,3 +11,10 @@
    attached to the `google` provider defined in `policy-extras/shaping.toml`.
    **Note**: This will cause rules in the community shaping file to fire that
    did not fire previously.
+
+ * `queue.lua`: queue options such as `max_age` placed in a
+   `[tenant.'name'.campaigns.'campaign']` block were accepted but never
+   applied. Only `overall_max_message_rate` was read from that position.
+   They now apply to that tenant and campaign for every destination domain,
+   taking precedence over the tenant's settings and below any
+   `[queue.'domain'.'tenant']` block. #582

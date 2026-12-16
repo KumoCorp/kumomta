@@ -37,6 +37,11 @@ max_age = '10 hours'
 # via the tenant_header
 require_authz = ["daniel"]
 
+[tenant.'mytenant'.campaigns.'welcome-campaign']
+# options here for tenant=mytenant and campaign='welcome-campaign',
+# whatever the destination domain
+max_age = '30 minutes'
+
 # The default set of parameters
 [queue.default]
 max_age = '24 hours'
@@ -54,6 +59,18 @@ retry_interval = '17 mins'
 [queue.'gmail.com'.'mytenant'.'welcome-campaign']
 # options here for domain=gmail.com, tenant=mytenant, and campaign='welcome-campaign'
 ```
+
+When the same option is set in more than one block, the most specific block
+wins. A `tenant` block applies to every destination domain, a `queue` block
+applies to one domain, and `[queue.'DOMAIN'.'TENANT']` applies to one domain
+for one tenant. From least to most specific:
+
+1. `[queue.default]`
+2. `[queue.'DOMAIN']`
+3. `[tenant.'TENANT']`
+4. `[tenant.'TENANT'.campaigns.'CAMPAIGN']`
+5. `[queue.'DOMAIN'.'TENANT']`
+6. `[queue.'DOMAIN'.'TENANT'.'CAMPAIGN']`
 
 ---
 local queue_module = require 'policy-extras.queue'
@@ -257,6 +274,20 @@ local function load_queue_config(file_names, no_compile)
   return merge_data(data, no_compile)
 end
 
+-- Like utils.merge_into, but copies only the keys that are
+-- kumo.make_queue_config options unless allow_all is set. A nil `src`
+-- is a no-op, since most config blocks are absent for a given queue.
+local function merge_queue_options(src, dest, allow_all)
+  if not src then
+    return
+  end
+  for k, v in pairs(src) do
+    if allow_all or is_queue_config_option(k, v) then
+      dest[k] = v
+    end
+  end
+end
+
 -- Resolve the merged value of the config that matches the provided
 -- domain, tenant and campaign.
 -- If allow_all is true, all fields are merged and returned.
@@ -269,51 +300,32 @@ local function resolve_config(data, domain, tenant, campaign, allow_all)
     refresh_strategy = 'Epoch',
   }
 
-  local default_config = data.queues.default
-  if default_config then
-    for k, v in pairs(default_config) do
-      if allow_all or is_queue_config_option(k, v) then
-        params[k] = v
-      end
-    end
-  end
+  merge_queue_options(data.queues.default, params, allow_all)
 
   local domain_config = data.queues[domain]
-  if domain_config then
-    for k, v in pairs(domain_config) do
-      if allow_all or is_queue_config_option(k, v) then
-        params[k] = v
-      end
-    end
-  end
+  merge_queue_options(domain_config, params, allow_all)
 
   local tenant_definition = data.tenants[tenant]
   if tenant_definition then
-    for k, v in pairs(tenant_definition) do
-      if allow_all or is_queue_config_option(k, v) then
-        params[k] = v
-      end
+    merge_queue_options(tenant_definition, params, allow_all)
+    local campaigns = tenant_definition.campaigns
+    if campaigns then
+      -- A tenant's campaign block applies regardless of destination domain.
+      merge_queue_options(campaigns[campaign], params, allow_all)
     end
   end
 
   if domain_config then
     local tenant_config = domain_config.tenants[tenant]
     if tenant_config then
-      for k, v in pairs(tenant_config) do
-        if allow_all or is_queue_config_option(k, v) then
-          params[k] = v
-        end
-      end
-
-      local campaign = tenant_config.campaigns[campaign]
-
-      if campaign then
-        for k, v in pairs(campaign) do
-          if allow_all or is_queue_config_option(k, v) then
-            params[k] = v
-          end
-        end
-      end
+      -- A domain-scoped tenant block overrides the plain tenant and
+      -- tenant-campaign blocks because it is specific to one domain.
+      merge_queue_options(tenant_config, params, allow_all)
+      merge_queue_options(
+        tenant_config.campaigns[campaign],
+        params,
+        allow_all
+      )
     end
   end
 
@@ -745,6 +757,10 @@ overall_max_message_rate = "100/s"
 
 [tenant.'mytenant'.campaigns.'mycampaign']
 overall_max_message_rate = "50/s"
+max_age = '30 minutes'
+
+[tenant.'mytenant'.campaigns.'campaign']
+egress_pool = 'tenant-campaign-pool'
 
 [queue.'gmail.com'.'mytenant']
 egress_pool = "foo"
@@ -786,6 +802,29 @@ egress_pool = "bar"
   utils.assert_eq(
     resolve_config(data, 'gmail.com', 'mytenant', 'campaign', nil).egress_pool,
     'bar'
+  )
+
+  -- The tenant-campaign block's max_age wins regardless of destination domain.
+  utils.assert_eq(
+    resolve_config(data, 'example.com', 'mytenant', 'mycampaign', nil).max_age,
+    '30 minutes'
+  )
+  utils.assert_eq(
+    resolve_config(data, 'gmail.com', 'mytenant', 'mycampaign', nil).max_age,
+    '30 minutes'
+  )
+  -- A domain-and-tenant-and-campaign match outranks a tenant-campaign match.
+  utils.assert_eq(
+    resolve_config(data, 'example.com', 'mytenant', 'campaign', nil).egress_pool,
+    'tenant-campaign-pool'
+  )
+  utils.assert_eq(
+    resolve_config(data, 'gmail.com', 'mytenant', 'campaign', nil).egress_pool,
+    'bar'
+  )
+  utils.assert_eq(
+    resolve_config(data, 'example.com', 'mytenant', 'other', nil).max_age,
+    '24 hours'
   )
 
   -- A name that is not a QueueConfig field is never an option, whatever
