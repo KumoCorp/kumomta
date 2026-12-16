@@ -7939,6 +7939,7 @@ dependencies = [
  "dir-probe",
  "duration-serde",
  "flume",
+ "futures",
  "jwalk",
  "k9",
  "kumo-chrono-helper",

@@ -6,7 +6,8 @@ use crate::{
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::Utc;
-use flume::Sender;
+use flume::{Receiver, Sender};
+use futures::FutureExt;
 use kumo_chrono_helper::{DateTime, Instant};
 use kumo_prometheus::declare_metric;
 use rocksdb::perf::get_memory_usage_stats;
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Semaphore};
 use tokio::time::{sleep, timeout_at};
 
 mod health;
@@ -91,12 +92,39 @@ pub struct RocksSpoolParams {
     )]
     pub obsolete_files_period: Duration,
 
+    /// Deprecated and ignored. Setting it logs a warning.
     #[serde(default)]
     pub limit_concurrent_stores: Option<usize>,
     #[serde(default)]
     pub limit_concurrent_loads: Option<usize>,
+    /// Deprecated and ignored. Setting it logs a warning.
     #[serde(default)]
     pub limit_concurrent_removes: Option<usize>,
+
+    /// Maximum number of store and remove operations coalesced into one rocksdb
+    /// write. Larger batches amortize the fsync of synced writes across more
+    /// messages, at the cost of more message payloads held in memory and a
+    /// longer single write. A batch never exceeds this many operations
+    /// regardless of how many are queued.
+    #[serde(default = "RocksSpoolParams::default_max_batch_size")]
+    pub max_batch_size: usize,
+
+    /// How long the batch writer waits to accumulate more operations before
+    /// committing a batch, specified as a duration string such as `"10ms"`.
+    /// Zero (the default) doesn't add latency: each batch commits as soon as
+    /// the writer is free, coalescing only what queued while the previous write
+    /// was in flight. A small nonzero value trades up to that much added
+    /// latency for larger batches and a lower fsync rate under steady load.
+    ///
+    /// Must be less than `store_deadline`: a request may sit in the open
+    /// batch for up to this long before the writer even attempts it, so a
+    /// linger at or beyond the deadline would drop every request as a
+    /// backpressure timeout before any write is attempted.
+    #[serde(
+        with = "duration_serde",
+        default = "RocksSpoolParams::default_max_batch_linger"
+    )]
+    pub max_batch_linger: Duration,
 
     /// Upper bound on the wait that `store()` and `remove()` will
     /// tolerate when rocksdb is applying backpressure.  Callers may
@@ -164,6 +192,8 @@ impl Default for RocksSpoolParams {
             limit_concurrent_stores: None,
             limit_concurrent_loads: None,
             limit_concurrent_removes: None,
+            max_batch_size: Self::default_max_batch_size(),
+            max_batch_linger: Self::default_max_batch_linger(),
             store_deadline: Self::default_store_deadline(),
             error_latch_duration: Self::default_error_latch_duration(),
             error_unlatch_duration: Self::default_error_unlatch_duration(),
@@ -179,6 +209,14 @@ impl RocksSpoolParams {
 
     fn default_obsolete_files_period() -> Duration {
         Duration::from_secs(6 * 60 * 60)
+    }
+
+    fn default_max_batch_size() -> usize {
+        1024
+    }
+
+    fn default_max_batch_linger() -> Duration {
+        Duration::ZERO
     }
 
     fn default_store_deadline() -> Duration {
@@ -261,13 +299,12 @@ impl From<LogLevelDef> for LogLevel {
 pub struct RocksSpool {
     db: Arc<DB>,
     runtime: Handle,
-    limit_concurrent_stores: Option<Arc<Semaphore>>,
     limit_concurrent_loads: Option<Arc<Semaphore>>,
-    limit_concurrent_removes: Option<Arc<Semaphore>>,
     /// Error observations and the gate shared by foreground operations
     /// and the monitor.
     health: Arc<Health>,
     store_deadline: Duration,
+    writer_tx: Sender<WriteRequest>,
 }
 
 /// Initial sleep interval for the `store`/`remove` backpressure loop.
@@ -279,145 +316,313 @@ const BACKOFF_INITIAL: Duration = Duration::from_micros(500);
 /// a long wedge.
 const BACKOFF_MAX: Duration = Duration::from_millis(50);
 
-/// Selects the binding deadline for a backpressured write: the caller's
-/// deadline when it falls before the `store_deadline` of the spool, otherwise
-/// the spool deadline. Returns that deadline along with whether it was the
-/// caller's.
-fn select_effective_deadline(
-    caller_deadline: Option<Instant>,
-    spool_deadline: Instant,
-) -> (Instant, bool) {
+/// The binding deadline for a backpressured write: the caller's deadline when
+/// it falls before the spool's `store_deadline`, otherwise the spool deadline.
+/// Kept as a variant, rather than a plain `Instant`, because a timeout is
+/// reported differently depending on which one bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deadline {
+    Caller(Instant),
+    Spool(Instant),
+}
+
+impl Deadline {
+    /// Returns the point past which the operation times out.
+    fn instant(self) -> Instant {
+        match self {
+            Self::Caller(t) | Self::Spool(t) => t,
+        }
+    }
+
+    /// Returns the error to report when this deadline is exceeded:
+    /// `SpoolCallerDeadlineExceeded` for `Caller`, otherwise
+    /// `SpoolBackpressureTimeout`.
+    fn timeout_err(self, store_deadline: Duration) -> anyhow::Error {
+        match self {
+            Self::Caller(_) => SpoolCallerDeadlineExceeded.into(),
+            Self::Spool(_) => SpoolBackpressureTimeout {
+                deadline: store_deadline,
+            }
+            .into(),
+        }
+    }
+}
+
+/// Selects the earlier of `caller_deadline` and `spool_deadline` as the
+/// binding deadline for a backpressured write, returning which one won.
+fn select_deadline(caller_deadline: Option<Instant>, spool_deadline: Instant) -> Deadline {
     match caller_deadline {
-        Some(c) if c < spool_deadline => (c, true),
-        _ => (spool_deadline, false),
+        Some(c) if c < spool_deadline => Deadline::Caller(c),
+        _ => Deadline::Spool(spool_deadline),
+    }
+}
+
+/// Records a backpressure timeout as a non-fatal foreground error. Logs only
+/// on the transition that opens a new incident.
+fn note_backpressure_timeout(health: &Health, path: &Path) {
+    if health.record_foreground_error(false) {
+        tracing::error!(
+            "rocksdb at {}: a write timed out waiting for RocksDB to accept it. \
+             This is the first sign of trouble in a new incident; it does not by \
+             itself mean the spool has stopped accepting writes yet, but the \
+             load-shedding gate will close {:?} from now, at which point ingress \
+             will start rejecting traffic -- this happens even if no further \
+             errors occur. Investigate disk I/O and space on this host, and check \
+             the RocksDB LOG file in the spool directory for background errors.",
+            path.display(),
+            health.latch_duration(),
+        );
+    }
+}
+
+/// The mutation a queued request applies to the shared WriteBatch.
+enum WriteOp {
+    Put { id: SpoolId, data: Arc<Box<[u8]>> },
+    Delete { id: SpoolId },
+}
+
+impl WriteOp {
+    fn apply(&self, batch: &mut WriteBatch) {
+        match self {
+            WriteOp::Put { id, data } => batch.put(id.as_bytes(), &***data),
+            WriteOp::Delete { id } => batch.delete(id.as_bytes()),
+        }
+    }
+}
+
+/// One store or remove operation queued for the batch writer.
+struct WriteRequest {
+    op: WriteOp,
+    force_sync: bool,
+    /// The deadline that binds this operation. See `Deadline`.
+    deadline: Deadline,
+    responder: oneshot::Sender<anyhow::Result<()>>,
+}
+
+impl WriteRequest {
+    /// Delivers the outcome to the waiting caller.
+    fn complete(self, result: anyhow::Result<()>) {
+        let _ = self.responder.send(result);
+    }
+}
+
+/// The task that owns all writing to the rocksdb instance.
+///
+/// Funnelling every store and remove through one writer lets concurrent callers
+/// share a WriteBatch and, with it, one fsync: the cost that dominates a synced
+/// write is amortized across the whole batch instead of being paid once per
+/// message. It also keeps the blocking write, fsync included, on the blocking
+/// pool rather than on an async worker thread.
+struct BatchWriter {
+    db: Arc<DB>,
+    health: Arc<Health>,
+    runtime: Handle,
+    store_deadline: Duration,
+    max_batch_size: usize,
+    max_batch_linger: Duration,
+    rx: Receiver<WriteRequest>,
+}
+
+impl BatchWriter {
+    /// Consumes requests until every sender is gone, committing each
+    /// accumulated burst as one batch.
+    async fn run(self) {
+        loop {
+            let first = match self.rx.recv_async().await {
+                Ok(req) => req,
+                // Every RocksSpool holding the sender has been dropped.
+                Err(_) => return,
+            };
+            let mut batch = Vec::with_capacity(self.max_batch_size.min(1024));
+            batch.push(first);
+            self.fill_batch(&mut batch).await;
+            self.write_batch(batch).await;
+        }
+    }
+
+    /// Grows `batch` up to `max_batch_size`, first with whatever is already
+    /// queued and then, when `max_batch_linger` is nonzero, by waiting that
+    /// long for more to arrive. A zero linger leaves the batch at whatever
+    /// accumulated while the previous write was in flight and doesn't add
+    /// latency.
+    async fn fill_batch(&self, batch: &mut Vec<WriteRequest>) {
+        while batch.len() < self.max_batch_size {
+            match self.rx.try_recv() {
+                Ok(req) => batch.push(req),
+                Err(_) => break,
+            }
+        }
+
+        if self.max_batch_linger.is_zero() || batch.len() >= self.max_batch_size {
+            return;
+        }
+
+        let linger_deadline = Instant::now().saturating_add(self.max_batch_linger);
+        while batch.len() < self.max_batch_size {
+            match timeout_at(linger_deadline.into(), self.rx.recv_async()).await {
+                Ok(Ok(req)) => batch.push(req),
+                // Linger elapsed, or all senders dropped.
+                _ => break,
+            }
+        }
+    }
+
+    /// Commits `batch` as one atomic WriteBatch and completes every request
+    /// in it with that write's outcome. Drops any request whose deadline has
+    /// passed before the attempt, and fails every remaining request once the
+    /// health gate has latched. The write is synced if any request in the
+    /// batch set `force_sync`. Retries until the write succeeds, the gate
+    /// latches, or the remaining requests all time out.
+    async fn write_batch(&self, mut batch: Vec<WriteRequest>) {
+        let mut backoff = BACKOFF_INITIAL;
+        loop {
+            if self.health.is_active() {
+                for req in batch {
+                    req.complete(Err(SpoolUnhealthyError.into()));
+                }
+                return;
+            }
+
+            let now = Instant::now();
+            let mut expired = false;
+            let mut i = 0;
+            while i < batch.len() {
+                if batch[i].deadline.instant() <= now {
+                    expired = true;
+                    let req = batch.swap_remove(i);
+                    let err = req.deadline.timeout_err(self.store_deadline);
+                    req.complete(Err(err));
+                } else {
+                    i += 1;
+                }
+            }
+            if expired {
+                note_backpressure_timeout(&self.health, self.db.path());
+            }
+            if batch.is_empty() {
+                return;
+            }
+
+            let sync = batch.iter().any(|req| req.force_sync);
+            let mut write = WriteBatch::default();
+            for req in &batch {
+                req.op.apply(&mut write);
+            }
+
+            let db = self.db.clone();
+            let spawned = tokio::task::Builder::new()
+                .name("rocksdb batch store")
+                .spawn_blocking_on(
+                    move || {
+                        let mut opts = WriteOptions::default();
+                        opts.set_sync(sync);
+                        opts.set_no_slowdown(true);
+                        db.write_opt(write, &opts)
+                    },
+                    &self.runtime,
+                );
+            let joined = match spawned {
+                Ok(handle) => handle.await,
+                Err(err) => {
+                    for req in batch {
+                        req.complete(Err(anyhow::anyhow!(
+                            "failed to spawn rocksdb write task: {err}"
+                        )));
+                    }
+                    return;
+                }
+            };
+            let write_result = match joined {
+                Ok(result) => result,
+                // A panic inside spawn_blocking skips the catch_unwind around
+                // run() and reaches this arm as a JoinError. A spool panic is
+                // fatal -- graceful shutdown cannot flush through a broken
+                // spool -- so abort immediately.
+                Err(err) if err.is_panic() => {
+                    tracing::error!(
+                        "rocksdb spool write task panicked ({err}); aborting the process"
+                    );
+                    std::process::abort();
+                }
+                // Runtime shutdown can cancel the spawned write before it
+                // runs, the only way a non-panic JoinError reaches this arm.
+                // The write never happened and the spool is intact, so fail the
+                // batch's requests rather than abort.
+                Err(err) => {
+                    for req in batch {
+                        req.complete(Err(anyhow::anyhow!("rocksdb write task cancelled: {err}")));
+                    }
+                    return;
+                }
+            };
+
+            match write_result {
+                Ok(()) => {
+                    for req in batch {
+                        req.complete(Ok(()));
+                    }
+                    return;
+                }
+                // `Incomplete` means rocksdb hit memtable backpressure;
+                // back off and retry rather than failing the batch.
+                Err(err) if err.kind() == ErrorKind::Incomplete => {
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                    // Pull in anything that queued during the backoff so
+                    // it joins this retry instead of waiting behind it.
+                    while batch.len() < self.max_batch_size {
+                        match self.rx.try_recv() {
+                            Ok(req) => batch.push(req),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(err) => {
+                    record_foreground_error(&self.health, self.db.path(), &err);
+                    for req in batch {
+                        req.complete(Err(anyhow::anyhow!("rocksdb batch write failed: {err}")));
+                    }
+                    return;
+                }
+            }
+        }
     }
 }
 
 impl RocksSpool {
-    /// Builds the typed error for a backpressure deadline: the
-    /// caller-provided deadline when `caller_wins` is true, otherwise the
-    /// spool's own `store_deadline`.
-    fn timeout_err(&self, caller_wins: bool) -> anyhow::Error {
-        if caller_wins {
-            SpoolCallerDeadlineExceeded.into()
-        } else {
-            SpoolBackpressureTimeout {
-                deadline: self.store_deadline,
-            }
-            .into()
-        }
-    }
-
-    /// Routes a backpressure timeout to the delayed latch path rather than
-    /// latching now: a load spike can exhaust the deadline on an intact
-    /// database, and the delay waits out that transient before latching. The
-    /// log fires only on the incident-starting transition (bounded to once per
-    /// incident, since a latched gate rejects writes before they reach this
-    /// path), not per timed-out write.
-    fn note_backpressure_timeout(&self) {
-        if self.health.record_foreground_error(false) {
-            tracing::error!(
-                "rocksdb at {}: a write timed out waiting for RocksDB to accept it. \
-                 This is the first sign of trouble in a new incident; it does not by \
-                 itself mean the spool has stopped accepting writes yet, but the \
-                 load-shedding gate will close {:?} from now, at which point ingress \
-                 will start rejecting traffic -- this happens even if no further \
-                 errors occur. Investigate disk I/O and space on this host, and check \
-                 the RocksDB LOG file in the spool directory for background errors.",
-                self.db.path().display(),
-                self.health.latch_duration(),
-            );
-        }
-    }
-
-    /// Acquires a concurrency permit under the effective deadline, or reports
-    /// the timeout as a backpressure incident and returns the typed error.
-    /// Returns `None` when `permits` is `None`.
-    async fn acquire_store_permit(
+    /// Sends `op` to the batch writer and returns the result of the write
+    /// that includes it. Fails immediately if `Health::is_active` reports the
+    /// spool unhealthy. The write is bounded by `caller_deadline` if given,
+    /// otherwise by `store_deadline`.
+    async fn enqueue(
         &self,
-        permits: Option<Arc<Semaphore>>,
-        effective_deadline: Instant,
-        caller_wins: bool,
-    ) -> anyhow::Result<Option<OwnedSemaphorePermit>> {
-        let Some(s) = permits else {
-            return Ok(None);
-        };
-        match timeout_at(effective_deadline.into(), s.acquire_owned()).await {
-            Ok(r) => Ok(Some(r?)),
-            Err(_) => {
-                self.note_backpressure_timeout();
-                Err(self.timeout_err(caller_wins))
-            }
-        }
-    }
-
-    /// Writes a RocksDB batch, retrying with exponential backoff until the
-    /// write succeeds, the effective deadline is reached, the load-shedding
-    /// gate latches, or RocksDB returns a non-`Incomplete` error. The write is
-    /// atomic, cancellable, and doesn't hold a blocking-pool worker while it
-    /// waits.
-    async fn write_with_backpressure(
-        &self,
-        opts: WriteOptions,
+        op: WriteOp,
+        force_sync: bool,
         caller_deadline: Option<Instant>,
-        permits: Option<Arc<Semaphore>>,
-        apply: impl Fn(&mut WriteBatch),
     ) -> anyhow::Result<()> {
-        // Gate at the top so that the load-shedding mirror affects
-        // every store, not just those that happen to hit backpressure.
-        // A relaxed atomic load is essentially free compared to the
-        // rocksdb FFI write below; this preserves the healthy hot
-        // path's latency profile while giving the gate consistent
-        // semantics across the in-flight call sites that aren't
-        // covered by the per-connection ingress checks (notably,
-        // already-established SMTP connections doing new
-        // transactions).
+        // `Health::is_active` is a relaxed atomic load, cheap enough to check
+        // on every call.
         if self.health.is_active() {
             return Err(SpoolUnhealthyError.into());
         }
 
-        let mut batch = WriteBatch::default();
-        apply(&mut batch);
-        match self.db.write_opt(batch, &opts) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == ErrorKind::Incomplete => {}
-            Err(err) => {
-                record_foreground_error(&self.health, self.db.path(), &err);
-                return Err(err.into());
-            }
-        }
-
         let spool_deadline = Instant::now().saturating_add(self.store_deadline);
-        let (effective_deadline, caller_wins) =
-            select_effective_deadline(caller_deadline, spool_deadline);
+        let deadline = select_deadline(caller_deadline, spool_deadline);
 
-        let _permit = self
-            .acquire_store_permit(permits, effective_deadline, caller_wins)
-            .await?;
+        let (responder, response) = oneshot::channel();
+        let request = WriteRequest {
+            op,
+            force_sync,
+            deadline,
+            responder,
+        };
+        self.writer_tx
+            .send(request)
+            .map_err(|_| anyhow::anyhow!("rocksdb spool batch writer is not running"))?;
 
-        let mut backoff = BACKOFF_INITIAL;
-        loop {
-            if self.health.is_active() {
-                return Err(SpoolUnhealthyError.into());
-            }
-            if Instant::now() >= effective_deadline {
-                self.note_backpressure_timeout();
-                return Err(self.timeout_err(caller_wins));
-            }
-            sleep(backoff).await;
-            backoff = (backoff * 2).min(BACKOFF_MAX);
-
-            let mut batch = WriteBatch::default();
-            apply(&mut batch);
-            match self.db.write_opt(batch, &opts) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == ErrorKind::Incomplete => continue,
-                Err(err) => {
-                    record_foreground_error(&self.health, self.db.path(), &err);
-                    return Err(err.into());
-                }
-            }
-        }
+        response
+            .await
+            .map_err(|_| anyhow::anyhow!("rocksdb spool batch writer dropped the request"))?
     }
 
     pub fn new(
@@ -439,6 +644,11 @@ impl RocksSpool {
             allow_unlatch: p.allow_error_unlatch,
         };
         policy.validate()?;
+        anyhow::ensure!(p.max_batch_size >= 1, "max_batch_size must be at least 1");
+        anyhow::ensure!(
+            p.max_batch_linger < p.store_deadline,
+            "max_batch_linger must be less than store_deadline"
+        );
         if let Some(i) = p.increase_parallelism {
             opts.increase_parallelism(i);
         }
@@ -470,14 +680,21 @@ impl RocksSpool {
         opts.set_log_file_time_to_roll(p.log_file_time_to_roll.as_secs() as usize);
         opts.set_delete_obsolete_files_period_micros(p.obsolete_files_period.as_micros() as u64);
 
-        let limit_concurrent_stores = p
-            .limit_concurrent_stores
-            .map(|n| Arc::new(Semaphore::new(n)));
+        if p.limit_concurrent_stores.is_some() || p.limit_concurrent_removes.is_some() {
+            tracing::warn!(
+                "rocksdb spool at {}: limit_concurrent_stores and \
+                 limit_concurrent_removes are deprecated and no longer have any \
+                 effect. Stores and removes are now coalesced through a single \
+                 batch writer, which uses one blocking task regardless of load, \
+                 so there is no per-operation blocking-task pool to bound. \
+                 Remove them from your configuration; see max_batch_size to tune \
+                 batching.",
+                path.display(),
+            );
+        }
+
         let limit_concurrent_loads = p
             .limit_concurrent_loads
-            .map(|n| Arc::new(Semaphore::new(n)));
-        let limit_concurrent_removes = p
-            .limit_concurrent_removes
             .map(|n| Arc::new(Semaphore::new(n)));
 
         // Ensure the directory exists so we can probe it before opening.
@@ -516,14 +733,43 @@ impl RocksSpool {
             format!("{}", path.display()),
         ));
 
+        let (writer_tx, writer_rx) = flume::unbounded();
+        let writer = BatchWriter {
+            db: db.clone(),
+            health: health.clone(),
+            runtime: runtime.clone(),
+            store_deadline,
+            max_batch_size: p.max_batch_size,
+            max_batch_linger: p.max_batch_linger,
+            rx: writer_rx,
+        };
+        // This writer is the only task draining the queue. tokio would drop it
+        // on panic and keep the worker running, leaving the queue undrained, so
+        // wrap run() to catch a panic and turn it into a process abort.
+        runtime.spawn(async move {
+            if std::panic::AssertUnwindSafe(writer.run())
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                // The spool can no longer flush pending payloads once this
+                // panics, and graceful shutdown would otherwise wait on it;
+                // abort immediately instead.
+                tracing::error!(
+                    "rocksdb spool batch writer panicked; aborting the process because \
+                     accepted mail can no longer be spooled"
+                );
+                std::process::abort();
+            }
+        });
+
         Ok(Self {
             db,
             runtime,
-            limit_concurrent_stores,
             limit_concurrent_loads,
-            limit_concurrent_removes,
             health,
             store_deadline,
+            writer_tx,
         })
     }
 }
@@ -572,27 +818,12 @@ impl Spool for RocksSpool {
         force_sync: bool,
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
-        let mut opts = WriteOptions::default();
-        opts.set_sync(force_sync);
-        opts.set_no_slowdown(true);
-
-        self.write_with_backpressure(
-            opts,
-            deadline,
-            self.limit_concurrent_stores.clone(),
-            |batch| batch.put(id.as_bytes(), &*data),
-        )
-        .await
+        self.enqueue(WriteOp::Put { id, data }, force_sync, deadline)
+            .await
     }
 
     async fn remove(&self, id: SpoolId) -> anyhow::Result<()> {
-        let mut opts = WriteOptions::default();
-        opts.set_no_slowdown(true);
-
-        self.write_with_backpressure(opts, None, self.limit_concurrent_removes.clone(), |batch| {
-            batch.delete(id.as_bytes())
-        })
-        .await
+        self.enqueue(WriteOp::Delete { id }, false, None).await
     }
 
     async fn cleanup(&self) -> anyhow::Result<()> {
@@ -737,27 +968,23 @@ mod test {
     }
     use k9::assert_equal;
 
-    /// The caller's deadline binds only when it is sooner than the spool's own
-    /// `store_deadline`. The returned flag indicates whether the caller's
-    /// deadline was selected.
+    /// The caller's deadline binds only when it is sooner than the spool's
+    /// `store_deadline`; otherwise the spool deadline binds.
     #[test]
-    fn effective_deadline_prefers_the_sooner_caller_deadline() {
+    fn deadline_prefers_the_sooner_caller_deadline() {
         let base = Instant::now();
         let spool = after(base, Duration::from_secs(10));
 
         let sooner = after(base, Duration::from_secs(1));
         assert_equal!(
-            select_effective_deadline(Some(sooner), spool),
-            (sooner, true)
+            select_deadline(Some(sooner), spool),
+            Deadline::Caller(sooner)
         );
 
         let later = after(base, Duration::from_secs(20));
-        assert_equal!(
-            select_effective_deadline(Some(later), spool),
-            (spool, false)
-        );
+        assert_equal!(select_deadline(Some(later), spool), Deadline::Spool(spool));
 
-        assert_equal!(select_effective_deadline(None, spool), (spool, false));
+        assert_equal!(select_deadline(None, spool), Deadline::Spool(spool));
     }
 
     #[tokio::test]
@@ -851,6 +1078,54 @@ mod test {
             }
 
             assert_eq!(unexpected.len(), 0);
+        }
+
+        Ok(())
+    }
+
+    /// Drives many synced stores concurrently through the batch writer, which
+    /// must coalesce and commit them all. Exercises the force_sync path and
+    /// the fan-out of one batch result to every waiting caller.
+    #[tokio::test]
+    async fn rocks_spool_batched_concurrent_stores() -> anyhow::Result<()> {
+        let location = tempfile::tempdir()?;
+        let params = RocksSpoolParams {
+            max_batch_linger: Duration::from_millis(20),
+            max_batch_size: 1024,
+            ..Default::default()
+        };
+        let spool = Arc::new(RocksSpool::new(
+            location.path(),
+            false,
+            Some(params),
+            Handle::current(),
+        )?);
+
+        let mut tasks = vec![];
+        for i in 0..500 {
+            let spool = spool.clone();
+            tasks.push(tokio::spawn(async move {
+                let id = SpoolId::new();
+                spool
+                    .store(
+                        id,
+                        Arc::new(format!("msg {i}").as_bytes().to_vec().into_boxed_slice()),
+                        true,
+                        None,
+                    )
+                    .await
+                    .map(|_| id)
+            }));
+        }
+
+        let mut ids = vec![];
+        for task in tasks {
+            ids.push(task.await??);
+        }
+        assert_equal!(ids.len(), 500);
+
+        for id in ids {
+            spool.load(id).await?;
         }
 
         Ok(())

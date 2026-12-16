@@ -256,46 +256,58 @@ files.  Specified as a duration string (e.g. `"6 hours"`).
 Defaults to 6 hours.  Smaller values reclaim disk space sooner at
 the cost of additional periodic scanning work.
 
+## max_batch_size
+
+{{since('dev')}}
+
+Maximum number of store and remove operations that one
+background writer coalesces into one RocksDB write.  All writing to
+the database funnels through that writer, which groups whatever
+operations are queued when it starts a write into one RocksDB batch and,
+for synced writes, one fsync -- the fsync cost is amortized across the
+whole batch instead of paid once per message.  Defaults to 1024.
+
+A batch never exceeds this many operations regardless of how many
+are queued.  See [max_batch_linger](#max_batch_linger) for how long
+the writer waits to grow a batch.
+
+## max_batch_linger
+
+{{since('dev')}}
+
+How long the background writer waits to accumulate more operations
+before committing a batch.  Specified as a duration string (e.g.
+`"10ms"`).  Defaults to `"0s"`.
+
+The default is zero because callers that set `force_sync` are typically
+gating an SMTP accept on durability, and this option must never add latency
+to that path without the operator asking for it.
+
+A small nonzero value deliberately holds the batch open to gather
+more operations, trading up to that much added latency per write
+for larger batches and a lower fsync rate.  This is most useful
+when `force_sync` is enabled and the fsync rate, rather than
+latency, is the constraint.
+
+Must be less than [store_deadline](#store_deadline), because the linger adds
+to the same clock: a request can wait in the open batch for up to this long
+before the writer attempts it, and that wait counts against `store_deadline`.
+A linger at or beyond the deadline would make every request exceed it before
+the writer ever attempts the write.
+
 ## limit_concurrent_stores
 
 {{since('2025.03.19-1d3f1f67')}}
 
-When saving to RocksDB, KumoMTA first attempts the write with
-RocksDB's `no_slowdown` flag set.  If memtable backpressure causes
-RocksDB to reject the immediate attempt, KumoMTA polls with a
-short backoff until the write is accepted or the deadline expires
-(see [store_deadline](#store_deadline)).
+!!! warning
+    This option is deprecated and ignored. Setting it logs a warning and has no
+    effect. Remove it from your configuration.
+    {{since('dev', inline=True)}}
 
-This option caps the number of concurrent store calls that are
-allowed to hold a backpressure-retry slot at the same time.  In a
-healthy spool no slot is held -- the first attempt succeeds
-immediately.  Under backpressure, the cap prevents an unbounded
-number of in-flight retrying tasks from amplifying contention on
-the memtable lock.
-
-You should experiment to find which setting works best for your
-workload, but the recommended starting point is shown below:
-
-```lua
-kumo.on('init', function()
-  local params = {
-    -- Use double the number of cores
-    limit_concurrent_stores = kumo.available_parallelism() * 2,
-  }
-  kumo.define_spool {
-    name = 'data',
-    path = '/var/spool/kumo/data',
-    kind = 'RocksDB',
-    rocks_params = params,
-  }
-  kumo.define_spool {
-    name = 'meta',
-    path = '/var/spool/kumo/meta',
-    kind = 'RocksDB',
-    rocks_params = params,
-  }
-end)
-```
+It originally bounded how many blocking tasks could sit parked waiting on
+RocksDB during a store. One background writer now performs every store, one
+blocking write at a time, leaving nothing for the option to bound. See
+[max_batch_size](#max_batch_size) to tune how many operations share a write.
 
 ## limit_concurrent_loads
 
@@ -344,42 +356,14 @@ end)
 
 {{since('2025.03.19-1d3f1f67')}}
 
-When deleting from RocksDB, KumoMTA first attempts the delete with
-RocksDB's `no_slowdown` flag set.  If memtable backpressure causes
-RocksDB to reject the immediate attempt, KumoMTA polls with a
-short backoff until the delete is accepted or the deadline expires
-(see [store_deadline](#store_deadline)).
+!!! warning
+    This option is deprecated and ignored. Setting it logs a warning and has no
+    effect. Remove it from your configuration.
+    {{since('dev', inline=True)}}
 
-This option caps the number of concurrent remove calls that are
-allowed to hold a backpressure-retry slot at the same time.  In a
-healthy spool no slot is held -- the first attempt succeeds
-immediately.  Under backpressure, the cap prevents an unbounded
-number of in-flight retrying tasks from amplifying contention on
-the memtable lock.
-
-You should experiment to find which setting works best for your
-workload, but the recommended starting point is shown below.
-
-```lua
-kumo.on('init', function()
-  local params = {
-    -- Use double the number of cores
-    limit_concurrent_removes = kumo.available_parallelism() * 2,
-  }
-  kumo.define_spool {
-    name = 'data',
-    path = '/var/spool/kumo/data',
-    kind = 'RocksDB',
-    rocks_params = params,
-  }
-  kumo.define_spool {
-    name = 'meta',
-    path = '/var/spool/kumo/meta',
-    kind = 'RocksDB',
-    rocks_params = params,
-  }
-end)
-```
+Removes share the same single background writer as stores, leaving nothing
+for this option to bound. See [max_batch_size](#max_batch_size) to tune how
+many operations share a write.
 
 ## store_deadline
 
