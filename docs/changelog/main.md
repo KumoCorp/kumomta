@@ -14,6 +14,15 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * Outbound SMTP connections that use OpenSSL, either through
+   [tls_prefer_openssl](../reference/kumo/make_egress_path/tls_prefer_openssl.md)
+   or because the destination publishes DANE TLSA records, now share a cached
+   TLS context. Previously a new context was built for every connection, which
+   loaded the system certificate store each time. The cache is named
+   `openssl_connector` and its capacity can be tuned with
+   [kumo.set_lruttl_cache_capacity](../reference/kumo/set_lruttl_cache_capacity.md).
+   Thanks to @bjarn! #726
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
