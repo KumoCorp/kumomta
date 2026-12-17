@@ -38,3 +38,8 @@
    often than in affected releases, and rules whose period is longer will
    trigger more often. This behavior was a regression introduced in
    `2025.05.06-b29689af`.
+
+ * A reply from the remote SMTP server that was not valid UTF-8 was logged
+   as an internal `400` and retried, regardless of its actual reply code. The
+   code is now kept, and invalid bytes in the text are replaced. Thanks to
+   @bjarn! #739
