@@ -2,6 +2,12 @@
 
 ## Breaking Changes
 
+ * Take care to review your shaping automation rules when you upgrade.
+   This release corrects some issues in a couple of areas that affect
+   how often and which rules trigger.  Those changes are positive,
+   but you should satisfy yourself that your rules now match as you
+   expect.
+
 ## Other Changes and Enhancements
 
  * New
@@ -22,3 +28,13 @@
    They now apply to that tenant and campaign for every destination domain,
    taking precedence over the tenant's settings and below any
    `[queue.'domain'.'tenant']` block. #582
+
+ * tsa-daemon: automation rules with a `Threshold` trigger counted matches over
+   the rule's `duration` instead of the period given in the threshold. A rule
+   with `{ Threshold = "3/1m" }` and `duration = "1h"` triggered after 3 matches
+   spread across an hour. The threshold period is now the counting window, and
+   `duration` controls only how long the action applies once triggered. Rules
+   whose threshold period is shorter than their `duration` will now trigger less
+   often than in affected releases, and rules whose period is longer will
+   trigger more often. This behavior was a regression introduced in
+   `2025.05.06-b29689af`.
