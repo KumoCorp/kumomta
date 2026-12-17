@@ -14,6 +14,12 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * New [spool_in_strategy](../reference/kumo/make_queue_config/spool_in_strategy.md)
+   option for `kumo.make_queue_config`. Set it to `"RetrySchedule"` to have
+   deferred messages continue with their retry schedule when kumod is
+   restarted, instead of retrying all of them immediately. Thanks to @bjarn!
+   #738
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
