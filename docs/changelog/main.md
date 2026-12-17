@@ -8,6 +8,12 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * Decoding unstructured header values, such as `Subject`, is roughly 6x
+   faster. This benefits
+   [msg:get_all_headers](../reference/message/get_all_headers.md) and every
+   log record that includes message headers.
+   Thanks to @bjarn! #730
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
