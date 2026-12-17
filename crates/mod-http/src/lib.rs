@@ -6,6 +6,7 @@ use mlua::{Lua, LuaSerdeExt, MetaMethod, UserDataMethods, Value};
 use reqwest::header::HeaderMap;
 use reqwest::{Body, Client, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -426,6 +427,15 @@ impl LuaUserData for HeaderMapWrapper {
     }
 }
 
+/// With these settings, reading fails about 2 minutes after the peer
+/// disappears.
+fn websocket_keepalive() -> TcpKeepalive {
+    TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6)
+}
+
 #[derive(Clone)]
 struct WebSocketStream {
     stream: Arc<
@@ -440,24 +450,24 @@ struct WebSocketStream {
 impl LuaUserData for WebSocketStream {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_async_method("recv", |lua, this, ()| async move {
-            let maybe_msg = {
-                let mut stream = this.stream.lock().await;
-                stream.next().await
-            };
-            let msg = match maybe_msg {
-                Some(msg) => msg.map_err(any_err)?,
-                None => return Ok(None),
-            };
-            Ok(match msg {
-                Message::Text(s) => Some(lua.create_string(&s)?),
-                Message::Close(_close_frame) => {
-                    return Ok(None);
-                }
-                Message::Pong(s) | Message::Binary(s) => Some(lua.create_string(&s)?),
-                Message::Ping(_) | Message::Frame(_) => {
-                    unreachable!()
-                }
-            })
+            loop {
+                let maybe_msg = {
+                    let mut stream = this.stream.lock().await;
+                    stream.next().await
+                };
+                let msg = match maybe_msg {
+                    Some(msg) => msg.map_err(any_err)?,
+                    None => return Ok(None),
+                };
+                return Ok(match msg {
+                    Message::Text(s) => Some(lua.create_string(&s)?),
+                    Message::Close(_close_frame) => None,
+                    Message::Pong(s) | Message::Binary(s) => Some(lua.create_string(&s)?),
+                    // The pong is sent by the next read from the stream
+                    Message::Ping(_) => continue,
+                    Message::Frame(_) => unreachable!(),
+                });
+            }
         });
 
         methods.add_async_method("recv_batch", |lua, this, duration| async move {
@@ -497,9 +507,8 @@ impl LuaUserData for WebSocketStream {
                         break;
                     }
                     Message::Pong(s) | Message::Binary(s) => messages.push(lua.create_string(&s)?),
-                    Message::Ping(_) | Message::Frame(_) => {
-                        unreachable!()
-                    }
+                    Message::Ping(_) => {}
+                    Message::Frame(_) => unreachable!(),
                 }
             }
 
@@ -559,6 +568,11 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             let (stream, response) = tokio_tungstenite::connect_async(url)
                 .await
                 .map_err(any_err)?;
+
+            SockRef::from(stream.get_ref().get_ref())
+                .set_tcp_keepalive(&websocket_keepalive())
+                .map_err(any_err)?;
+
             let stream = WebSocketStream {
                 stream: Arc::new(TokioMutex::new(stream)),
             };
@@ -585,6 +599,8 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
+    use tokio::net::{TcpListener, TcpStream};
 
     fn headers_with_duplicate_set_cookie() -> HeaderMapWrapper {
         let mut headers = HeaderMap::new();
@@ -640,5 +656,65 @@ mod tests {
 
         let cookie: String = lua.load(r#"return headers['set-cookie']"#).eval().unwrap();
         k9::assert_equal!(cookie, "a=1");
+    }
+
+    async fn serve_ping(
+        listener: TcpListener,
+    ) -> (Vec<u8>, tokio_tungstenite::WebSocketStream<TcpStream>) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = tokio_tungstenite::accept_async(socket).await.unwrap();
+        for msg in [
+            Message::text("one"),
+            Message::Ping("are you there?".into()),
+            Message::text("two"),
+        ] {
+            stream.send(msg).await.unwrap();
+        }
+        match stream.next().await.unwrap().unwrap() {
+            Message::Pong(payload) => (payload.to_vec(), stream),
+            msg => panic!("expected a pong, got {msg:?}"),
+        }
+    }
+
+    async fn connect_and_eval(script: &str) -> (Vec<String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve_ping(listener));
+
+        let lua = Lua::new();
+        register(&lua).unwrap();
+        lua.globals().set("url", url).unwrap();
+        let kumo: mlua::Table = lua.load("return require 'kumo'").eval().unwrap();
+        lua.globals().set("kumo", kumo).unwrap();
+
+        let messages = lua.load(script).eval_async().await.unwrap();
+        let (pong, _stream) = server.await.unwrap();
+        (messages, pong)
+    }
+
+    #[tokio::test]
+    async fn websocket_recv_replies_to_ping() {
+        let (messages, pong) = connect_and_eval(
+            r#"
+            local stream = kumo.http.connect_websocket(url)
+            return { stream:recv(), stream:recv() }
+            "#,
+        )
+        .await;
+        k9::assert_equal!(messages, vec!["one".to_string(), "two".to_string()]);
+        k9::assert_equal!(pong, b"are you there?");
+    }
+
+    #[tokio::test]
+    async fn websocket_recv_batch_replies_to_ping() {
+        let (messages, pong) = connect_and_eval(
+            r#"
+            local stream = kumo.http.connect_websocket(url)
+            return stream:recv_batch '500ms'
+            "#,
+        )
+        .await;
+        k9::assert_equal!(messages, vec!["one".to_string(), "two".to_string()]);
+        k9::assert_equal!(pong, b"are you there?");
     }
 }
