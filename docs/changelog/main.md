@@ -22,3 +22,9 @@
    They now apply to that tenant and campaign for every destination domain,
    taking precedence over the tenant's settings and below any
    `[queue.'domain'.'tenant']` block. #582
+
+ * tsa-daemon: `trigger = {Threshold="N/period"}` counted events over the
+   `duration` of the rule rather than over `period`. **Note**: automation
+   rules, including those in the community shaping file, where the two differ
+   will now trigger more or less often than they did previously.
+   Thanks to @bjarn! #736

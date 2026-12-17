@@ -146,7 +146,7 @@ impl EventKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct EventData {
-    /// Used to determine how to prune
+    /// The threshold period, in seconds. Also used to determine how to prune
     duration: i64,
     series: Vec<UnixTimeStamp>,
 }
@@ -333,16 +333,19 @@ struct SerializableState {
 
 impl TsaState {
     /// Record the current event and return the total number
-    /// of records in the time period defined by the rule
-    pub fn record_event(&self, scope: &EventKey, rule: &Rule, record: &JsonLogRecord) -> u64 {
+    /// of records in the preceding `period` seconds
+    pub fn record_event(&self, scope: &EventKey, period: u64, record: &JsonLogRecord) -> u64 {
+        let duration = period as i64;
         let mut series = self
             .event_history
             .entry(scope.clone())
             .or_insert_with(|| EventData {
-                duration: rule.duration.as_secs() as i64,
+                duration,
                 series: vec![],
             });
 
+        // State saved by older versions holds the duration of the rule here
+        series.duration = duration;
         series.insert_and_count(record) as u64
     }
 
@@ -1298,6 +1301,57 @@ connection_limit = 3
             tls_peer_subject_name: None,
             provider_name: None,
             session_id: None,
+        }
+    }
+
+    fn record_events(state: &TsaState, key: &EventKey, period: u64, ages: &[i64]) -> Vec<u64> {
+        let now = DateTime::now();
+        ages.iter()
+            .map(|&age| {
+                let timestamp = now
+                    .checked_sub_signed(chrono::Duration::try_seconds(age).unwrap())
+                    .unwrap();
+                state.record_event(key, period, &make_record_at(timestamp, "user@example.com"))
+            })
+            .collect()
+    }
+
+    fn make_event_key() -> EventKey {
+        EventKey::from_matched_and_record(
+            &make_matched(make_rule(), MatchScope::Domain),
+            &make_record_at(DateTime::now(), "user@example.com"),
+        )
+    }
+
+    #[test]
+    fn threshold_counts_events_in_period() {
+        let key = make_event_key();
+
+        assert_eq!(
+            record_events(&TsaState::default(), &key, 60, &[300, 150, 0]),
+            vec![0, 0, 1]
+        );
+        assert_eq!(
+            record_events(&TsaState::default(), &key, 3600, &[4000, 300, 150, 0]),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn threshold_period_replaces_loaded_duration() {
+        let key = make_event_key();
+        let now_ts = to_unix_ts(&DateTime::now());
+
+        for (duration, period, expected) in [(3600, 60, 1), (60, 3600, 3)] {
+            let state = TsaState::default();
+            state.event_history.insert(
+                key.clone(),
+                EventData {
+                    duration,
+                    series: vec![now_ts - 300, now_ts - 150],
+                },
+            );
+            assert_eq!(record_events(&state, &key, period, &[0]), vec![expected]);
         }
     }
 
