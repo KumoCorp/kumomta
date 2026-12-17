@@ -14,6 +14,11 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * Added build support for RHEL 10 and its derivatives (AlmaLinux 10, Rocky
+   Linux 10). `get-deps.sh` now installs `valkey` where `redis` is no longer
+   provided by the distro, and the redis-based tests will use `valkey-server`
+   and `valkey-cli` when the `redis-*` executables are not available.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
