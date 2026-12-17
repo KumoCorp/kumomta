@@ -83,6 +83,20 @@ pub struct QueueConfig {
 
     #[serde(default)]
     pub shrink_policy: Vec<QueueShrinkPolicy>,
+
+    /// When to retry messages that are loaded from the spool
+    /// during startup
+    #[serde(default)]
+    pub spool_in_strategy: SpoolInStrategy,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, FromLua, Default, Copy, PartialEq, Eq)]
+pub enum SpoolInStrategy {
+    /// Messages are due immediately
+    #[default]
+    Immediate,
+    /// Messages continue with the retry schedule inferred from their age
+    RetrySchedule,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, FromLua)]
@@ -115,6 +129,7 @@ impl Default for QueueConfig {
             refresh_strategy: ConfigRefreshStrategy::default(),
             provider_name: None,
             shrink_policy: Default::default(),
+            spool_in_strategy: SpoolInStrategy::default(),
         }
     }
 }
@@ -287,6 +302,29 @@ impl QueueConfig {
         // adjust to be relative to the `now` time implied by `age`,
         // and ensure that it cannot be negative
         overall_delay
+            .checked_sub(&age)
+            .unwrap_or_else(chrono::Duration::zero)
+            .max(chrono::Duration::zero())
+    }
+
+    /// Compute the delay from the current point in time until the next
+    /// retry of a message of the given age, where num_attempts is the
+    /// result of infer_num_attempts for that age.
+    ///
+    /// Returns zero if num_attempts is 0, as the message may never have
+    /// been attempted.
+    pub fn delay_until_next_retry(
+        &self,
+        num_attempts: u16,
+        age: chrono::Duration,
+    ) -> chrono::Duration {
+        if num_attempts == 0 {
+            return chrono::Duration::zero();
+        }
+
+        (0..=num_attempts)
+            .map(|i| self.delay_for_attempt(i))
+            .saturating_sum()
             .checked_sub(&age)
             .unwrap_or_else(chrono::Duration::zero)
             .max(chrono::Duration::zero())

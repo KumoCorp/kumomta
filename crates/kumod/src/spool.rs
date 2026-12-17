@@ -1,4 +1,5 @@
 use crate::logging::disposition::{log_disposition, LogDisposition, RecordType};
+use crate::queue::config::SpoolInStrategy;
 use crate::queue::{IncrementAttempts, InsertContext, InsertReason, Queue, QueueManager};
 use anyhow::Context;
 use chrono::Utc;
@@ -511,6 +512,30 @@ impl SpoolManager {
                         msg.delay_by(delay).await?;
                     }
                 }
+            }
+        }
+
+        let retry_delay = {
+            let queue_config = queue_config.borrow();
+            match queue_config.spool_in_strategy {
+                SpoolInStrategy::Immediate => None,
+                SpoolInStrategy::RetrySchedule => {
+                    Some(queue_config.delay_until_next_retry(num_attempts, age))
+                }
+            }
+        };
+
+        if let Some(next_due) = retry_delay.and_then(|delay| now.checked_add_signed(delay)) {
+            let immediate_due = msg.get_due();
+            let next_due = msg.set_due(Some(next_due)).await?.unwrap_or(next_due);
+            let past_deadline = match msg.get_scheduling().await?.and_then(|sched| sched.expires) {
+                Some(expires) => next_due >= expires,
+                None => msg.age(next_due) >= max_age,
+            };
+            if past_deadline {
+                // The next retry is inferred, so try once more rather
+                // than expiring the message because of it
+                msg.set_due(immediate_due).await?;
             }
         }
 

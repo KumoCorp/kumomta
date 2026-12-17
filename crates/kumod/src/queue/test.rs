@@ -295,6 +295,43 @@ fn spool_in_delay() {
 }
 
 #[test]
+fn delay_until_next_retry() {
+    let config = QueueConfig {
+        retry_interval: NonZeroDuration::from_secs::<300>(),
+        max_retry_interval: Some(NonZeroDuration::from_secs::<3600>()),
+        ..Default::default()
+    };
+
+    // Retries are at 300s, 900s, 2100s, 4500s, 8100s and then hourly
+    for (age, num_attempts, delay) in [
+        (0, 0, 0),
+        (299, 0, 0),
+        (300, 1, 600),
+        (899, 1, 1),
+        (900, 2, 1200),
+        (2_100, 3, 2400),
+        (4_500, 4, 3600),
+        (8_000, 4, 100),
+        (8_100, 5, 3600),
+        (83_000, 25, 700),
+    ] {
+        let age_chrono = chrono::Duration::try_seconds(age).unwrap();
+        k9::assert_equal!(
+            config.infer_num_attempts(age_chrono),
+            num_attempts,
+            "age={age}"
+        );
+        k9::assert_equal!(
+            config
+                .delay_until_next_retry(num_attempts, age_chrono)
+                .num_seconds(),
+            delay,
+            "age={age}"
+        );
+    }
+}
+
+#[test]
 fn bigger_delay() {
     let config = QueueConfig {
         retry_interval: NonZeroDuration::from_secs::<1200>(),
