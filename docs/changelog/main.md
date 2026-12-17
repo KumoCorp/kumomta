@@ -38,3 +38,8 @@
    often than in affected releases, and rules whose period is longer will
    trigger more often. This behavior was a regression introduced in
    `2025.05.06-b29689af`.
+
+ * A reply from the remote SMTP server that consists of only a reply code,
+   such as `250`, was treated as malformed. When this was the reply to
+   `DATA`, the message was accepted by the server but sent again on every
+   retry. Thanks to @bjarn! #737
