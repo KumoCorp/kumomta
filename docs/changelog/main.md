@@ -38,3 +38,8 @@
    often than in affected releases, and rules whose period is longer will
    trigger more often. This behavior was a regression introduced in
    `2025.05.06-b29689af`.
+
+ * Internationalized MX host names were converted to their unicode form, so an
+   MTA-STS `enforce` policy, whose `mx` patterns use the punycode form, could
+   match none of the MX hosts and leave the domain undeliverable. MX host names
+   now keep their punycode form. #735
