@@ -14,6 +14,11 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * Improved `MimePart::new_text` / `new_html` performance in `mailparsing` by
+   replacing the byte-by-byte quoted-printable encoder with a single-pass
+   SWAR-accelerated encoder that tracks modification, ASCII status, and base64
+   size thresholds in one pass without redundant UTF-8 re-validation.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
