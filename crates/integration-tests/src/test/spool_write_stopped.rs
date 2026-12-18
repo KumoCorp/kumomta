@@ -1107,3 +1107,77 @@ async fn spool_unhealthy_delays_without_expiring_scheduled_messages() -> anyhow:
     daemon.stop_both().await.context("stop_both")?;
     Ok(())
 }
+
+/// Verifies that a store queued behind a full write queue is rejected with a
+/// `451` once that store's deadline elapses.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn spool_backpressure_timeout_rejects_store() -> anyhow::Result<()> {
+    let fault = FaultInjector::new()?
+        .fault_suffix(".sst")
+        .delay(Duration::from_secs(5));
+
+    let mut daemon = DaemonWithMaildirOptions::new()
+        .policy_file("source-rocks-spool.lua")
+        .env("KUMOD_ROCKS_SPOOL_DIR", fault.path().to_str().unwrap())
+        .env("KUMOD_ROCKS_STORE_DEADLINE", "2s")
+        .env("KUMOD_ROCKS_MAX_PENDING_WRITES", "1")
+        // Long enough that the load-shedding gate never latches during the test.
+        .env("KUMOD_ROCKS_ERROR_LATCH_DURATION", "300s")
+        .envs(fault.env_vars()?)
+        .start()
+        .await
+        .context("start daemon")?;
+
+    suspend_example_com(&daemon, "hold for backpressure reject test")
+        .await
+        .context("suspend example.com")?;
+
+    // Baseline: the spool accepts a message before any fault.
+    assert_equal!(send_one(&daemon).await.context("baseline send")?, 250);
+
+    // Slow every flush from now on.
+    fault.enable().await?;
+
+    // Resend until the one-deep queue is full and a send is rejected. Earlier
+    // sends succeed immediately while the queue still has room.
+    let rejected = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut client = daemon.smtp_client().await?;
+            if let Err(err) = MailGenParams::default().send(&mut client).await {
+                if let Ok(ClientError::Rejected(resp)) = err.downcast::<ClientError>() {
+                    if resp.code == 451 {
+                        return anyhow::Ok(resp);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("no 451 rejection observed within 60s")??;
+    k9::snapshot!(
+        rejected,
+        r#"
+Response {
+    code: 451,
+    enhanced_code: Some(
+        EnhancedStatusCode {
+            class: 4,
+            subject: 4,
+            detail: 5,
+        },
+    ),
+    content: "spool write timed out",
+    command: Some(
+        ".\r
+",
+    ),
+}
+"#
+    );
+
+    fault.disable().await?;
+    daemon.stop_both().await.context("stop_both")?;
+    Ok(())
+}

@@ -295,6 +295,51 @@ before the writer attempts it, and that wait counts against `store_deadline`.
 A linger at or beyond the deadline would make every request exceed it before
 the writer ever attempts the write.
 
+## max_batch_bytes
+
+{{since('dev')}}
+
+Soft ceiling, in bytes, on the total payload coalesced into one rocksdb write. A
+batch stops taking more operations once it reaches this many bytes. An operation
+larger than the ceiling would never fit alongside another under this cap, so it
+is admitted as the only operation in its batch, rather than waiting indefinitely
+for room that will never come. Defaults to 8 MiB.
+
+This bounds the peak memory that one batch holds, since its payloads are copied
+into the write buffer. It also bounds the duration of one atomic write,
+independently of [max_batch_size](#max_batch_size). With small messages this
+ceiling rarely binds because the operation count reaches
+[max_batch_size](#max_batch_size) first. With large messages this ceiling binds
+first and caps the batch. Lower it to hold less memory per batch. Raise it to
+coalesce more large messages into each write.
+
+## max_pending_writes
+
+{{since('dev')}}
+
+Maximum number of `store()` and `remove()` operations that may be queued
+awaiting the background writer.  Defaults to 1024.
+
+When the queue is full, a caller submitting a write waits for space, up to its
+effective deadline (see [store_deadline](#store_deadline)), then fails with a
+backpressure timeout. An injecting SMTP client sees that failure as
+`451 4.4.5 spool write timed out`.
+
+## max_pending_bytes
+
+{{since('dev')}}
+
+Maximum total payload bytes of `store()` and `remove()` operations that may be
+queued awaiting the background writer.  Defaults to 1 GiB.
+
+This bounds the memory that queued, not-yet-written operations can hold. The
+operation count in [max_pending_writes](#max_pending_writes) only leaves memory
+unbounded. 1024 queued operations of up to `max_message_size` each could still
+pin many gigabytes. A caller whose operation would exceed this budget waits for
+space, up to its effective deadline (see [store_deadline](#store_deadline)),
+then fails with a backpressure timeout. An injecting SMTP client sees that
+failure as `451 4.4.5 spool write timed out`.
+
 ## limit_concurrent_stores
 
 {{since('2025.03.19-1d3f1f67')}}

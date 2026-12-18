@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use flume::{Receiver, Sender};
 use futures::FutureExt;
-use kumo_chrono_helper::{DateTime, Instant};
+use kumo_chrono_helper::{DateTime, Instant, SaturatingSum};
 use kumo_prometheus::declare_metric;
 use rocksdb::perf::get_memory_usage_stats;
 use rocksdb::properties::{
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::runtime::Handle;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at};
 
 mod health;
@@ -126,6 +126,26 @@ pub struct RocksSpoolParams {
     )]
     pub max_batch_linger: Duration,
 
+    /// Soft ceiling on the total payload bytes coalesced into one rocksdb
+    /// write. This bounds the peak memory the write batch holds, independently
+    /// of `max_batch_size`. An operation larger than the ceiling is still
+    /// written, in a batch of its own. Defaults to 8 MiB.
+    #[serde(default = "RocksSpoolParams::default_max_batch_bytes")]
+    pub max_batch_bytes: usize,
+
+    /// Maximum number of store and remove operations that may be queued
+    /// awaiting the batch writer. Caps queue depth by operation count;
+    /// `max_pending_bytes` caps it by total payload size. Defaults to 1024.
+    #[serde(default = "RocksSpoolParams::default_max_pending_writes")]
+    pub max_pending_writes: usize,
+
+    /// Maximum total payload bytes of store and remove operations that may be
+    /// queued awaiting the batch writer. An operation larger than the whole
+    /// budget waits for the queue to drain, then is admitted on its own.
+    /// Defaults to 1 GiB.
+    #[serde(default = "RocksSpoolParams::default_max_pending_bytes")]
+    pub max_pending_bytes: usize,
+
     /// Upper bound on the wait that `store()` and `remove()` will
     /// tolerate when rocksdb is applying backpressure.  Callers may
     /// provide a shorter deadline (typically derived from an SMTP
@@ -194,6 +214,9 @@ impl Default for RocksSpoolParams {
             limit_concurrent_removes: None,
             max_batch_size: Self::default_max_batch_size(),
             max_batch_linger: Self::default_max_batch_linger(),
+            max_batch_bytes: Self::default_max_batch_bytes(),
+            max_pending_writes: Self::default_max_pending_writes(),
+            max_pending_bytes: Self::default_max_pending_bytes(),
             store_deadline: Self::default_store_deadline(),
             error_latch_duration: Self::default_error_latch_duration(),
             error_unlatch_duration: Self::default_error_unlatch_duration(),
@@ -217,6 +240,18 @@ impl RocksSpoolParams {
 
     fn default_max_batch_linger() -> Duration {
         Duration::ZERO
+    }
+
+    fn default_max_batch_bytes() -> usize {
+        8 * 1024 * 1024
+    }
+
+    fn default_max_pending_writes() -> usize {
+        1024
+    }
+
+    fn default_max_pending_bytes() -> usize {
+        1024 * 1024 * 1024
     }
 
     fn default_store_deadline() -> Duration {
@@ -296,6 +331,39 @@ impl From<LogLevelDef> for LogLevel {
     }
 }
 
+/// A cap on the total payload bytes of the write requests queued for the
+/// writer.
+struct ByteBudget {
+    sem: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl ByteBudget {
+    fn new(capacity: usize) -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+
+    /// Reserves `bytes` of the budget, returning a permit that releases the
+    /// reservation when dropped. A request larger than the whole budget is
+    /// capped to the capacity and reserves it entirely.
+    async fn acquire(&self, bytes: usize) -> anyhow::Result<ByteBudgetPermit> {
+        let permits = bytes.min(self.capacity) as u32;
+        self.sem
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map(ByteBudgetPermit)
+            .map_err(|_| anyhow::anyhow!("rocksdb spool byte budget closed"))
+    }
+}
+
+/// A reservation against a `ByteBudget`, returning its bytes to the budget
+/// when dropped.
+struct ByteBudgetPermit(#[allow(dead_code)] OwnedSemaphorePermit);
+
 pub struct RocksSpool {
     db: Arc<DB>,
     runtime: Handle,
@@ -305,6 +373,7 @@ pub struct RocksSpool {
     health: Arc<Health>,
     store_deadline: Duration,
     writer_tx: Sender<WriteRequest>,
+    queued_bytes: ByteBudget,
 }
 
 /// Initial sleep interval for the `store`/`remove` backpressure loop.
@@ -357,13 +426,14 @@ fn select_deadline(caller_deadline: Option<Instant>, spool_deadline: Instant) ->
     }
 }
 
-/// Records a backpressure timeout as a non-fatal foreground error. Logs only
-/// on the transition that opens a new incident.
-fn note_backpressure_timeout(health: &Health, path: &Path) {
+/// Records a write that timed out because rocksdb was too slow to accept it.
+/// Enough of these trip the load-shedding gate. This logs the first one of a
+/// new episode.
+fn note_spool_write_timeout(health: &Health, path: &Path) {
     if health.record_foreground_error(false) {
         tracing::error!(
             "rocksdb at {}: a write timed out waiting for RocksDB to accept it. \
-             This is the first sign of trouble in a new incident; it does not by \
+             This is the first sign of trouble; it does not by \
              itself mean the spool has stopped accepting writes yet, but the \
              load-shedding gate will close {:?} from now, at which point ingress \
              will start rejecting traffic -- this happens even if no further \
@@ -375,6 +445,12 @@ fn note_backpressure_timeout(health: &Health, path: &Path) {
     }
 }
 
+/// Counts this toward the foreground error total without affecting the
+/// load-shedding gate.
+fn note_caller_deadline_timeout(health: &Health) {
+    health.count_foreground_error();
+}
+
 /// The mutation a queued request applies to the shared WriteBatch.
 enum WriteOp {
     Put { id: SpoolId, data: Arc<Box<[u8]>> },
@@ -382,6 +458,14 @@ enum WriteOp {
 }
 
 impl WriteOp {
+    /// Returns the approximate number of bytes this operation adds to a batch.
+    fn payload_bytes(&self) -> usize {
+        match self {
+            WriteOp::Put { id, data } => id.as_bytes().len().saturating_add(data.len()),
+            WriteOp::Delete { id } => id.as_bytes().len(),
+        }
+    }
+
     fn apply(&self, batch: &mut WriteBatch) {
         match self {
             WriteOp::Put { id, data } => batch.put(id.as_bytes(), &***data),
@@ -397,6 +481,10 @@ struct WriteRequest {
     /// The deadline that binds this operation. See `Deadline`.
     deadline: Deadline,
     responder: oneshot::Sender<anyhow::Result<()>>,
+    /// The reservation against the queued-byte budget for this request, held
+    /// while the request waits in the queue and dropped by the writer once it
+    /// dequeues the request.
+    queue_permit: Option<ByteBudgetPermit>,
 }
 
 impl WriteRequest {
@@ -404,6 +492,14 @@ impl WriteRequest {
     fn complete(self, result: anyhow::Result<()>) {
         let _ = self.responder.send(result);
     }
+}
+
+/// Returns the total payload bytes of every request in `batch`.
+fn batch_bytes(batch: &[WriteRequest]) -> usize {
+    batch
+        .iter()
+        .map(|req| req.op.payload_bytes())
+        .saturating_sum()
 }
 
 /// The task that owns all writing to the rocksdb instance.
@@ -419,50 +515,109 @@ struct BatchWriter {
     runtime: Handle,
     store_deadline: Duration,
     max_batch_size: usize,
+    max_batch_bytes: usize,
     max_batch_linger: Duration,
     rx: Receiver<WriteRequest>,
+    /// An operation that overflowed the current batch's byte budget and is
+    /// waiting to start the next one.
+    overflow: Option<WriteRequest>,
+    batch_ops_metric: kumo_prometheus::prometheus::Histogram,
+    queue_depth_metric: kumo_prometheus::prometheus::IntGauge,
 }
 
 impl BatchWriter {
     /// Consumes requests until every sender is gone, committing each
     /// accumulated burst as one batch.
-    async fn run(self) {
+    async fn run(mut self) {
         loop {
-            let first = match self.rx.recv_async().await {
-                Ok(req) => req,
-                // Every RocksSpool holding the sender has been dropped.
-                Err(_) => return,
+            let first = match self.overflow.take() {
+                Some(req) => req,
+                None => {
+                    self.queue_depth_metric.set(self.rx.len() as i64);
+                    match self.rx.recv_async().await {
+                        Ok(mut req) => {
+                            // The byte budget tracks queued requests only.
+                            req.queue_permit = None;
+                            req
+                        }
+                        // Every RocksSpool holding the sender has been dropped.
+                        Err(_) => return,
+                    }
+                }
             };
             let mut batch = Vec::with_capacity(self.max_batch_size.min(1024));
             batch.push(first);
             self.fill_batch(&mut batch).await;
+            self.queue_depth_metric.set(self.rx.len() as i64);
             self.write_batch(batch).await;
         }
     }
 
-    /// Grows `batch` up to `max_batch_size`, first with whatever is already
-    /// queued and then, when `max_batch_linger` is nonzero, by waiting that
-    /// long for more to arrive. A zero linger leaves the batch at whatever
-    /// accumulated while the previous write was in flight and doesn't add
-    /// latency.
-    async fn fill_batch(&self, batch: &mut Vec<WriteRequest>) {
-        while batch.len() < self.max_batch_size {
+    /// Drains requests already queued on `rx` into `batch` without waiting,
+    /// stopping at `max_batch_size` or `max_batch_bytes`.
+    fn fill_from_rx(&mut self, batch: &mut Vec<WriteRequest>, bytes: &mut usize) {
+        if self.overflow.is_some() {
+            return;
+        }
+        while batch.len() < self.max_batch_size && *bytes < self.max_batch_bytes {
             match self.rx.try_recv() {
-                Ok(req) => batch.push(req),
-                Err(_) => break,
+                Ok(req) => {
+                    if !self.try_admit(req, batch, bytes) {
+                        return;
+                    }
+                }
+                Err(_) => return,
             }
         }
+    }
 
-        if self.max_batch_linger.is_zero() || batch.len() >= self.max_batch_size {
+    /// Tries to add `req` to `batch` within the byte budget. Returns true when
+    /// it was added. When `req` would exceed the budget, holds it as the
+    /// overflow to start the next batch and returns false.
+    fn try_admit(
+        &mut self,
+        mut req: WriteRequest,
+        batch: &mut Vec<WriteRequest>,
+        bytes: &mut usize,
+    ) -> bool {
+        // The byte budget tracks queued requests only.
+        req.queue_permit = None;
+        let op_bytes = req.op.payload_bytes();
+        if *bytes + op_bytes > self.max_batch_bytes {
+            self.overflow = Some(req);
+            return false;
+        }
+        *bytes += op_bytes;
+        batch.push(req);
+        true
+    }
+
+    /// Fills `batch` with queued write requests, waiting up to
+    /// `max_batch_linger` for more to arrive if the batch is not yet full.
+    /// With a zero linger this returns immediately: the batch holds only
+    /// whatever had already queued while the previous write was in flight.
+    async fn fill_batch(&mut self, batch: &mut Vec<WriteRequest>) {
+        let mut bytes: usize = batch_bytes(batch);
+        self.fill_from_rx(batch, &mut bytes);
+
+        if self.max_batch_linger.is_zero()
+            || self.overflow.is_some()
+            || batch.len() >= self.max_batch_size
+            || bytes >= self.max_batch_bytes
+        {
             return;
         }
 
         let linger_deadline = Instant::now().saturating_add(self.max_batch_linger);
-        while batch.len() < self.max_batch_size {
+        while batch.len() < self.max_batch_size && bytes < self.max_batch_bytes {
             match timeout_at(linger_deadline.into(), self.rx.recv_async()).await {
-                Ok(Ok(req)) => batch.push(req),
+                Ok(Ok(req)) => {
+                    if !self.try_admit(req, batch, &mut bytes) {
+                        return;
+                    }
+                }
                 // Linger elapsed, or all senders dropped.
-                _ => break,
+                _ => return,
             }
         }
     }
@@ -473,7 +628,7 @@ impl BatchWriter {
     /// health gate has latched. The write is synced if any request in the
     /// batch set `force_sync`. Retries until the write succeeds, the gate
     /// latches, or the remaining requests all time out.
-    async fn write_batch(&self, mut batch: Vec<WriteRequest>) {
+    async fn write_batch(&mut self, mut batch: Vec<WriteRequest>) {
         let mut backoff = BACKOFF_INITIAL;
         loop {
             if self.health.is_active() {
@@ -484,20 +639,28 @@ impl BatchWriter {
             }
 
             let now = Instant::now();
-            let mut expired = false;
+            let mut any_expired = false;
+            let mut spool_was_slow = false;
             let mut i = 0;
             while i < batch.len() {
                 if batch[i].deadline.instant() <= now {
-                    expired = true;
                     let req = batch.swap_remove(i);
+                    any_expired = true;
+                    if matches!(req.deadline, Deadline::Spool(_)) {
+                        spool_was_slow = true;
+                    }
                     let err = req.deadline.timeout_err(self.store_deadline);
                     req.complete(Err(err));
                 } else {
                     i += 1;
                 }
             }
-            if expired {
-                note_backpressure_timeout(&self.health, self.db.path());
+            if any_expired {
+                if spool_was_slow {
+                    note_spool_write_timeout(&self.health, self.db.path());
+                } else {
+                    note_caller_deadline_timeout(&self.health);
+                }
             }
             if batch.is_empty() {
                 return;
@@ -558,6 +721,7 @@ impl BatchWriter {
 
             match write_result {
                 Ok(()) => {
+                    self.batch_ops_metric.observe(batch.len() as f64);
                     for req in batch {
                         req.complete(Ok(()));
                     }
@@ -568,14 +732,11 @@ impl BatchWriter {
                 Err(err) if err.kind() == ErrorKind::Incomplete => {
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_MAX);
-                    // Pull in anything that queued during the backoff so
-                    // it joins this retry instead of waiting behind it.
-                    while batch.len() < self.max_batch_size {
-                        match self.rx.try_recv() {
-                            Ok(req) => batch.push(req),
-                            Err(_) => break,
-                        }
-                    }
+                    // Anything that queued during the backoff joins this
+                    // retry's batch, still capped by `max_batch_size` and
+                    // `max_batch_bytes`.
+                    let mut bytes: usize = batch_bytes(&batch);
+                    self.fill_from_rx(&mut batch, &mut bytes);
                 }
                 Err(err) => {
                     record_foreground_error(&self.health, self.db.path(), &err);
@@ -610,15 +771,35 @@ impl RocksSpool {
         let deadline = select_deadline(caller_deadline, spool_deadline);
 
         let (responder, response) = oneshot::channel();
-        let request = WriteRequest {
-            op,
-            force_sync,
-            deadline,
-            responder,
+        let op_bytes = op.payload_bytes();
+
+        // One deadline bounds both the byte-budget reservation and the queue
+        // send that follows it.
+        let admit = async {
+            let permit = self.queued_bytes.acquire(op_bytes).await?;
+            let request = WriteRequest {
+                op,
+                force_sync,
+                deadline,
+                responder,
+                queue_permit: Some(permit),
+            };
+            self.writer_tx
+                .send_async(request)
+                .await
+                .map_err(|_| anyhow::anyhow!("rocksdb spool batch writer is not running"))
         };
-        self.writer_tx
-            .send(request)
-            .map_err(|_| anyhow::anyhow!("rocksdb spool batch writer is not running"))?;
+
+        match timeout_at(deadline.instant().into(), admit).await {
+            Ok(result) => result?,
+            Err(_) => {
+                match deadline {
+                    Deadline::Spool(_) => note_spool_write_timeout(&self.health, self.db.path()),
+                    Deadline::Caller(_) => note_caller_deadline_timeout(&self.health),
+                }
+                return Err(deadline.timeout_err(self.store_deadline));
+            }
+        }
 
         response
             .await
@@ -648,6 +829,15 @@ impl RocksSpool {
         anyhow::ensure!(
             p.max_batch_linger < p.store_deadline,
             "max_batch_linger must be less than store_deadline"
+        );
+        anyhow::ensure!(p.max_batch_bytes >= 1, "max_batch_bytes must be at least 1");
+        anyhow::ensure!(
+            p.max_pending_writes >= 1,
+            "max_pending_writes must be at least 1"
+        );
+        anyhow::ensure!(
+            (1..=Semaphore::MAX_PERMITS).contains(&p.max_pending_bytes),
+            "max_pending_bytes must be between 1 and Semaphore::MAX_PERMITS"
         );
         if let Some(i) = p.increase_parallelism {
             opts.increase_parallelism(i);
@@ -721,9 +911,6 @@ impl RocksSpool {
             .with_context(|| format!("spool directory {} is not usable", path.display()))?;
 
         let db = Arc::new(DB::open(&opts, path)?);
-        // Baseline at zero: every error on this DB instance, including one
-        // from startup work performed by DB::open itself, can start an
-        // incident.
         let health = Arc::new(Health::new(0, policy, format!("{}", path.display())));
         let store_deadline = p.store_deadline;
 
@@ -733,15 +920,27 @@ impl RocksSpool {
             format!("{}", path.display()),
         ));
 
-        let (writer_tx, writer_rx) = flume::unbounded();
+        let path_label = format!("{}", path.display());
+        let batch_ops_metric =
+            WRITE_BATCH_OPS.get_metric_with_label_values(&[path_label.as_str()])?;
+        let queue_depth_metric =
+            WRITE_QUEUE_DEPTH.get_metric_with_label_values(&[path_label.as_str()])?;
+        queue_depth_metric.set(0);
+
+        let (writer_tx, writer_rx) = flume::bounded(p.max_pending_writes);
+        let queued_bytes = ByteBudget::new(p.max_pending_bytes);
         let writer = BatchWriter {
             db: db.clone(),
             health: health.clone(),
             runtime: runtime.clone(),
             store_deadline,
             max_batch_size: p.max_batch_size,
+            max_batch_bytes: p.max_batch_bytes,
             max_batch_linger: p.max_batch_linger,
             rx: writer_rx,
+            overflow: None,
+            batch_ops_metric,
+            queue_depth_metric,
         };
         // This writer is the only task draining the queue. tokio would drop it
         // on panic and keep the worker running, leaving the queue undrained, so
@@ -770,6 +969,7 @@ impl RocksSpool {
             health,
             store_deadline,
             writer_tx,
+            queued_bytes,
         })
     }
 }
@@ -969,7 +1169,7 @@ mod test {
     use k9::assert_equal;
 
     /// The caller's deadline binds only when it is sooner than the spool's
-    /// `store_deadline`; otherwise the spool deadline binds.
+    /// `store_deadline`. Otherwise the spool deadline binds.
     #[test]
     fn deadline_prefers_the_sooner_caller_deadline() {
         let base = Instant::now();
@@ -1130,6 +1330,127 @@ mod test {
 
         Ok(())
     }
+
+    /// Verifies that `max_batch_bytes` limits how many operations share a
+    /// batch, down to one operation per batch when the budget is too small for
+    /// two, and that a payload larger than the whole budget still commits as
+    /// the only operation in its batch.
+    #[tokio::test]
+    async fn rocks_spool_byte_cap_forces_one_operation_per_batch() -> anyhow::Result<()> {
+        let location = tempfile::tempdir()?;
+        // WRITE_BATCH_OPS is labeled by spool path. This temp directory is
+        // unique to this test run, so no other spool shares this label. The
+        // sample count fetched below counts only the batches committed here.
+        let path_label = format!("{}", location.path().display());
+        let params = RocksSpoolParams {
+            max_batch_bytes: 30,
+            max_batch_size: 1024,
+            max_pending_writes: 1024,
+            ..Default::default()
+        };
+        let spool = Arc::new(RocksSpool::new(
+            location.path(),
+            false,
+            Some(params),
+            Handle::current(),
+        )?);
+
+        let big_id = SpoolId::new();
+        let big = vec![0xAB_u8; 4096];
+        let mut tasks = vec![];
+        {
+            let spool = spool.clone();
+            let big = big.clone();
+            tasks.push(tokio::spawn(async move {
+                spool
+                    .store(big_id, Arc::new(big.into_boxed_slice()), true, None)
+                    .await
+                    .map(|_| big_id)
+            }));
+        }
+        let mut small_ids = vec![];
+        for i in 0..200 {
+            let id = SpoolId::new();
+            small_ids.push(id);
+            let spool = spool.clone();
+            tasks.push(tokio::spawn(async move {
+                spool
+                    .store(
+                        id,
+                        Arc::new(format!("s{i}").as_bytes().to_vec().into_boxed_slice()),
+                        true,
+                        None,
+                    )
+                    .await
+                    .map(|_| id)
+            }));
+        }
+        for task in tasks {
+            task.await??;
+        }
+
+        // The 30-byte budget admits one 16-byte SpoolId key but not a second,
+        // since two keys need 32 bytes. Each of the 201 stores here commits in
+        // a batch of its own, so the count is 201.
+        let batches = WRITE_BATCH_OPS
+            .get_metric_with_label_values(&[path_label.as_str()])
+            .unwrap()
+            .get_sample_count();
+        assert_equal!(batches, 201);
+
+        assert_equal!(spool.load(big_id).await?, big);
+        for id in small_ids {
+            spool.load(id).await?;
+        }
+
+        Ok(())
+    }
+
+    /// A `max_pending_bytes` budget smaller than an operation must not
+    /// deadlock. Every concurrent store here must still complete and load back.
+    #[tokio::test]
+    async fn rocks_spool_pending_byte_budget_admits_oversized_operations() -> anyhow::Result<()> {
+        let location = tempfile::tempdir()?;
+        let params = RocksSpoolParams {
+            // Below any operation's 16-byte SpoolId key, to exercise the
+            // oversized-request cap in `ByteBudget::acquire`.
+            max_pending_bytes: 8,
+            ..Default::default()
+        };
+        let spool = Arc::new(RocksSpool::new(
+            location.path(),
+            false,
+            Some(params),
+            Handle::current(),
+        )?);
+
+        let mut ids = vec![];
+        let mut tasks = vec![];
+        for i in 0..50 {
+            let id = SpoolId::new();
+            ids.push(id);
+            let spool = spool.clone();
+            tasks.push(tokio::spawn(async move {
+                spool
+                    .store(
+                        id,
+                        Arc::new(format!("payload-{i}").into_bytes().into_boxed_slice()),
+                        true,
+                        None,
+                    )
+                    .await
+            }));
+        }
+        for task in tasks {
+            task.await??;
+        }
+
+        for id in ids {
+            spool.load(id).await?;
+        }
+
+        Ok(())
+    }
 }
 
 /// The rocksdb type doesn't impl Debug, so we get to do it
@@ -1194,7 +1515,7 @@ fn record_foreground_error(health: &Health, path: &Path, err: &rocksdb::Error) {
         } else {
             tracing::error!(
                 "rocksdb at {}: a store, load, or enumeration returned an error: {}. This is the \
-                 first sign of trouble in a new incident; it does not by itself mean the spool has \
+                 first sign of trouble; it does not by itself mean the spool has \
                  stopped accepting writes yet, but the load-shedding gate will close {:?} from \
                  now, at which point ingress will start rejecting traffic -- this happens even if \
                  no further errors occur. Check the RocksDB LOG file in the spool directory for \
@@ -1247,6 +1568,32 @@ declare_metric! {
 /// the system.
 static CACHE_TOTAL: IntGaugeVec(
         "rocks_spool_cache_total",
+        &["path"]
+    );
+}
+
+declare_metric! {
+/// Number of store and remove operations committed together in each rocksdb
+/// write batch, recorded once per batch. A distribution skewed toward 1 means
+/// operations rarely share a write. Higher values mean more coalescing.
+///
+/// {{since('dev')}}
+static WRITE_BATCH_OPS: HistogramVec(
+        "rocks_spool_write_batch_ops",
+        &["path"],
+        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0]
+    );
+}
+
+declare_metric! {
+/// Number of store and remove operations queued and waiting for the batch
+/// writer. Sustained nonzero values mean the writer is not keeping up with the
+/// incoming write rate. It is a point-in-time sample taken when each batch
+/// starts filling and again just before the write begins.
+///
+/// {{since('dev')}}
+static WRITE_QUEUE_DEPTH: IntGaugeVec(
+        "rocks_spool_write_queue_depth",
         &["path"]
     );
 }
