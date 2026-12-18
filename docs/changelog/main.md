@@ -14,6 +14,19 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * New HTTP injection stage-latency histograms:
+   [httpinject_request_duration](../reference/metrics/kumod/httpinject_request_duration.md),
+   [httpinject_read_body_duration](../reference/metrics/kumod/httpinject_read_body_duration.md),
+   [httpinject_parse_duration](../reference/metrics/kumod/httpinject_parse_duration.md),
+   [httpinject_dispatch_wait_duration](../reference/metrics/kumod/httpinject_dispatch_wait_duration.md),
+   [httpinject_compile_duration](../reference/metrics/kumod/httpinject_compile_duration.md),
+   [httpinject_render_duration](../reference/metrics/kumod/httpinject_render_duration.md),
+   and
+   [httpinject_mime_build_duration](../reference/metrics/kumod/httpinject_mime_build_duration.md)
+   break down `/api/inject/v1` latency across body reading, JSON parsing,
+   thread-pool dispatch wait, template compilation, per-recipient rendering,
+   and MIME assembly.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
