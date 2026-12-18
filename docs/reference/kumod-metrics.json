@@ -1212,6 +1212,40 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "rocks_spool_write_batch_ops",
+    "help": "Number of store and remove operations committed together in each rocksdb\nwrite batch, recorded once per batch. A distribution skewed toward 1 means\noperations rarely share a write. Higher values mean more coalescing.",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Histogram",
+    "label_names": [
+      "path"
+    ],
+    "buckets": [
+      1.0,
+      2.0,
+      4.0,
+      8.0,
+      16.0,
+      32.0,
+      64.0,
+      128.0,
+      256.0,
+      512.0,
+      1024.0
+    ],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "rocks_spool_write_queue_depth",
+    "help": "Number of store and remove operations queued and waiting for the batch\nwriter. Sustained nonzero values mean the writer is not keeping up with the\nincoming write rate. It is a point-in-time sample taken when each batch\nstarts filling and again just before the write begins.",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Gauge",
+    "label_names": [
+      "path"
+    ],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "rocks_spool_write_stopped",
     "help": "Set to 1 when the rocksdb instance is currently refusing writes\nat the WriteController layer (memtable count or L0 file count\nreached the stop threshold), 0 otherwise.",
     "doc": "{{since('2026.09.22-a276d4a8')}}\n\nThis reflects rocksdb's own `is-write-stopped` property and\nindicates backpressure rather than a fatal background error.\nHealthy databases under bursty load may briefly report 1 here.\nFor the \"the database is wedged due to a background error\"\nsignal, see `rocks_spool_load_shed_active` instead.",

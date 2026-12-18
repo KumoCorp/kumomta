@@ -9,7 +9,8 @@ use std::time::Duration;
 /// reopen on its own.
 #[derive(Clone, Copy)]
 pub(super) struct Policy {
-    /// Delay from the first error of an incident until the gate latches.
+    /// Delay from the first error, while the spool is unhealthy, until the
+    /// gate latches.
     pub latch_duration: Duration,
     /// Quiet interval required, once latched, before an automatic reopen.
     pub unlatch_duration: Duration,
@@ -53,16 +54,27 @@ impl Health {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// Returns the delay from the first observed error in an incident before
+    /// Returns the delay from the first observed error while unhealthy before
     /// the gate latches.
     pub fn latch_duration(&self) -> Duration {
         self.policy.latch_duration
     }
 
-    /// Records an error and returns whether it starts an incident or
-    /// latches the gate.
+    /// Records a foreground error. Returns true the first time it should be
+    /// logged: the first error of a new unhealthy period, or a fatal error
+    /// that latches the gate immediately.
     pub fn record_foreground_error(&self, fatal: bool) -> bool {
         self.update(|state| state.foreground_error(Instant::now(), fatal))
+    }
+
+    /// Counts a foreground error toward monitoring totals without affecting the
+    /// health gate: it never starts or extends an unhealthy period and never
+    /// latches the gate. Use this for an error caused by the caller's deadline.
+    pub fn count_foreground_error(&self) {
+        self.update(|state| {
+            state.count_only_error();
+            None
+        });
     }
 
     /// Feeds the latest background-error count from the periodic monitor into
@@ -90,23 +102,21 @@ impl Health {
         }
     }
 
-    /// Runs one state mutation under the lock. It mirrors the result into the
-    /// lock-free gate and logs it. Returns true when the caller should log the
-    /// underlying cause: the mutation either started a fresh incident or
+    /// Returns true when `change` either started a new unhealthy period or
     /// latched the gate.
     fn update(&self, change: impl FnOnce(&mut State) -> Option<Transition>) -> bool {
-        let (started_incident, latched, log) = {
+        let (became_unhealthy, latched, log) = {
             let mut state = self.state.lock();
             let was_healthy = state.unhealthy_since.is_none();
             let transition = change(&mut state);
-            let started_incident = was_healthy && state.unhealthy_since.is_some();
+            let became_unhealthy = was_healthy && state.unhealthy_since.is_some();
             let latched = matches!(transition, Some(Transition::Latched { .. }));
             // Store the mirrored flag and snapshot the log fields while
             // still holding the lock. Otherwise a clear could overwrite the
             // immediate latch from a concurrent fatal error, or the snapshot
             // could observe a later state than the transition it describes.
             let log = self.publish(&state, transition);
-            (started_incident, latched, log)
+            (became_unhealthy, latched, log)
         };
         // Emit the log after releasing the lock: `tracing` dispatch is
         // synchronous and can block on a slow sink, and holding the lock
@@ -115,7 +125,7 @@ impl Health {
         if let Some(log) = log {
             self.log_transition(log);
         }
-        started_incident || latched
+        became_unhealthy || latched
     }
 
     /// Mirrors the latched flag into the lock-free `active` gate that the
@@ -200,16 +210,16 @@ enum Transition {
     Cleared,
 }
 
-/// Per-incident error tracking. Separates the errors of the current incident
-/// from counts retained from earlier incidents, and holds the timing that the
-/// latch and reopen decisions are made from.
+/// Tracks errors and timing for the current unhealthy period, plus the
+/// baseline error counts from the last time the gate was open.
 struct State {
-    /// Background-error count captured when the current incident's baseline
-    /// was set (construction or the last clear). Only growth above this
-    /// counts as an error in this incident.
+    /// Background-error count captured when the current baseline was set
+    /// (construction or the last clear). Only growth above this counts as an
+    /// error in the current unhealthy period.
     background_baseline: u64,
-    /// Foreground-error count captured at the same point. Only growth above
-    /// it counts as a foreground error in this incident.
+    /// Foreground-error count captured when `background_baseline` was set.
+    /// A foreground error counts toward the current unhealthy period once
+    /// the running total exceeds this value.
     foreground_baseline: u64,
     /// Highest background-error count seen so far. A failed property read
     /// samples as zero. Keeping the maximum prevents that dip from looking like
@@ -217,11 +227,12 @@ struct State {
     background_errors: u64,
     /// Running count of foreground errors reported to this tracker.
     foreground_errors: u64,
-    /// When the first error of the current incident was seen. None while
-    /// healthy. Drives the latch delay and is cleared on reopen.
+    /// When the first error of the current unhealthy period was seen. None
+    /// while healthy. Drives the latch delay and is cleared on reopen.
     unhealthy_since: Option<Instant>,
-    /// When the most recent error in the current incident was seen. The
-    /// reopen interval is measured from this (or the latch time, if later).
+    /// When the most recent error in the current unhealthy period was seen.
+    /// The reopen interval is measured from this, or the latch time if that is
+    /// later.
     last_error_at: Option<Instant>,
     /// When the gate latched. None while it is open.
     latched_at: Option<Instant>,
@@ -240,17 +251,14 @@ impl State {
         }
     }
 
-    /// Records that a fresh error occurred now: opens the incident if this
-    /// is its first error, and advances the last-error timestamp that the
-    /// reopen interval is measured from.
+    /// Records that a fresh error occurred now.
     fn record_error(&mut self, now: Instant) {
         self.unhealthy_since.get_or_insert(now);
         self.last_error_at = Some(now);
     }
 
-    /// Reports a foreground (load/store/remove/enumerate) error. A fatal class
-    /// latches the gate immediately. Anything else only starts (or extends) the
-    /// incident and leaves latching to the delayed path in `tick`. Returns the
+    /// Records a foreground error. A fatal error latches the gate
+    /// immediately. Any other error leaves latching to `tick`. Returns the
     /// latch transition when this call caused it.
     fn foreground_error(&mut self, now: Instant, fatal: bool) -> Option<Transition> {
         self.foreground_errors += 1;
@@ -262,10 +270,14 @@ impl State {
         None
     }
 
-    /// Advances the state machine on a periodic monitor sample: folds in the
-    /// latest background-error count, then applies whichever timer is due --
-    /// reopen if latched and quiet long enough, otherwise latch if the
-    /// incident has run past `latch_duration`. Returns the resulting
+    /// Increments the foreground error count without affecting the health
+    /// gate or unhealthy period tracking.
+    fn count_only_error(&mut self) {
+        self.foreground_errors += 1;
+    }
+
+    /// Advances the state machine on a periodic monitor sample of the
+    /// background-error count. Returns the resulting latch or reopen
     /// transition, if any.
     fn tick(&mut self, now: Instant, background_errors: u64, policy: Policy) -> Option<Transition> {
         if background_errors > self.background_errors {
@@ -333,14 +345,11 @@ mod test {
         p.validate().unwrap();
     }
 
-    /// `State::new` takes a starting background-error count as its baseline,
-    /// and only growth above it opens an incident. This checks the non-growth
-    /// cases against a nonzero baseline: re-observing the baseline, and a dip
-    /// to zero from a failed property read, neither of which opens an incident.
-    /// `RocksSpool::new` always baselines at zero in practice, but `State`
-    /// itself accepts any starting count.
+    /// Checks a nonzero baseline against the sample repeating the baseline
+    /// value, and against the sample dipping to zero as a failed property
+    /// read would report it. Neither marks the spool unhealthy.
     #[test]
-    fn nonzero_baseline_does_not_start_an_incident_on_its_own() {
+    fn nonzero_baseline_does_not_mark_unhealthy_on_its_own() {
         let now = Instant::now();
         let mut state = State::new(7);
         for (seconds, bg) in [(0, 7), (60, 0), (120, 7)] {
@@ -370,17 +379,17 @@ mod test {
     /// One error of one signal (foreground or background, with the other
     /// silent) latches after `latch_duration` and reopens after the quiet
     /// interval. Running the cycle three times, an hour apart, checks that each
-    /// incident is measured on its own and gets a fresh delay rather than
-    /// inheriting a stale timestamp from the previous one.
+    /// unhealthy period is measured on its own and gets a fresh delay rather
+    /// than inheriting a stale timestamp from the previous one.
     #[test]
-    fn isolated_errors_and_repeated_incidents() {
+    fn isolated_errors_and_repeated_unhealthy_periods() {
         for foreground in [false, true] {
             let mut state = State::new(7);
             let start = Instant::now();
             let mut bg = 7;
             assert_equal!(state.tick(start, bg, policy()), None);
-            for incident in 0..3 {
-                let now = after(start, Duration::from_secs(incident * 3600));
+            for cycle in 0..3 {
+                let now = after(start, Duration::from_secs(cycle * 3600));
                 if foreground {
                     assert_equal!(state.foreground_error(now, false), None);
                 } else {
@@ -480,6 +489,28 @@ mod test {
             state.tick(after(now, Duration::from_secs(16)), 1, policy),
             Some(Transition::Cleared)
         );
+    }
+
+    #[test]
+    fn non_latching_errors_count_without_marking_unhealthy() {
+        let health = Health::new(0, policy(), "test".to_string());
+        let latch_at = after(
+            Instant::now(),
+            policy().latch_duration + Duration::from_secs(1),
+        );
+        for _ in 0..10 {
+            health.count_foreground_error();
+        }
+        // `count_foreground_error` leaves `unhealthy_since` as `None`, which is
+        // the field `tick` checks before it can latch the gate.
+        assert_equal!(health.state.lock().foreground_errors, 10);
+        assert_equal!(health.state.lock().unhealthy_since, None);
+        assert_equal!(health.is_active(), false);
+        assert_equal!(
+            health.update(|state| state.tick(latch_at, 0, policy())),
+            false
+        );
+        assert_equal!(health.is_active(), false);
     }
 
     #[test]

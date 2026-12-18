@@ -14,6 +14,23 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * RocksDB spool writes with `force_sync` enabled no longer block the tokio
+   scheduler while waiting for the fsync to complete. Concurrent store and
+   remove operations are now batched to share one fsync. New
+   [rocks_params](../reference/kumo/define_spool/rocks_params.md) tune the
+   batching: `max_batch_size` (default 1024), `max_batch_linger` (default
+   `"0s"`), `max_batch_bytes` (default 8 MiB), `max_pending_writes`
+   (default 1024), and `max_pending_bytes` (default 1 GiB). The latter two
+   bound the write queue by operation count and by queued payload memory
+   respectively. The new `rocks_spool_write_batch_ops` batch-size histogram
+   and `rocks_spool_write_queue_depth` queue-depth gauge expose this
+   behavior. As a consequence, the
+   [limit_concurrent_stores](../reference/kumo/define_spool/rocks_params.md#limit_concurrent_stores)
+   and
+   [limit_concurrent_removes](../reference/kumo/define_spool/rocks_params.md#limit_concurrent_removes)
+   rocks_params are now deprecated and ignored. Setting either logs a warning.
+   `limit_concurrent_loads` is unaffected.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider

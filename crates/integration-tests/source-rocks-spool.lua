@@ -59,11 +59,13 @@ kumo.on('init', function()
     -- this via KUMOD_ROCKS_WRITE_BUFFER_SIZE.
     write_buffer_size = tonumber(os.getenv 'KUMOD_ROCKS_WRITE_BUFFER_SIZE')
       or 4096,
-    -- Short window so the gate latches in test time rather than in
-    -- 15 seconds of real time.  Combined with the 5-second
-    -- metrics_monitor tick, the gate engages within ~5-10s of the
-    -- corruption being introduced.
-    error_latch_duration = '2s',
+    -- How long the load-shedding gate stays latched once it opens.
+    -- Overridable via KUMOD_ROCKS_ERROR_LATCH_DURATION.
+    error_latch_duration = os.getenv 'KUMOD_ROCKS_ERROR_LATCH_DURATION'
+      or '2s',
+    -- A small value makes a few stalled stores enough to fill the write
+    -- queue. Unset, the default applies.
+    max_pending_writes = tonumber(os.getenv 'KUMOD_ROCKS_MAX_PENDING_WRITES'),
     error_unlatch_duration = os.getenv 'KUMOD_ROCKS_ERROR_UNLATCH_DURATION'
       or '5m',
     -- Tests that exercise the backpressure timeout shorten this: a stalled
