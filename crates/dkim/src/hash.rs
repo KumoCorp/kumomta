@@ -1,8 +1,7 @@
 use crate::{canonicalization, DKIMError, ParsedEmail, TaggedHeader};
 use data_encoding::BASE64;
 use mailparsing::Header;
-use sha1::{Digest as _, Sha1};
-use sha2::Sha256;
+use openssl::hash::{Hasher, MessageDigest};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -29,36 +28,46 @@ pub(crate) struct LimitHasher {
 }
 
 impl LimitHasher {
-    pub fn hash(&mut self, bytes: &[u8]) {
-        let remain = self.limit - self.hashed;
-        let len = bytes.len().min(remain);
-        self.hasher.hash(&bytes[..len]);
-        self.hashed += len;
+    pub fn is_full(&self) -> bool {
+        self.hashed >= self.limit
     }
 
-    pub fn finalize(self) -> String {
+    pub fn hash(&mut self, bytes: &[u8]) -> Result<(), DKIMError> {
+        let remain = self.limit.saturating_sub(self.hashed);
+        let len = bytes.len().min(remain);
+        if len == 0 {
+            return Ok(());
+        }
+        self.hasher.hash(&bytes[..len])?;
+        self.hashed += len;
+        Ok(())
+    }
+
+    pub fn finalize(self) -> Result<String, DKIMError> {
         self.hasher.finalize()
     }
 
     #[cfg(test)]
-    pub fn finalize_bytes(self) -> Vec<u8> {
+    pub fn finalize_bytes(self) -> Result<Vec<u8>, DKIMError> {
         self.hasher.finalize_bytes()
     }
 }
 
 pub(crate) enum HashImpl {
-    Sha1(Sha1),
-    Sha256(Sha256),
+    OpenSsl(Hasher),
     #[cfg(test)]
     Copy(Vec<u8>),
 }
 
 impl HashImpl {
-    pub fn from_algo(algo: HashAlgo) -> Self {
-        match algo {
-            HashAlgo::RsaSha1 => Self::Sha1(Sha1::new()),
-            HashAlgo::RsaSha256 | HashAlgo::Ed25519Sha256 => Self::Sha256(Sha256::new()),
-        }
+    pub fn from_algo(algo: HashAlgo) -> Result<Self, DKIMError> {
+        let md = match algo {
+            HashAlgo::RsaSha1 => MessageDigest::sha1(),
+            HashAlgo::RsaSha256 | HashAlgo::Ed25519Sha256 => MessageDigest::sha256(),
+        };
+        Hasher::new(md).map(Self::OpenSsl).map_err(|err| {
+            DKIMError::UnknownInternalError(format!("failed to create hasher: {err}"))
+        })
     }
 
     #[cfg(test)]
@@ -66,30 +75,45 @@ impl HashImpl {
         Self::Copy(vec![])
     }
 
-    pub fn hash(&mut self, bytes: &[u8]) {
+    pub fn hash(&mut self, bytes: &[u8]) -> Result<(), DKIMError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         match self {
-            Self::Sha1(hasher) => hasher.update(bytes),
-            Self::Sha256(hasher) => hasher.update(bytes),
+            Self::OpenSsl(hasher) => hasher.update(bytes).map_err(|err| {
+                DKIMError::UnknownInternalError(format!("failed to update hash: {err}"))
+            }),
             #[cfg(test)]
-            Self::Copy(data) => data.extend_from_slice(bytes),
+            Self::Copy(data) => {
+                data.extend_from_slice(bytes);
+                Ok(())
+            }
         }
     }
 
-    pub fn finalize(self) -> String {
+    pub fn finalize(self) -> Result<String, DKIMError> {
         match self {
-            Self::Sha1(hasher) => BASE64.encode(&hasher.finalize()),
-            Self::Sha256(hasher) => BASE64.encode(&hasher.finalize()),
+            Self::OpenSsl(mut hasher) => {
+                let digest = hasher.finish().map_err(|err| {
+                    DKIMError::UnknownInternalError(format!("failed to finalize hash: {err}"))
+                })?;
+                Ok(BASE64.encode(&digest))
+            }
             #[cfg(test)]
-            Self::Copy(data) => String::from_utf8_lossy(&data).into(),
+            Self::Copy(data) => Ok(String::from_utf8_lossy(&data).into()),
         }
     }
 
-    pub fn finalize_bytes(self) -> Vec<u8> {
+    pub fn finalize_bytes(self) -> Result<Vec<u8>, DKIMError> {
         match self {
-            Self::Sha1(hasher) => hasher.finalize().to_vec(),
-            Self::Sha256(hasher) => hasher.finalize().to_vec(),
+            Self::OpenSsl(mut hasher) => {
+                let digest = hasher.finish().map_err(|err| {
+                    DKIMError::UnknownInternalError(format!("failed to finalize hash: {err}"))
+                })?;
+                Ok(digest.to_vec())
+            }
             #[cfg(test)]
-            Self::Copy(data) => data,
+            Self::Copy(data) => Ok(data),
         }
     }
 }
@@ -106,14 +130,14 @@ pub(crate) fn compute_body_hash<'a>(
     let limit = length.unwrap_or(usize::MAX);
 
     let mut hasher = LimitHasher {
-        hasher: HashImpl::from_algo(hash_algo),
+        hasher: HashImpl::from_algo(hash_algo)?,
         limit,
         hashed: 0,
     };
 
-    canonicalization_type.canon_body(body.as_bytes(), &mut hasher);
+    canonicalization_type.canon_body(body.as_bytes(), &mut hasher)?;
 
-    Ok(hasher.finalize())
+    hasher.finalize()
 }
 
 /// Holds a list of header names, normalized to lower case
@@ -210,7 +234,7 @@ pub(crate) fn compute_headers_hash(
     signature_header_name: &str,
 ) -> Result<Vec<u8>, DKIMError> {
     let mut input = Vec::new();
-    let mut hasher = HashImpl::from_algo(hash_algo);
+    let mut hasher = HashImpl::from_algo(hash_algo)?;
 
     for header in header_list {
         canonicalization_type.canon_header_into(
@@ -239,9 +263,8 @@ pub(crate) fn compute_headers_hash(
     }
     tracing::debug!("headers to hash: {:?}", input);
 
-    hasher.hash(&input);
-    let hash = hasher.finalize_bytes();
-    Ok(hash)
+    hasher.hash(&input)?;
+    hasher.finalize_bytes()
 }
 
 #[cfg(test)]
