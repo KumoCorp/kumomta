@@ -65,6 +65,11 @@
     "doc": "Caches glob results by glob pattern"
   },
   {
+    "name": "mta_sts_failed_discovery",
+    "capacity": 65536,
+    "doc": "Caches the error from a failed policy discovery by domain"
+  },
+  {
     "name": "mta_sts_policy",
     "capacity": 65536,
     "doc": "Caches MTA-STS policy information by domain"
