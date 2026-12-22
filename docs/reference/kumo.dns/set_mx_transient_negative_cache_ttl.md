@@ -4,7 +4,7 @@
 kumo.dns.set_mx_transient_negative_cache_ttl(DURATION)
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Set the negative cache TTL used when an MX resolution fails without an
 authoritative answer: a query timeout, a SERVFAIL or other failure response, or

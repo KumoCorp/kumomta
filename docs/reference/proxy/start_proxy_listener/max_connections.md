@@ -1,6 +1,6 @@
 # max_connections
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Specifies the maximum number of concurrent client connections permitted to
 this listener. Connections accepted above this limit are closed immediately,

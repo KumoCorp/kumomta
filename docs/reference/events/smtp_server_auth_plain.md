@@ -31,7 +31,7 @@ The event handler receives the following parameters:
   event handlers. See [Connection Metadata](../connectionmeta.md)
   for more information. {{since('2023.08.22-4d895015', inline=True)}}
 * *mechanism* - the SASL mechanism the client authenticated with, either
-  `"PLAIN"` or `"LOGIN"`. {{since('dev', inline=True)}}
+  `"PLAIN"` or `"LOGIN"`. {{since('2026.12.14-73ab3827', inline=True)}}
 
 Note that [PLAIN SASL](https://www.rfc-editor.org/rfc/rfc4616) allows for *authz*
 to be empty.  KumoMTA will assume the same value as *authc* in that case, so
@@ -111,7 +111,7 @@ end)
 
 ## AUTH LOGIN
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 When the listener's
 [smtp_auth_mechanisms](../kumo/start_esmtp_listener/smtp_auth_mechanisms.md)

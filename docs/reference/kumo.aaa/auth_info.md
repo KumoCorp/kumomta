@@ -19,7 +19,7 @@ The following fields may be present in an AuthInfo object:
       `authc` field, the authenticated identity.
     * `SmtpAuthLogin` - the identity is the username from an SMTP AUTH LOGIN
       exchange, which has no separate authorization identity.
-      {{since('dev', inline=True)}}
+      {{since('2026.12.14-73ab3827', inline=True)}}
     * `HttpBasicAuth` - the identity came from an HTTP Basic auth header
     * `BearerToken` - the identity came from an HTTP Bearer token
     * `ProxyAuthRfc1929` - the identity came from a SOCKS 5 RFC 1929 authentication packet

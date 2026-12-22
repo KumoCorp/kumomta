@@ -1,6 +1,6 @@
 # max_mx_addresses_per_host
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 The largest number of addresses to retain from one MX host.
 

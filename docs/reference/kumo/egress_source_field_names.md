@@ -4,7 +4,7 @@
 local names = kumo.egress_source_field_names()
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Returns the names of the options accepted by
 [kumo.make_egress_source](make_egress_source/index.md), as an array of strings.

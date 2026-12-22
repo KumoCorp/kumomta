@@ -4,7 +4,7 @@
 local names = kumo.queue_config_field_names()
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Returns the names of the options accepted by
 [kumo.make_queue_config](make_queue_config/index.md), as an array of strings.

@@ -366,7 +366,7 @@ pub struct EgressPathConfig {
     #[serde(default)]
     pub ip_lookup_strategy: IpLookupStrategy,
 
-    /// {{since('dev')}}
+    /// {{since('2026.12.14-73ab3827')}}
     /// The largest number of candidate addresses to retain in the connection
     /// plan that is built for a delivery attempt. MX resolution expands each
     /// MX host to every one of its `A`/`AAAA` addresses. Neither DNS nor SMTP
@@ -382,7 +382,7 @@ pub struct EgressPathConfig {
     )]
     pub max_mx_plan_size: usize,
 
-    /// {{since('dev')}}
+    /// {{since('2026.12.14-73ab3827')}}
     /// The largest number of addresses to retain from one MX host, applied
     /// before `max_mx_plan_size`. Caps the `A`/`AAAA` RRset of one host so that
     /// a host publishing a very large address set cannot crowd the plan with

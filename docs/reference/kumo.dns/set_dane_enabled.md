@@ -4,7 +4,7 @@
 kumo.dns.set_dane_enabled(ENABLED)
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Controls whether MX resolution probes
 [DANE](https://datatracker.ietf.org/doc/html/rfc7672) `TLSA` records to

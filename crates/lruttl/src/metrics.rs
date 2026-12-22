@@ -113,7 +113,7 @@ declare_metric! {
 /// populate that approaches that deadline is the direct cause of a lookup
 /// timeout for that cache.
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 ///
 #[doc = extra!()]
 pub(crate) static CACHE_POPULATE_DURATION: HistogramVec(

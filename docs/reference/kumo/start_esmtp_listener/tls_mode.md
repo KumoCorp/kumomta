@@ -1,6 +1,6 @@
 # tls_mode
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Selects how TLS is established on connections accepted by this listener.
 

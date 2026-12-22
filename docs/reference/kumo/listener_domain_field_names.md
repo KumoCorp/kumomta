@@ -4,7 +4,7 @@
 local names = kumo.listener_domain_field_names()
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Returns the names of the options accepted by
 [kumo.make_listener_domain](make_listener_domain/index.md), as an array of

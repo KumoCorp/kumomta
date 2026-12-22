@@ -37,7 +37,7 @@ declare_metric! {
 /// to pick them up. A sustained non-zero value means the pool's workers
 /// cannot keep up with the work scheduled on that pool.
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static GLOBAL_QUEUE_DEPTH: IntGaugeVec(
         "thread_pool_global_queue_depth",
         &["pool"]);
@@ -46,7 +46,7 @@ static GLOBAL_QUEUE_DEPTH: IntGaugeVec(
 declare_metric! {
 /// number of tasks currently alive in a thread pool
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static ALIVE_TASKS: IntGaugeVec(
         "thread_pool_alive_tasks",
         &["pool"]);
@@ -57,7 +57,7 @@ declare_metric! {
 /// tasks, summed across its workers. Refreshed once per second by the
 /// runtime metrics sampler.
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static BUSY_SECONDS: CounterVec(
         "thread_pool_busy_seconds",
         &["pool"]);
@@ -67,7 +67,7 @@ declare_metric! {
 /// number of threads in a thread pool's blocking pool, which runs
 /// spawn_blocking work and file IO
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static BLOCKING_THREADS: IntGaugeVec(
         "thread_pool_blocking_threads",
         &["pool"]);
@@ -76,7 +76,7 @@ static BLOCKING_THREADS: IntGaugeVec(
 declare_metric! {
 /// number of idle threads in a thread pool's blocking pool
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static IDLE_BLOCKING_THREADS: IntGaugeVec(
         "thread_pool_idle_blocking_threads",
         &["pool"]);
@@ -86,7 +86,7 @@ declare_metric! {
 /// number of blocking tasks waiting for a thread in a thread pool's
 /// blocking pool
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 static BLOCKING_QUEUE_DEPTH: IntGaugeVec(
         "thread_pool_blocking_queue_depth",
         &["pool"]);

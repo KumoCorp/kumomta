@@ -1,6 +1,6 @@
 # max_mx_plan_size
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 The largest number of candidate addresses to retain in the connection plan
 that is built when delivering to a site.

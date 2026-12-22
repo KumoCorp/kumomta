@@ -45,7 +45,7 @@ declare_metric! {
 /// Total number of connections closed immediately for exceeding the
 /// `max_connections` limit of the listener.
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 pub static TOTAL_CONNECTIONS_DENIED: CounterRegistry<ListenerKey>(
     "proxy_connections_denied_total"
 );
@@ -55,7 +55,7 @@ declare_metric! {
 /// Total number of accept() errors that caused the listener to pause before
 /// retrying, such as file-descriptor exhaustion.
 ///
-/// {{since('dev')}}
+/// {{since('2026.12.14-73ab3827')}}
 pub static TOTAL_ACCEPT_ERRORS: CounterRegistry<ListenerKey>(
     "proxy_accept_errors_total"
 );

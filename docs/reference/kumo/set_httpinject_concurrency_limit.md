@@ -4,7 +4,7 @@
 kumo.set_httpinject_concurrency_limit(N)
 ```
 
-{{since('dev')}}
+{{since('2026.12.14-73ab3827')}}
 
 Bounds the number of HTTP injection requests that may be processed
 concurrently. *N* is the maximum number of in-flight requests and must be at

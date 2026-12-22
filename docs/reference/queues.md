@@ -157,7 +157,7 @@ different host sets the same name by combining hostname labels independently:
 MX hosts: a.x.example, b.x.example, c.y.example
 ```
 
-| Earlier releases | {{since('dev', inline=True)}} |
+| Earlier releases | {{since('2026.12.14-73ab3827', inline=True)}} |
 | --- | --- |
 | `(a|b|c).(x|y).example` | `((a|b).x|c.y).example` |
 
