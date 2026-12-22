@@ -33,6 +33,13 @@ across multiple HTTP requests.
         detection. Only enable this in development or testing environments,
         never in production.
 
+* `source_address` - optional string holding an IPv4 or IPv6 address. Binds
+  outgoing connections made by the client to that local address. The address
+  must be configured on the host. It is used only for destinations of the same
+  address family; a mismatch, such as an IPv4 `source_address` with an IPv6
+  destination, falls back to the source address chosen by the operating system.
+  {{since('dev', inline=True)}}
+
 ```lua
 local response = kumo.http.build_client({}):get('https://example.com/'):send()
 print(response:status_code(), response:status_reason())

@@ -14,6 +14,10 @@
    [smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
    listener option to accept the listed SMTP `AUTH` mechanisms before TLS.
 
+ * New `source_address` option for
+   [kumo.http.build_client](../reference/kumo.http/build_client.md) to bind
+   outgoing HTTP connections to a specific local IP address.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
