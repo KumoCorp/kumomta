@@ -18,6 +18,11 @@
    [kumo.http.build_client](../reference/kumo.http/build_client.md) to bind
    outgoing HTTP connections to a specific local IP address.
 
+ * Added build support for RHEL 10 and its derivatives (AlmaLinux 10, Rocky
+   Linux 10). `get-deps.sh` now installs `valkey` where `redis` is no longer
+   provided by the distro, and the redis-based tests will use `valkey-server`
+   and `valkey-cli` when the `redis-*` executables are not available.
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
