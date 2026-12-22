@@ -18,6 +18,12 @@
    [kumo.http.build_client](../reference/kumo.http/build_client.md) to bind
    outgoing HTTP connections to a specific local IP address.
 
+ * Decoding unstructured header values, such as `Subject`, is roughly 6x
+   faster. This benefits
+   [msg:get_all_headers](../reference/message/get_all_headers.md) and every
+   log record that includes message headers.
+   Thanks to @bjarn! #730
+
 ## Fixes
 
  * The community shaping rules for Gmail were attached to a `gmail` provider
