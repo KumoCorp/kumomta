@@ -42,3 +42,12 @@
    often than in affected releases, and rules whose period is longer will
    trigger more often. This behavior was a regression introduced in
    `2025.05.06-b29689af`.
+
+ * When the TSA daemon disappeared without closing the connection, kumod
+   didn't notice and no longer received suspensions and bounces from it
+   until it was restarted. TCP keepalive is now enabled for
+   [kumo.http.connect_websocket](../reference/kumo.http/connect_websocket.md),
+   so that kumod reconnects after about 2 minutes. Thanks to @bjarn! #740
+
+ * `kumo.http.connect_websocket`: a ping from the server caused a panic in
+   `recv` and `recv_batch`. Thanks to @bjarn! #740
