@@ -72,7 +72,7 @@ if "ubuntu" in container:
         doc_tool_commands += [
             # zensical, installed as a standalone tool.
             "python3 -m venv /opt/zensical"
-            " && /opt/zensical/bin/pip install --no-cache-dir zensical==0.0.62"
+            " && /opt/zensical/bin/pip install --no-cache-dir zensical==0.1.7"
             " && ln -s /opt/zensical/bin/zensical /usr/local/bin/zensical",
             # mkdocs with the material theme and the plugins the docs config
             # loads. The click reinstall works around
