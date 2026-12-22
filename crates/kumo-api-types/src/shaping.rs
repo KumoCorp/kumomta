@@ -1309,6 +1309,7 @@ impl ProviderEntry {
     fn merge_from(&mut self, mut other: Self) {
         if other.replace_base {
             self.provider_connection_limit = other.provider_connection_limit;
+            self.provider_max_message_rate = other.provider_max_message_rate;
             self.matches = other.matches;
             self.params = other.params;
             self.sources = other.sources;
@@ -1316,6 +1317,9 @@ impl ProviderEntry {
         } else {
             if other.provider_connection_limit.is_some() {
                 self.provider_connection_limit = other.provider_connection_limit;
+            }
+            if other.provider_max_message_rate.is_some() {
+                self.provider_max_message_rate = other.provider_max_message_rate;
             }
 
             toml_table_merge_from(&mut self.params, &other.params);
@@ -1891,6 +1895,58 @@ provider_source_selection_rate = "500/d,max_burst=1"
 }
 "#
         );
+    }
+
+    #[tokio::test]
+    async fn test_provider_max_message_rate_merge() {
+        const PROVIDER: &str = "[provider.example]\n";
+        const MATCH: &str = "match = [{DomainSuffix = \"example.com\"}]\n";
+        const REPLACE: &str = "replace_base = true\nmatch = [{DomainSuffix = \"example.com\"}]\n";
+        const BASE_RATE: &str = "provider_max_message_rate = \"10000/h\"\n";
+        const NEW_RATE: &str = "provider_max_message_rate = \"50000/h\"\n";
+
+        let cases = [
+            ("merge adds rate", "", "", NEW_RATE, Some("50000/h")),
+            (
+                "merge overrides rate",
+                BASE_RATE,
+                "",
+                NEW_RATE,
+                Some("50000/h"),
+            ),
+            ("merge keeps rate", BASE_RATE, "", "", Some("10000/h")),
+            (
+                "replacement overrides rate",
+                BASE_RATE,
+                REPLACE,
+                NEW_RATE,
+                Some("50000/h"),
+            ),
+            ("replacement clears rate", BASE_RATE, REPLACE, "", None),
+        ];
+
+        for (case, base_rate, replace, overlay_rate, expected_rate) in cases {
+            let base = format!("{PROVIDER}{MATCH}{base_rate}");
+            let overlay = format!("{PROVIDER}{replace}{overlay_rate}");
+            let shaping = make_shaping_configs(&[&base, &overlay]).await;
+            let resolved = shaping
+                .get_egress_path_config("example.com", "source", "site")
+                .await
+                .finish()
+                .unwrap();
+
+            assert_eq!(
+                resolved.params.provider_name.as_deref(),
+                Some("example"),
+                "{case}"
+            );
+            let actual_rate = resolved
+                .params
+                .additional_message_rate_throttles
+                .get("shaping-provider-example-source-rate")
+                .map(ThrottleSpec::as_string);
+            assert_eq!(actual_rate.as_deref(), expected_rate, "{case}");
+        }
     }
 
     #[tokio::test]
