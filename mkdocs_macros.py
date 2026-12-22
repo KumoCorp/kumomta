@@ -3,6 +3,8 @@ import glob
 import os
 import subprocess
 
+import jinja2
+
 # Path to the toml2jsonc helper. The docker-based mkdocs image copies it to
 # /util/toml2jsonc; an in-image build overrides this to point at the binary it
 # built from the workspace.
@@ -15,7 +17,11 @@ def define_env(env):
     #
     # Set inline=True when you want to define a simple inline version indicator,
     # such as when emitting information into a table row.
-    def since(vers, indent=False, inline=False):
+    #
+    # The page comes from the template context because zensical's macro env
+    # has no `page` attribute.
+    @jinja2.pass_context
+    def since(ctx, vers, indent=False, inline=False):
 
         scope = "section"
         expanded = ""
@@ -34,7 +40,7 @@ def define_env(env):
             # Determine the relative path traversal to the root,
             # so that we can emit the link to the install page
 
-            page_url = env.page.url
+            page_url = ctx["page"].url
             # Annoying dance because we don't know if we are `foo/index.md` or `foo.md`
             # the url for both is `/foo/` but the number of `../` we need to emit for
             # them is different.  Make an educated guess about which we are processing.
