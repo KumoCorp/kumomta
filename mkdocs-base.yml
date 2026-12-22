@@ -7,6 +7,22 @@ repo_name: KumoCorp/kumomta
 edit_uri: edit/main/docs/
 docs_dir: docs
 site_dir: gh_pages
+# _index.md is the source that docs/generate-toc.py copies into each
+# generated index.md, so it must not also be published as its own page.
+# The rest are the scripts that generate the docs, and the theme overrides
+# that theme.custom_dir loads.
+exclude_docs: |
+  _index.md
+  /Dockerfile
+  /build.sh
+  /generate-toc.py
+  /update-metrics.py
+  /update-openapi.sh
+  /overrides/
+# docs/rustapi is a symlink to target/doc; zensical only follows symlinks
+# into watched directories.
+watch:
+  - target/doc
 strict: true
 theme:
   name: material
@@ -59,12 +75,6 @@ plugins:
       fallback_to_build_date: true
   - macros:
       module_name: mkdocs_macros
-  - exclude:
-      glob:
-        - "**/_index.md"
-        - "generate_toc.py"
-        - "build.sh"
-        - "SUMMARY.md"
   - tags:
 
 extra_css:
