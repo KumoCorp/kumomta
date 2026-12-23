@@ -10,8 +10,11 @@ kumo.on(
 Called by the ESMTP server in response to the client issuing an `"AUTH PLAIN"`
 authentication attempt.
 
-KumoMTA will only allow `AUTH PLAIN` once STARTTLS has been successfully
-enabled for the session.
+KumoMTA requires STARTTLS to be successfully enabled for the session before it
+allows `AUTH PLAIN`, unless `PLAIN` is listed in
+[smtp_auth_mechanisms_without_tls](../kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md),
+but you should work to secure those clients rather than deploy an
+insecure authentication method.
 
 This event also validates `"AUTH LOGIN"` attempts. See [AUTH LOGIN](#auth-login)
 below.

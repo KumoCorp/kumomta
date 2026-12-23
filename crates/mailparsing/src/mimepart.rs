@@ -1,4 +1,4 @@
-use crate::header::{HeaderParseResult, MessageConformance};
+use crate::header::MessageConformance;
 use crate::headermap::HeaderMap;
 use crate::strings::IntoSharedString;
 use crate::{
@@ -189,8 +189,8 @@ impl<'a> MimePart<'a> {
     where
         S: IntoSharedString<'a>,
     {
-        let (bytes, base_conformance) = bytes.into_shared_string();
-        Self::parse_impl(bytes, base_conformance, true, 0)
+        let bytes = bytes.into_shared_string();
+        Self::parse_impl(bytes, true, 0)
     }
 
     /// Obtain a version of self that has a static lifetime
@@ -209,23 +209,16 @@ impl<'a> MimePart<'a> {
 
     fn parse_impl(
         bytes: SharedString<'a>,
-        base_conformance: MessageConformance,
         is_top_level: bool,
         nesting_depth: usize,
     ) -> Result<Self> {
-        let HeaderParseResult {
-            headers,
-            body_offset,
-            overall_conformance: mut conformance,
-        } = Header::parse_headers(bytes.clone())?;
-
-        conformance |= base_conformance;
+        let parsed = Header::parse_headers(bytes.clone())?;
+        let mut conformance = parsed.overall_conformance();
+        let body_offset = parsed.body_offset();
+        let headers = parsed.into_headers();
 
         let body_len = bytes.len();
 
-        if !bytes.as_bytes().is_ascii() {
-            conformance.set(MessageConformance::NEEDS_TRANSFER_ENCODING, true);
-        }
         {
             let mut prev = 0;
             for idx in memchr::memchr_iter(b'\n', bytes.as_bytes()) {
@@ -242,21 +235,7 @@ impl<'a> MimePart<'a> {
         );
 
         if is_top_level {
-            conformance.set(
-                MessageConformance::MISSING_DATE_HEADER,
-                !matches!(headers.date(), Ok(Some(_))),
-            );
-            conformance.set(
-                MessageConformance::MISSING_MESSAGE_ID_HEADER,
-                !matches!(headers.message_id(), Ok(Some(_))),
-            );
-            conformance.set(
-                MessageConformance::MISSING_MIME_VERSION,
-                match headers.mime_version() {
-                    Ok(Some(v)) => v != "1.0",
-                    _ => true,
-                },
-            );
+            conformance |= headers.header_presence_conformance();
         }
 
         let mut part = Self {
@@ -338,7 +317,6 @@ impl<'a> MimePart<'a> {
 
                     let child = Self::parse_impl(
                         raw_body.slice(part_start..part_end),
-                        MessageConformance::default(),
                         false,
                         nesting_depth + 1,
                     )?;
@@ -1382,6 +1360,54 @@ impl<'a> DecodedBody<'a> {
 mod test {
     use super::*;
     use std::fmt::Write;
+
+    #[test]
+    fn header_presence_conformance_cases() {
+        let hp = |s: &str| {
+            Header::parse_headers(s)
+                .unwrap()
+                .headers()
+                .header_presence_conformance()
+        };
+        let three = MessageConformance::MISSING_DATE_HEADER
+            | MessageConformance::MISSING_MESSAGE_ID_HEADER
+            | MessageConformance::MISSING_MIME_VERSION;
+
+        let all_present =
+            "Date: Tue, 1 Jul 2003 10:52:37 +0200\r\nMessage-ID: <a@b.com>\r\nMIME-Version: 1.0\r\n\r\nx";
+        let no_date = "Message-ID: <a@b.com>\r\nMIME-Version: 1.0\r\n\r\nx";
+        let no_msgid = "Date: Tue, 1 Jul 2003 10:52:37 +0200\r\nMIME-Version: 1.0\r\n\r\nx";
+        let no_mime = "Date: Tue, 1 Jul 2003 10:52:37 +0200\r\nMessage-ID: <a@b.com>\r\n\r\nx";
+        let wrong_mime =
+            "Date: Tue, 1 Jul 2003 10:52:37 +0200\r\nMessage-ID: <a@b.com>\r\nMIME-Version: 2.0\r\n\r\nx";
+        let malformed = "Date: bogus\r\nMessage-ID: <<a@b.com>>\r\nMIME-Version: 1.0\r\n\r\nx";
+
+        assert_eq!(hp(all_present), MessageConformance::empty());
+        assert_eq!(hp(no_date), MessageConformance::MISSING_DATE_HEADER);
+        assert_eq!(hp(no_msgid), MessageConformance::MISSING_MESSAGE_ID_HEADER);
+        assert_eq!(hp(no_mime), MessageConformance::MISSING_MIME_VERSION);
+        assert_eq!(hp(wrong_mime), MessageConformance::MISSING_MIME_VERSION);
+        assert_eq!(
+            hp(malformed),
+            MessageConformance::MISSING_DATE_HEADER | MessageConformance::MISSING_MESSAGE_ID_HEADER
+        );
+
+        // A full parse must agree with the helper on these bits.
+        for case in [
+            all_present,
+            no_date,
+            no_msgid,
+            no_mime,
+            wrong_mime,
+            malformed,
+        ] {
+            assert_eq!(
+                hp(case),
+                MimePart::parse(case).unwrap().conformance() & three,
+                "case: {case:?}"
+            );
+        }
+    }
 
     fn nested_multipart(depth: usize) -> String {
         let mut message = "Subject: outer header\r\n".to_string();

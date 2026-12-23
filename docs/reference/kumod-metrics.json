@@ -282,27 +282,6 @@
     "pruning": "NonPruning"
   },
   {
-    "name": "dkim_signer_message_parse",
-    "help": "How many seconds it takes to parse messages as prep for signing.",
-    "doc": "Long durations may simply indicate that you have very large\nmessages passing through the system.",
-    "metric_type": "Histogram",
-    "label_names": [],
-    "buckets": [
-      0.005,
-      0.01,
-      0.025,
-      0.05,
-      0.1,
-      0.25,
-      0.5,
-      1.0,
-      2.5,
-      5.0,
-      10.0
-    ],
-    "pruning": "NonPruning"
-  },
-  {
     "name": "dkim_signer_sign",
     "help": "How many seconds it takes to dkim sign parsed messages.",
     "doc": "Long durations may indicate that the system is over-provisioned\nand has insufficient CPU.  You should check whether and how you\nmight have configured\n[kumo.dkim.set_signing_threads](../../kumo.dkim/set_signing_threads.md).",
@@ -889,6 +868,24 @@
     "help": "Total number of Message objects with body data loaded.",
     "doc": "Tracks how many messages have their `data` resident\nin memory.  This may be because they have not yet saved\nit, or because the message is being processed and the\ndata is either required to be in memory in order to\ndeliver the message, or because logging or other\npost-injection policy is configured to operate on\nthe message.",
     "metric_type": "Gauge",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "message_header_parse_cache_hit",
+    "help": "Number of header reads served from the per-message cached header parse.",
+    "doc": null,
+    "metric_type": "Counter",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "message_header_parse_cache_miss",
+    "help": "Number of header reads that had to parse the header block because the\nper-message cache was empty.",
+    "doc": null,
+    "metric_type": "Counter",
     "label_names": [],
     "buckets": [],
     "pruning": "NonPruning"

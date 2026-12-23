@@ -9,13 +9,28 @@ use rfc5321::ClientError;
 /// Start a sink daemon whose listener sets `smtp_auth_mechanisms` to
 /// `mechanisms`, or leaves it at its default when `mechanisms` is `None`
 async fn start(mechanisms: Option<&[&str]>) -> anyhow::Result<KumoDaemon> {
-    let env = match mechanisms {
-        Some(mechanisms) => vec![(
+    start_with_auth_config(mechanisms, None).await
+}
+
+/// Starts a sink daemon, optionally setting `smtp_auth_mechanisms_without_tls`
+/// to `without_tls` when it is `Some`.
+async fn start_with_auth_config(
+    mechanisms: Option<&[&str]>,
+    without_tls: Option<&[&str]>,
+) -> anyhow::Result<KumoDaemon> {
+    let mut env = vec![];
+    if let Some(mechanisms) = mechanisms {
+        env.push((
             "KUMOD_SMTP_AUTH_MECHANISMS".to_string(),
             serde_json::to_string(mechanisms)?,
-        )],
-        None => vec![],
-    };
+        ));
+    }
+    if let Some(without_tls) = without_tls {
+        env.push((
+            "KUMOD_SMTP_AUTH_MECHANISMS_WITHOUT_TLS".to_string(),
+            serde_json::to_string(without_tls)?,
+        ));
+    }
 
     KumoDaemon::spawn(KumoArgs {
         policy_file: "sink.lua".to_string(),
@@ -196,6 +211,62 @@ async fn auth_login_requires_tls() -> anyhow::Result<()> {
         })
         .await?;
     k9::assert_equal!(response.code, 524);
+
+    daemon.stop().await?;
+    Ok(())
+}
+
+/// Before TLS, EHLO advertises only the mechanisms listed in
+/// `smtp_auth_mechanisms_without_tls`, and only those mechanisms succeed when
+/// used with AUTH. Any mechanism left out still gets the 524 TLS-required
+/// rejection.
+#[tokio::test]
+async fn auth_without_tls_per_mechanism() -> anyhow::Result<()> {
+    let mut daemon = start_with_auth_config(Some(&["PLAIN", "LOGIN"]), Some(&["PLAIN"])).await?;
+
+    let mut client = daemon.smtp_client("localhost").await?;
+    k9::assert_equal!(
+        client
+            .capabilities()
+            .get("AUTH")
+            .and_then(|cap| cap.param.as_deref()),
+        Some("PLAIN")
+    );
+    assert!(client.capabilities().contains_key("STARTTLS"));
+
+    let response = client
+        .send_command(&Command::Auth {
+            sasl_mech: "LOGIN".to_string(),
+            initial_response: None,
+        })
+        .await?;
+    k9::assert_equal!(response.code, 524);
+
+    client
+        .auth_plain("daniel", Some("tiger"))
+        .await
+        .context("auth_plain")?;
+
+    daemon.stop().await?;
+    Ok(())
+}
+
+/// Verifies that a mechanism listed only in `smtp_auth_mechanisms_without_tls`
+/// is neither advertised nor accepted.
+#[tokio::test]
+async fn auth_without_tls_requires_enabled_mechanism() -> anyhow::Result<()> {
+    let mut daemon = start_with_auth_config(Some(&["PLAIN"]), Some(&["LOGIN"])).await?;
+
+    let mut client = daemon.smtp_client("localhost").await?;
+    k9::assert_equal!(client.capabilities().get("AUTH"), None);
+
+    let response = client
+        .send_command(&Command::Auth {
+            sasl_mech: "LOGIN".to_string(),
+            initial_response: None,
+        })
+        .await?;
+    k9::assert_equal!(response.code, 504);
 
     daemon.stop().await?;
     Ok(())

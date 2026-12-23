@@ -1,5 +1,5 @@
 ---
-description: "Set up SMTP AUTH for injection with smtp_server_auth_plain — use AUTH PLAIN, TLS required, and why trusted hosts skip authentication."
+description: "Set up SMTP AUTH for injection with smtp_server_auth_plain — use AUTH PLAIN, TLS required by default, and why trusted hosts skip authentication."
 ---
 
 # How Do I Set Up SMTP AUTH for Injection?
@@ -29,9 +29,19 @@ Three things to watch for:
 
 KumoMTA uses AUTH PLAIN by default. `AUTH LOGIN` is a deprecated legacy mechanism and should be avoided. It is disabled unless it is listed in [smtp_auth_mechanisms](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms.md).
 
-## TLS is required for AUTH
+## TLS is required for AUTH by default
 
-Authentication is only offered and accepted over a TLS-protected connection (after STARTTLS). KumoMTA will not accept `AUTH PLAIN` credentials over a cleartext connection, because they are only base64-encoded. If you see no auth attempts at all, confirm the client is negotiating STARTTLS first.
+By default, a TLS-protected connection (after STARTTLS) is required for
+authentication to be offered and accepted. KumoMTA will not accept `AUTH PLAIN`
+credentials over a cleartext connection, because they are only base64-encoded.
+If you see no auth attempts at all, confirm the client is negotiating STARTTLS
+first.
+
+For trusted networks you can permit specific mechanisms without TLS by listing
+them in
+[smtp_auth_mechanisms_without_tls](../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md),
+but you should work to secure those clients rather than deploy an insecure
+authentication method.
 
 ## Trusted hosts skip authentication
 

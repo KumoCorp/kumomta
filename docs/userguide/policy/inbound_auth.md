@@ -6,7 +6,13 @@ description: "Check inbound SMTP AUTH in KumoMTA over TLS, validating relay user
 When hosting relay users it is important to protect your infrastructure from malicious senders, often without the ability to allowlist the IP addresses of legitimate users. In such environments, it is critical to set up SMTP Authentication to validate injecting hosts before relaying their mail.
 
 !!! note
-    Authentication in KumoMTA can only occur on a TLS protected connection after `STARTTLS` has successfully been processed. This is because AUTH PLAIN credentials can be decoded and should not be sent over an open connection.
+    By default, authentication in KumoMTA can only occur on a TLS protected
+    connection after `STARTTLS` has successfully been processed. AUTH PLAIN
+    credentials can be decoded and should not be sent over an open connection.
+    For trusted networks,
+    [smtp_auth_mechanisms_without_tls](../../reference/kumo/start_esmtp_listener/smtp_auth_mechanisms_without_tls.md)
+    permits the mechanisms it lists without TLS, but you should work to secure
+    those clients.
 
 ## Checking Authentication Against a Static User Table
 

@@ -7,6 +7,7 @@ use reqwest::header::HeaderMap;
 use reqwest::{Body, Client, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
@@ -26,6 +27,8 @@ struct ClientOptions {
     timeout: Option<Duration>,
     #[serde(default)]
     accept_invalid_certs: Option<bool>,
+    #[serde(default)]
+    source_address: Option<IpAddr>,
 }
 
 #[derive(Clone)]
@@ -544,6 +547,10 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
 
             if let Some(accept_invalid_certs) = options.accept_invalid_certs {
                 builder = builder.danger_accept_invalid_certs(accept_invalid_certs)
+            }
+
+            if let Some(source_address) = options.source_address {
+                builder = builder.local_address(source_address);
             }
 
             let client = builder.build().map_err(any_err)?;

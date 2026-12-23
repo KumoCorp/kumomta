@@ -650,7 +650,7 @@ fn test_crlf_injection_via_display_name() {
     let header_block = format!("From: {encoded}\r\n\r\n");
     let parsed = crate::Header::parse_headers(header_block).unwrap();
     let names: Vec<String> = parsed
-        .headers
+        .headers()
         .iter()
         .map(|h| h.get_name().to_string())
         .collect();
@@ -683,7 +683,7 @@ fn test_bare_lf_injection_via_display_name() {
     let header_block = format!("From: {encoded}\r\n\r\n");
     let parsed = crate::Header::parse_headers(header_block).unwrap();
     let names: Vec<String> = parsed
-        .headers
+        .headers()
         .iter()
         .map(|h| h.get_name().to_string())
         .collect();

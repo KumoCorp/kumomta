@@ -21,7 +21,8 @@ use kumo_prometheus::declare_metric;
 #[cfg(feature = "impl")]
 use mailparsing::{AuthenticationResult, AuthenticationResults, EncodeHeaderValue};
 use mailparsing::{
-    CheckFixSettings, DecodedBody, Header, HeaderParseResult, MessageConformance, MimePart,
+    CheckFixSettings, DecodedBody, Header, HeaderParseResult, MailParsingError, MessageConformance,
+    MimePart, SharedString,
 };
 #[cfg(feature = "impl")]
 use mlua::{IntoLua, LuaSerdeExt, UserData, UserDataMethods};
@@ -88,6 +89,17 @@ static DATA_COUNT: IntGauge("message_data_resident_count");
 }
 
 static NO_DATA: LazyLock<Arc<Box<[u8]>>> = LazyLock::new(|| Arc::new(vec![].into_boxed_slice()));
+
+declare_metric! {
+/// Number of header reads served from the per-message cached header parse.
+static HEADER_PARSE_CACHE_HIT: IntCounter("message_header_parse_cache_hit");
+}
+
+declare_metric! {
+/// Number of header reads that had to parse the header block because the
+/// per-message cache was empty.
+static HEADER_PARSE_CACHE_MISS: IntCounter("message_header_parse_cache_miss");
+}
 
 declare_metric! {
 /// How many seconds it takes to save a message to spool.
@@ -243,6 +255,7 @@ impl ResidentData {
 struct MessageInner {
     metadata: Option<ResidentMeta>,
     data: Option<ResidentData>,
+    parsed_headers: Option<Box<Result<HeaderParseResult<'static>, MailParsingError>>>,
     flags: MessageFlags,
     num_attempts: u16,
     due: Option<DateTime<Utc>>,
@@ -262,6 +275,7 @@ impl MessageInner {
 
     /// Installs `data` as the resident body, or clears it when `data` is empty.
     fn set_data(&mut self, data: Arc<Box<[u8]>>) {
+        self.parsed_headers = None;
         if data.is_empty() {
             self.data = None;
         } else if let Some(resident) = &mut self.data {
@@ -474,6 +488,7 @@ impl Message {
                         schedule: None,
                     }))),
                     data: ResidentData::maybe(data),
+                    parsed_headers: None,
                     flags: MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
@@ -508,6 +523,7 @@ impl Message {
                 inner: Mutex::new(MessageInner {
                     metadata: Some(ResidentMeta::new(Box::new(metadata))),
                     data: None,
+                    parsed_headers: None,
                     flags,
                     num_attempts: 0,
                     due: None,
@@ -531,6 +547,7 @@ impl Message {
                 inner: Mutex::new(MessageInner {
                     metadata: Some(ResidentMeta::new(Box::new(metadata))),
                     data: ResidentData::maybe(data),
+                    parsed_headers: None,
                     flags: flags | MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
@@ -837,6 +854,7 @@ impl Message {
             anyhow::bail!("Cannot shrink message: DATA_DIRTY");
         }
         if inner.data.take().is_some() {
+            inner.parsed_headers = None;
             did_shrink = true;
         }
         Ok(did_shrink)
@@ -855,6 +873,7 @@ impl Message {
             did_shrink = true;
         }
         if inner.data.take().is_some() {
+            inner.parsed_headers = None;
             did_shrink = true;
         }
         Ok(did_shrink)
@@ -960,6 +979,34 @@ impl Message {
             return Ok(self.get_data_maybe_not_loaded());
         }
         self.load_data().await
+    }
+
+    /// Runs `f` against the resident body's parsed header block.
+    ///
+    /// `f` runs under the inner lock and must not re-enter the message or
+    /// otherwise block. A failed parse is cached too: a later call gets the
+    /// same error without re-parsing.
+    async fn with_headers<R>(
+        &self,
+        f: impl FnOnce(&HeaderParseResult<'static>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        self.load_data_if_needed().await?;
+        let mut inner = self.msg_and_id.inner.lock();
+        if inner.parsed_headers.is_none() {
+            let parsed = Header::parse_headers(SharedString::from(inner.data_arc()));
+            inner.parsed_headers = Some(Box::new(parsed));
+            HEADER_PARSE_CACHE_MISS.inc();
+        } else {
+            HEADER_PARSE_CACHE_HIT.inc();
+        }
+        match inner
+            .parsed_headers
+            .as_deref()
+            .expect("parsed_headers filled above")
+        {
+            Ok(parsed) => f(parsed),
+            Err(err) => Err(err.clone().into()),
+        }
     }
 
     pub async fn load_meta(&self) -> anyhow::Result<()> {
@@ -1116,11 +1163,20 @@ impl Message {
         opt_resolver_name: Option<String>,
     ) -> anyhow::Result<AuthenticationResult> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
-        let data = self.data().await?;
-        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
-
-        let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
+        if parsed
+            .overall_conformance()
+            .contains(MessageConformance::NON_CANONICAL_LINE_ENDINGS)
+        {
+            return Ok(AuthenticationResult {
+                method: "arc".into(),
+                method_version: None,
+                result: "permerror".into(),
+                reason: Some("message has non-canonical line endings".into()),
+                props: Default::default(),
+            });
+        }
+        let message = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
 
         let arc = ARC::verify(&message, &**resolver).await;
         Ok(arc.authentication_result())
@@ -1135,9 +1191,8 @@ impl Message {
     ) -> anyhow::Result<()> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
         let data = self.data().await?;
-        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
-        let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
+        let message = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
         let arc = ARC::verify(&message, &**resolver).await;
 
         let headers = arc.seal(&message, auth_results, signer.signer())?;
@@ -1160,12 +1215,9 @@ impl Message {
         opt_resolver_name: Option<String>,
     ) -> anyhow::Result<Vec<AuthenticationResult>> {
         let resolver = get_resolver_instance(&opt_resolver_name)?;
-        let data = self.data().await?;
-        let bytes = mailparsing::SharedString::from(data.as_ref().as_ref());
-
-        let parsed = mailparsing::Header::parse_headers(bytes.clone())?;
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
         if parsed
-            .overall_conformance
+            .overall_conformance()
             .contains(MessageConformance::NON_CANONICAL_LINE_ENDINGS)
         {
             return Ok(vec![AuthenticationResult {
@@ -1176,7 +1228,7 @@ impl Message {
                 props: Default::default(),
             }]);
         }
-        let message = kumo_dkim::ParsedEmail::HeaderOnlyParse { bytes, parsed };
+        let message = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
 
         let results = kumo_dkim::verify_email_with_resolver(&message, &**resolver).await?;
         Ok(results)
@@ -1188,7 +1240,7 @@ impl Message {
     /// the message content.
     pub async fn parse(&self) -> anyhow::Result<MimePart<'static>> {
         let data = self.data().await?;
-        let owned_data = String::from_utf8_lossy(data.as_ref().as_ref()).to_string();
+        let owned_data = BString::new(data.as_ref().to_vec());
         Ok(MimePart::parse(owned_data)?)
     }
 
@@ -1234,63 +1286,74 @@ impl Message {
         &self,
         header_name: &str,
     ) -> anyhow::Result<Option<HeaderAddressList>> {
-        let data = self.data().await?;
-        let HeaderParseResult { headers, .. } =
-            mailparsing::Header::parse_headers(data.as_ref().as_ref())?;
-
-        match headers.get_first(header_name) {
-            Some(hdr) => {
-                let list = hdr.as_address_list()?;
-                let result: HeaderAddressList = list.into();
-                Ok(Some(result))
+        self.with_headers(|parsed| {
+            match parsed
+                .headers()
+                .iter()
+                .find(|hdr| header_name_matches(hdr, header_name))
+            {
+                Some(hdr) => {
+                    let list = hdr.as_address_list()?;
+                    let result: HeaderAddressList = list.into();
+                    Ok(Some(result))
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
-        }
+        })
+        .await
     }
 
     pub async fn get_first_named_header_value(
         &self,
         name: &str,
     ) -> anyhow::Result<Option<BString>> {
-        let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
-
-        match headers.get_first(name) {
-            Some(hdr) => Ok(Some(
-                hdr.as_unstructured()
-                    .unwrap_or_else(|_| hdr.get_raw_value().into()),
-            )),
-            None => Ok(None),
-        }
+        self.with_headers(|parsed| {
+            match parsed
+                .headers()
+                .iter()
+                .find(|hdr| header_name_matches(hdr, name))
+            {
+                Some(hdr) => Ok(Some(
+                    hdr.as_unstructured()
+                        .unwrap_or_else(|_| hdr.get_raw_value().into()),
+                )),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     pub async fn get_all_named_header_values(&self, name: &str) -> anyhow::Result<Vec<BString>> {
-        let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
-
-        let mut values = vec![];
-        for hdr in headers.iter_named(name) {
-            values.push(
-                hdr.as_unstructured()
-                    .unwrap_or_else(|_| hdr.get_raw_value().into()),
-            );
-        }
-        Ok(values)
+        self.with_headers(|parsed| {
+            let mut values = vec![];
+            for hdr in parsed
+                .headers()
+                .iter()
+                .filter(|hdr| header_name_matches(hdr, name))
+            {
+                values.push(
+                    hdr.as_unstructured()
+                        .unwrap_or_else(|_| hdr.get_raw_value().into()),
+                );
+            }
+            Ok(values)
+        })
+        .await
     }
 
     pub async fn get_all_headers(&self) -> anyhow::Result<Vec<(BString, BString)>> {
-        let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
-
-        let mut values = vec![];
-        for hdr in headers.iter() {
-            values.push((
-                hdr.get_name().into(),
-                hdr.as_unstructured()
-                    .unwrap_or_else(|_| hdr.get_raw_value().into()),
-            ));
-        }
-        Ok(values)
+        self.with_headers(|parsed| {
+            let mut values = vec![];
+            for hdr in parsed.headers().iter() {
+                values.push((
+                    hdr.get_name().into(),
+                    hdr.as_unstructured()
+                        .unwrap_or_else(|_| hdr.get_raw_value().into()),
+                ));
+            }
+            Ok(values)
+        })
+        .await
     }
 
     pub async fn retain_headers<F: FnMut(usize, &Header) -> bool>(
@@ -1298,21 +1361,22 @@ impl Message {
         mut func: F,
     ) -> anyhow::Result<()> {
         let data = self.data().await?;
-        let mut new_data = Vec::with_capacity(data.len());
-        let HeaderParseResult {
-            headers,
-            body_offset,
-            ..
-        } = Header::parse_headers(data.as_ref().as_ref())?;
-        for (idx, hdr) in headers.iter().enumerate() {
-            let retain = (func)(idx, hdr);
-            if !retain {
-                continue;
-            }
-            hdr.write_header(&mut new_data)?;
-        }
-        new_data.extend_from_slice(b"\r\n");
-        new_data.extend_from_slice(&data[body_offset..]);
+        let new_data = self
+            .with_headers(|parsed| {
+                let body_offset = parsed.body_offset();
+                let mut new_data = Vec::with_capacity(data.len());
+                for (idx, hdr) in parsed.headers().iter().enumerate() {
+                    let retain = (func)(idx, hdr);
+                    if !retain {
+                        continue;
+                    }
+                    hdr.write_header(&mut new_data)?;
+                }
+                new_data.extend_from_slice(b"\r\n");
+                new_data.extend_from_slice(&data[body_offset..]);
+                Ok(new_data)
+            })
+            .await?;
         self.assign_data(new_data);
         Ok(())
     }
@@ -1354,29 +1418,31 @@ impl Message {
             .map(CompiledImportHeaderSpec::compile)
             .collect::<anyhow::Result<_>>()?;
 
-        let data = self.data().await?;
-        let HeaderParseResult { headers, .. } = Header::parse_headers(data.as_ref().as_ref())?;
+        let (accumulators, indices_to_remove) = self
+            .with_headers(|parsed| {
+                let mut accumulators: Vec<PerSpecAccumulator> = compiled
+                    .iter()
+                    .map(|s| PerSpecAccumulator::new(s.match_mode))
+                    .collect();
+                let mut indices_to_remove: HashSet<usize> = HashSet::new();
 
-        let mut accumulators: Vec<PerSpecAccumulator> = compiled
-            .iter()
-            .map(|s| PerSpecAccumulator::new(s.match_mode))
-            .collect();
-        let mut indices_to_remove: HashSet<usize> = HashSet::new();
-
-        for (idx, hdr) in headers.iter().enumerate() {
-            let hdr_name = hdr.get_name();
-            for (spec_idx, spec) in compiled.iter().enumerate() {
-                if spec.matches(hdr_name) {
-                    let key = spec.target_key(&hdr.get_name_lossy());
-                    let value = hdr.as_unstructured()?.to_str_lossy().to_string();
-                    accumulators[spec_idx].record(key, value);
-                    if spec.remove {
-                        indices_to_remove.insert(idx);
+                for (idx, hdr) in parsed.headers().iter().enumerate() {
+                    let hdr_name = hdr.get_name();
+                    for (spec_idx, spec) in compiled.iter().enumerate() {
+                        if spec.matches(hdr_name) {
+                            let key = spec.target_key(&hdr.get_name_lossy());
+                            let value = hdr.as_unstructured()?.to_str_lossy().to_string();
+                            accumulators[spec_idx].record(key, value);
+                            if spec.remove {
+                                indices_to_remove.insert(idx);
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
-            }
-        }
+                Ok((accumulators, indices_to_remove))
+            })
+            .await?;
 
         for acc in accumulators {
             acc.write_to(self).await?;
@@ -1410,11 +1476,14 @@ impl Message {
 
     #[cfg(feature = "impl")]
     pub async fn dkim_sign(&self, signer: Signer) -> anyhow::Result<()> {
-        let data = self.data().await?;
+        let parsed = self.with_headers(|parsed| Ok(parsed.clone())).await?;
+        let mail = kumo_dkim::ParsedEmail::from_header_parse(parsed)?;
         let header = if let Some(runtime) = SIGN_POOL.get() {
-            runtime.spawn_blocking(move || signer.sign(&data)).await??
+            runtime
+                .spawn_blocking(move || signer.sign_parsed(&mail))
+                .await??
         } else {
-            signer.sign(&data)?
+            signer.sign_parsed(&mail)?
         };
         self.prepend_header(None, header.as_bytes()).await?;
         Ok(())
@@ -1508,6 +1577,24 @@ impl Message {
         fix: MessageConformance,
         settings: Option<&CheckFixSettings>,
     ) -> anyhow::Result<()> {
+        // When check and fix together only ask about missing Date,
+        // Message-ID, or MIME-Version headers, we can answer from the cached
+        // header parse instead of building the full MIME tree and decoding
+        // every part body.
+        let header_only = MessageConformance::MISSING_DATE_HEADER
+            | MessageConformance::MISSING_MESSAGE_ID_HEADER
+            | MessageConformance::MISSING_MIME_VERSION;
+        if (check | fix).difference(header_only).is_empty() {
+            let conformance = self
+                .with_headers(|parsed| Ok(parsed.headers().header_presence_conformance()))
+                .await?;
+            let rejects = check.difference(fix) & conformance;
+            let needs_fix = fix & conformance;
+            if rejects.is_empty() && needs_fix.is_empty() {
+                return Ok(());
+            }
+        }
+
         let data = self.data().await?;
         let data_bytes = data.as_ref().as_ref();
         let msg = MimePart::parse(data_bytes)?;
@@ -1550,6 +1637,10 @@ fn imported_header_name(name: &str) -> String {
 
 fn is_x_header(name: &[u8]) -> bool {
     name.starts_with_str("X-") || name.starts_with_str("x-")
+}
+
+fn header_name_matches(hdr: &Header, name: &str) -> bool {
+    hdr.get_name().eq_ignore_ascii_case(name.as_bytes())
 }
 
 #[derive(Default, Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -1813,9 +1904,7 @@ impl UserData for Message {
         });
 
         methods.add_async_method("parse_mime", |_lua, this, _: ()| async move {
-            let data = this.data().await.map_err(any_err)?;
-            let owned_data = BString::new(data.as_ref().to_vec());
-            let part = MimePart::parse(owned_data).map_err(any_err)?;
+            let part = this.parse().await.map_err(any_err)?;
             Ok(mod_mimepart::PartRef::new(part))
         });
 
@@ -2913,6 +3002,130 @@ Body\r
     }
 
     #[tokio::test]
+    async fn check_fix_conformance_present_headers_is_noop() {
+        let msg = new_msg_body(
+            "Date: Tue, 1 Jul 2003 10:52:37 +0200\r\n\
+Message-ID: <abc@example.com>\r\n\
+MIME-Version: 1.0\r\n\
+Subject: hi\r\n\r\nBody",
+        );
+        // Prime the header cache.
+        msg.get_first_named_header_value("Subject").await.unwrap();
+        let before = data_as_string(&msg);
+        let miss_before = HEADER_PARSE_CACHE_MISS.get();
+
+        msg.check_fix_conformance(
+            MessageConformance::empty(),
+            MessageConformance::MISSING_DATE_HEADER
+                | MessageConformance::MISSING_MESSAGE_ID_HEADER
+                | MessageConformance::MISSING_MIME_VERSION,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The header-presence fast path must not force a second parse.
+        k9::assert_equal!(data_as_string(&msg), before);
+        assert!(msg.msg_and_id.inner.lock().parsed_headers.is_some());
+        k9::assert_equal!(HEADER_PARSE_CACHE_MISS.get() - miss_before, 0);
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_replaces_present_but_malformed_headers() {
+        // header_presence_conformance flags a present-but-unparseable header as
+        // missing. Fixing it must replace that header in place (the full path),
+        // not leave the malformed one first and append a duplicate.
+        let msg = new_msg_body(
+            "Date: bogus\r\n\
+Message-ID: <<a@b.com>>\r\n\
+MIME-Version: 2.0\r\n\
+Subject: hi\r\n\r\nBody",
+        );
+        let all_three = MessageConformance::MISSING_DATE_HEADER
+            | MessageConformance::MISSING_MESSAGE_ID_HEADER
+            | MessageConformance::MISSING_MIME_VERSION;
+
+        msg.check_fix_conformance(MessageConformance::empty(), all_three, None)
+            .await
+            .unwrap();
+
+        // A follow-up check finds nothing left to fix.
+        msg.check_fix_conformance(all_three, MessageConformance::empty(), None)
+            .await
+            .unwrap();
+
+        // Each header occurs exactly once: the malformed value was replaced,
+        // not duplicated.
+        k9::assert_equal!(
+            msg.get_all_named_header_values("Date").await.unwrap().len(),
+            1
+        );
+        k9::assert_equal!(
+            msg.get_all_named_header_values("Message-ID")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        k9::assert_equal!(
+            msg.get_all_named_header_values("MIME-Version")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_fixes_lf_only_message() {
+        // Fixing a missing header on this LF-only message must succeed,
+        // not error.
+        let msg = new_msg_body(
+            "Subject: hi\n\
+Message-ID: <a@b.com>\n\
+MIME-Version: 1.0\n\nBody",
+        );
+        msg.check_fix_conformance(
+            MessageConformance::empty(),
+            MessageConformance::MISSING_DATE_HEADER,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(msg
+            .get_first_named_header_value("Date")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn check_fix_conformance_blank_line_in_body_is_not_a_splice_target() {
+        // The body here contains a second CRLF blank line between "line1"
+        // and "line2". Fixing a missing Date header must add it to the real
+        // header block, which ends at the first blank line.
+        let msg = new_msg_body(
+            "Subject: hi\n\
+Message-ID: <a@b.com>\n\
+MIME-Version: 1.0\n\nline1\r\n\r\nline2",
+        );
+        msg.check_fix_conformance(
+            MessageConformance::empty(),
+            MessageConformance::MISSING_DATE_HEADER,
+            None,
+        )
+        .await
+        .unwrap();
+        // Date is found by the header parser, which stops at the first
+        // blank line.
+        assert!(msg
+            .get_first_named_header_value("Date")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn check_fix_latin_input() {
         const POUNDS: &[u8] = b"Subject: \xa3\r\n\r\nGBP\r\n";
         let msg = new_msg_body(&*POUNDS);
@@ -2981,11 +3194,90 @@ Body\r
         k9::assert_equal!(msg.get_due(), None);
     }
 
+    /// The parse that `with_headers` serves from its cache must be
+    /// bit-identical, across every outcome a reception can hit, to a fresh
+    /// `Header::parse_headers` over the same bytes.
+    #[tokio::test]
+    async fn cached_parse_matches_fresh() {
+        async fn check(raw: &'static [u8]) {
+            let msg = new_msg_body(raw);
+            let data = msg.data().await.unwrap();
+            let fresh = Header::parse_headers(data.as_ref().as_ref());
+            match fresh {
+                Ok(fresh) => {
+                    msg.with_headers(|p| {
+                        k9::assert_equal!(p.body_offset(), fresh.body_offset());
+                        k9::assert_equal!(p.overall_conformance(), fresh.overall_conformance());
+                        k9::assert_equal!(
+                            format!("{:?}", p.headers()),
+                            format!("{:?}", fresh.headers())
+                        );
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+                Err(fresh_err) => {
+                    let got = msg.with_headers(|_| Ok(())).await.unwrap_err();
+                    k9::assert_equal!(got.to_string(), fresh_err.to_string());
+                }
+            }
+        }
+
+        // ASCII only
+        check(b"Subject: Hello\r\nFrom: a@example.com\r\n\r\nBody").await;
+        check(b"Subject: \xe9 hi\r\nFrom: a@example.com\r\n\r\nBody").await; // 8-bit in headers
+        check(b"Subject: Hello\r\nFrom: a@example.com\r\n\r\nBody \xe9").await; // 8-bit in body
+                                                                                // LF-only endings
+        check(b"Subject: Hello\nFrom: a@example.com\n\nBody").await;
+        check(b"Subject: Hello\r\nFrom: a@example.com\r\n").await; // no blank line
+        check(b"\r\nSubject: Hello\r\n\r\nBody").await; // blank first line
+    }
+
+    /// Replacing the body clears the cached parse. A later read then re-parses
+    /// against the new bytes instead of returning headers from the old ones.
+    #[tokio::test]
+    async fn cache_invalidated_on_assign() {
+        let msg = new_msg_body(X_HDR_CONTENT);
+        msg.with_headers(|_| Ok(())).await.unwrap();
+        assert!(msg.msg_and_id.inner.lock().parsed_headers.is_some());
+
+        msg.assign_data(X_HDR_CONTENT.as_bytes().to_vec());
+        assert!(
+            msg.msg_and_id.inner.lock().parsed_headers.is_none(),
+            "assign_data must drop the cached parse"
+        );
+    }
+
+    /// A header read after retain_headers must reflect the retained set,
+    /// dropping any header that retain_headers removed.
+    #[tokio::test]
+    async fn retain_is_observed_by_later_read() {
+        let msg = new_msg_body("X-Keep: yes\r\nX-Drop: no\r\nSubject: hi\r\n\r\nBody");
+        // Read X-Drop before retaining, to confirm it starts out present.
+        k9::assert_equal!(
+            msg.get_first_named_header_value("X-Drop").await.unwrap(),
+            Some("no".into())
+        );
+
+        msg.retain_headers(|_, hdr| !hdr.get_name().eq_ignore_ascii_case(b"X-Drop"))
+            .await
+            .unwrap();
+
+        k9::assert_equal!(
+            msg.get_all_headers().await.unwrap(),
+            vec![
+                (BString::from("X-Keep"), BString::from("yes")),
+                (BString::from("Subject"), BString::from("hi")),
+            ]
+        );
+    }
+
     #[cfg(all(test, target_pointer_width = "64"))]
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Message>(), 8);
-        assert_eq!(std::mem::size_of::<MessageInner>(), 32);
-        assert_eq!(std::mem::size_of::<MessageWithId>(), 72);
+        assert_eq!(std::mem::size_of::<MessageInner>(), 40);
+        assert_eq!(std::mem::size_of::<MessageWithId>(), 80);
     }
 }

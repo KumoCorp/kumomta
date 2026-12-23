@@ -44,14 +44,6 @@ static SIGNER_SIGN: Histogram("dkim_signer_sign");
 }
 
 declare_metric! {
-/// How many seconds it takes to parse messages as prep for signing.
-///
-/// Long durations may simply indicate that you have very large
-/// messages passing through the system.
-static SIGNER_PARSE: Histogram("dkim_signer_message_parse");
-}
-
-declare_metric! {
 /// How many dkim signer requests hit cache.
 ///
 /// This is redundant with the newer
@@ -207,9 +199,15 @@ pub static SIGN_POOL: OnceLock<Runtime> = OnceLock::new();
 #[cfg_attr(feature = "impl", derive(mlua::FromLua))]
 pub struct Signer(Arc<CFSigner>);
 
+impl From<Arc<CFSigner>> for Signer {
+    fn from(cf_signer: Arc<CFSigner>) -> Self {
+        Self(cf_signer)
+    }
+}
+
 impl Signer {
-    pub fn sign(&self, message: &[u8]) -> anyhow::Result<String> {
-        self.0.sign(message)
+    pub fn sign_parsed(&self, mail: &kumo_dkim::ParsedEmail) -> anyhow::Result<String> {
+        self.0.sign_parsed(mail)
     }
 
     pub fn signer(&self) -> &kumo_dkim::Signer {
@@ -310,15 +308,16 @@ pub struct CFSigner {
     signer: kumo_dkim::Signer,
 }
 
-impl CFSigner {
-    fn sign(&self, message: &[u8]) -> anyhow::Result<String> {
-        let parse_timer = SIGNER_PARSE.start_timer();
-        let mail = kumo_dkim::ParsedEmail::parse(message)
-            .context("failed to parse message to pass to dkim signer")?;
-        parse_timer.stop_and_record();
+impl From<kumo_dkim::Signer> for CFSigner {
+    fn from(signer: kumo_dkim::Signer) -> Self {
+        Self { signer }
+    }
+}
 
+impl CFSigner {
+    fn sign_parsed(&self, mail: &kumo_dkim::ParsedEmail) -> anyhow::Result<String> {
         let sign_timer = SIGNER_SIGN.start_timer();
-        let dkim_header = self.signer.sign(&mail)?;
+        let dkim_header = self.signer.sign(mail)?;
         sign_timer.stop_and_record();
 
         Ok(dkim_header)

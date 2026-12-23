@@ -76,6 +76,11 @@ max_age = '10 hours'
 # Only the authorized identities are allowed to use this tenant via the tenant_header
 #require_authz = ["daniel"]
 
+[tenant.'mytenant'.campaigns.'welcome-campaign']
+# Settings here apply to tenant=mytenant and campaign='welcome-campaign',
+# whatever the destination domain
+max_age = '30 minutes'
+
 # The default set of parameters
 [queue.default]
 max_age = '24 hours'
@@ -100,6 +105,18 @@ retry_interval = '17 mins'
 [queue.'gmail.com'.'mytenant'.'welcome-campaign']
 # options here for domain=gmail.com, tenant=mytenant, and campaign='welcome-campaign'
 {% endcall %}
+
+When the same option is set in more than one block, the most specific block
+wins. A `tenant` block applies to every destination domain, a `queue` block
+applies to one domain, and `[queue.'DOMAIN'.'TENANT']` applies to one domain
+for one tenant. From least to most specific:
+
+1. `[queue.default]`
+2. `[queue.'DOMAIN']`
+3. `[tenant.'TENANT']`
+4. `[tenant.'TENANT'.campaigns.'CAMPAIGN']`
+5. `[queue.'DOMAIN'.'TENANT']`
+6. `[queue.'DOMAIN'.'TENANT'.'CAMPAIGN']`
 
 ### Setup Options
 

@@ -167,14 +167,15 @@ enum AuthStep<T> {
     Done(CommandDisposition),
 }
 
-/// The `smtp_auth_mechanisms` listener option. Its inline capacity covers
+/// A list of SASL mechanisms from listener config. Its inline capacity covers
 /// every `AuthMech` variant, because duplicates are rejected at load.
 type AuthMechList = SmallVec<[AuthMech; 2]>;
 
-/// Deserializes the `smtp_auth_mechanisms` listener option, returning an error
-/// if it lists the same mechanism twice.
-fn deserialize_smtp_auth_mechanisms<'de, D>(
+/// Deserializes an optional list of mechanisms for the listener option named
+/// `option`, returning an error if it lists the same mechanism twice.
+fn deserialize_auth_mech_list<'de, D>(
     deserializer: D,
+    option: &str,
 ) -> Result<Option<AuthMechList>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -184,13 +185,31 @@ where
         for (idx, mech) in mechanisms.iter().enumerate() {
             if mechanisms[..idx].contains(mech) {
                 return Err(serde::de::Error::custom(format!(
-                    "smtp_auth_mechanisms lists {} more than once",
+                    "{option} lists {} more than once",
                     mech.as_str()
                 )));
             }
         }
     }
     Ok(mechanisms)
+}
+
+fn deserialize_smtp_auth_mechanisms<'de, D>(
+    deserializer: D,
+) -> Result<Option<AuthMechList>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_auth_mech_list(deserializer, "smtp_auth_mechanisms")
+}
+
+fn deserialize_smtp_auth_mechanisms_without_tls<'de, D>(
+    deserializer: D,
+) -> Result<Option<AuthMechList>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_auth_mech_list(deserializer, "smtp_auth_mechanisms_without_tls")
 }
 
 /// The SASL mechanisms that the ESMTP server implements
@@ -492,6 +511,7 @@ pub struct ConcreteEsmtpListenerParams {
     pub deferred_queue: bool,
     pub allow_xclient: bool,
     pub smtp_auth_mechanisms: AuthMechList,
+    pub smtp_auth_mechanisms_without_tls: AuthMechList,
     pub require_proxy_protocol: bool,
 
     pub trace_headers: TraceHeaders,
@@ -609,6 +629,9 @@ impl ConcreteEsmtpListenerParams {
         if let Some(smtp_auth_mechanisms) = &base.smtp_auth_mechanisms {
             self.smtp_auth_mechanisms = smtp_auth_mechanisms.clone();
         }
+        if let Some(smtp_auth_mechanisms_without_tls) = &base.smtp_auth_mechanisms_without_tls {
+            self.smtp_auth_mechanisms_without_tls = smtp_auth_mechanisms_without_tls.clone();
+        }
         if let Some(require_proxy_protocol) = base.require_proxy_protocol {
             self.require_proxy_protocol = require_proxy_protocol;
         }
@@ -681,6 +704,7 @@ impl Default for ConcreteEsmtpListenerParams {
             line_length_hard_limit: MAX_LINE_LEN,
             allow_xclient: false,
             smtp_auth_mechanisms: smallvec![AuthMech::Plain],
+            smtp_auth_mechanisms_without_tls: smallvec![],
             require_proxy_protocol: false,
         }
     }
@@ -766,6 +790,12 @@ pub struct GenericEsmtpListenerParams {
 
     #[serde(default, deserialize_with = "deserialize_smtp_auth_mechanisms")]
     smtp_auth_mechanisms: Option<AuthMechList>,
+
+    #[serde(
+        default,
+        deserialize_with = "deserialize_smtp_auth_mechanisms_without_tls"
+    )]
+    smtp_auth_mechanisms_without_tls: Option<AuthMechList>,
 
     #[serde(default)]
     require_proxy_protocol: Option<bool>,
@@ -2001,13 +2031,16 @@ impl SmtpServerSession {
                             .collect();
                     if self.tls_active.is_none() {
                         extensions.push("STARTTLS".to_string());
-                    } else if !self.params.smtp_auth_mechanisms.is_empty() {
-                        let mut auth = String::from("AUTH");
-                        for mech in &self.params.smtp_auth_mechanisms {
-                            auth.push(' ');
-                            auth.push_str(mech.as_str());
-                        }
-                        extensions.push(auth);
+                    }
+                    let advertised_mechs: Vec<&str> = self
+                        .params
+                        .smtp_auth_mechanisms
+                        .iter()
+                        .filter(|mech| self.smtp_auth_encryption_requirement_met(**mech))
+                        .map(AuthMech::as_str)
+                        .collect();
+                    if !advertised_mechs.is_empty() {
+                        extensions.push(format!("AUTH {}", advertised_mechs.join(" ")));
                     }
                     if self.params.allow_xclient {
                         extensions.push("XCLIENT ADDR PORT DESTADDR DESTPORT".to_string());
@@ -3000,6 +3033,10 @@ impl SmtpServerSession {
         }
     }
 
+    fn smtp_auth_encryption_requirement_met(&self, mech: AuthMech) -> bool {
+        self.tls_active.is_some() || self.params.smtp_auth_mechanisms_without_tls.contains(&mech)
+    }
+
     async fn process_auth(
         &mut self,
         sasl_mech: String,
@@ -3046,7 +3083,7 @@ impl SmtpServerSession {
             .await?;
             return Ok(CommandDisposition::Continue);
         };
-        if self.tls_active.is_none() {
+        if !self.smtp_auth_encryption_requirement_met(mech) {
             self.write_response(
                 524,
                 format!("5.7.11 AUTH {sasl_mech} requires an encrypted channel"),
@@ -4187,6 +4224,30 @@ mod test {
         k9::assert_equal!(
             err.to_string(),
             "smtp_auth_mechanisms lists PLAIN more than once at line 1 column 53"
+        );
+    }
+
+    #[test]
+    fn smtp_auth_mechanisms_without_tls_config() {
+        let params: GenericEsmtpListenerParams =
+            serde_json::from_str(r#"{"smtp_auth_mechanisms_without_tls": ["PLAIN"]}"#).unwrap();
+        k9::assert_equal!(
+            params.smtp_auth_mechanisms_without_tls,
+            Some(smallvec![AuthMech::Plain])
+        );
+
+        serde_json::from_str::<GenericEsmtpListenerParams>(
+            r#"{"smtp_auth_mechanisms_without_tls": ["CRAM-MD5"]}"#,
+        )
+        .unwrap_err();
+
+        let err = serde_json::from_str::<GenericEsmtpListenerParams>(
+            r#"{"smtp_auth_mechanisms_without_tls": ["LOGIN", "LOGIN"]}"#,
+        )
+        .unwrap_err();
+        k9::assert_equal!(
+            err.to_string(),
+            "smtp_auth_mechanisms_without_tls lists LOGIN more than once at line 1 column 56"
         );
     }
 }

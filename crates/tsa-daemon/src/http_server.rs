@@ -332,7 +332,7 @@ async fn publish_log_v1_impl(
                     let count = TSA_STATE
                         .get()
                         .expect("state not initialized")
-                        .record_event(&event_key, rule, &record);
+                        .record_event(&event_key, spec.period, &record);
 
                     count >= spec.limit
                 }

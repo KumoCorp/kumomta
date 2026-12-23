@@ -146,8 +146,10 @@ impl EventKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct EventData {
-    /// Used to determine how to prune
-    duration: i64,
+    /// The Threshold trigger's counting window, in seconds.
+    // Serialized as `duration` for compatibility reasons.
+    #[serde(rename = "duration")]
+    period: i64,
     series: Vec<UnixTimeStamp>,
 }
 
@@ -158,17 +160,23 @@ fn to_unix_ts(dt: &DateTime<Utc>) -> UnixTimeStamp {
 }
 
 impl EventData {
-    fn insert_and_count(&mut self, record: &JsonLogRecord) -> usize {
+    /// Records `record` and returns the number of recorded events no
+    /// older than `period` seconds before `now_ts`.
+    fn insert_and_count(
+        &mut self,
+        record: &JsonLogRecord,
+        period: i64,
+        now_ts: UnixTimeStamp,
+    ) -> usize {
+        self.period = period;
         let ts = to_unix_ts(&record.timestamp);
         let idx = match self.series.binary_search(&ts) {
             Ok(idx) | Err(idx) => idx,
         };
 
         self.series.insert(idx, ts);
-        let now = DateTime::now();
-        let now_ts = to_unix_ts(&now);
-        let report_thresh = now_ts - self.duration;
-        let oldest_permitted = report_thresh - 300;
+        let report_thresh = now_ts.saturating_sub(self.period);
+        let oldest_permitted = report_thresh.saturating_sub(300);
 
         self.series.retain(|&ts| ts > oldest_permitted);
         self.series
@@ -333,17 +341,19 @@ struct SerializableState {
 
 impl TsaState {
     /// Record the current event and return the total number
-    /// of records in the time period defined by the rule
-    pub fn record_event(&self, scope: &EventKey, rule: &Rule, record: &JsonLogRecord) -> u64 {
+    /// of records in the preceding `period_secs` seconds
+    pub fn record_event(&self, scope: &EventKey, period_secs: u64, record: &JsonLogRecord) -> u64 {
+        let period = i64::try_from(period_secs).unwrap_or(i64::MAX);
+        let now_ts = to_unix_ts(&DateTime::now());
         let mut series = self
             .event_history
             .entry(scope.clone())
             .or_insert_with(|| EventData {
-                duration: rule.duration.as_secs() as i64,
+                period,
                 series: vec![],
             });
 
-        series.insert_and_count(record) as u64
+        series.insert_and_count(record, period, now_ts) as u64
     }
 
     pub fn create_config_override(
@@ -886,7 +896,8 @@ impl TsaState {
                 .series
                 .last()
                 .map(|&last_ts| {
-                    let oldest_permitted = now_ts - event_data.duration - 300;
+                    let oldest_permitted =
+                        now_ts.saturating_sub(event_data.period).saturating_sub(300);
                     last_ts < oldest_permitted
                 })
                 .unwrap_or(true)
@@ -1298,6 +1309,24 @@ connection_limit = 3
             tls_peer_subject_name: None,
             provider_name: None,
             session_id: None,
+        }
+    }
+
+    #[test]
+    fn threshold_counts_only_events_within_period() {
+        let now = DateTime::now();
+        let now_ts = to_unix_ts(&now);
+        let mut data = EventData {
+            period: 0,
+            series: vec![],
+        };
+        let period = 60;
+        // (age of the inserted event in seconds, expected count within period)
+        for (age, expected_count) in [(1800, 0), (1200, 0), (600, 0), (120, 0), (30, 1)] {
+            let timestamp = now.saturating_sub(std::time::Duration::from_secs(age));
+            let record = make_record_at(timestamp, "user@example.com");
+            let count = data.insert_and_count(&record, period, now_ts);
+            k9::assert_equal!(count, expected_count, "event aged {age}s");
         }
     }
 
