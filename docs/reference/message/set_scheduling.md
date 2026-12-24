@@ -38,7 +38,7 @@ The return value of `message:set_scheduling` is:
 Just setting the `first_attempt`:
 
 ```lua
-msg:set_scheduling { first_attempt = '2023-03-01T17:00:00:00-08:00' }
+msg:set_scheduling { first_attempt = '2023-03-01T17:00:00-08:00' }
 ```
 
 setting constraints to deliver only on Mondays and Wednesdays during business
@@ -58,7 +58,7 @@ and both together:
 
 ```lua
 msg:set_scheduling {
-  first_attempt = '2023-03-01T17:00:00:00-08:00',
+  first_attempt = '2023-03-01T17:00:00-08:00',
   dow = 'Mon,Wed',
   tz = 'America/Phoenix',
   start = '09:00:00',
