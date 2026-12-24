@@ -311,7 +311,7 @@ async fn lookup_mx_record_limited(
     for mx_record in mx_records {
         if let RData::MX(mx) = mx_record {
             let pref = mx.preference;
-            let host = mx.exchange.to_lowercase().to_string();
+            let host = mx.exchange.to_lowercase().to_ascii();
 
             if let Some(record) = records.iter_mut().find(|r| r.pref == pref) {
                 record.hosts.push(host);
@@ -1359,6 +1359,26 @@ $ORIGIN xn--bb-eka.at.
             .unwrap();
         assert_eq!(mx.domain_name, "xn--bb-eka.at.");
         assert_eq!(mx.hosts[0], "xn--bb-eka.at.");
+    }
+
+    #[tokio::test]
+    async fn lookup_punycode_mx() {
+        let resolver = fixture_resolver(&[r#"
+$ORIGIN xn--bcher-kva.example.
+@ 300 MX 10 mail.xn--bcher-kva.example.
+"#]);
+        let mx = MailExchanger::resolve_via("xn--bcher-kva.example", Some(&resolver))
+            .await
+            .unwrap();
+        assert_eq!(mx.hosts, hosts(&["mail.xn--bcher-kva.example."]));
+        // MTA-STS mx patterns are A-labels (RFC 8461), so the MX host must be too
+        assert_eq!(
+            evaluate_mta_sts(
+                &mx.hosts,
+                &policy("enforce", &["mail.xn--bcher-kva.example"])
+            ),
+            StsEval::Status(PolicyMode::Enforce)
+        );
     }
 
     #[tokio::test]
