@@ -162,6 +162,23 @@ pub fn err_match<'a, T: std::error::Error + 'static>(
     }
 }
 
+/// Ask Linux to defer port allocation until connect(), so connections to
+/// different remote endpoints can share a local port. Returns true if the
+/// option was enabled; otherwise bind(source_ip, 0) allocates the port.
+fn try_defer_source_port(_socket: &TcpSocket) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::setsockopt;
+        use nix::sys::socket::sockopt::IpBindAddressNoPort;
+
+        match setsockopt(_socket, IpBindAddressNoPort, &true) {
+            Ok(()) => return true,
+            Err(err) => tracing::debug!("IP_BIND_ADDRESS_NO_PORT unavailable: {err}"),
+        }
+    }
+    false
+}
+
 impl EgressSource {
     pub async fn resolve(name: &str, config: &mut LuaConfig) -> anyhow::Result<Self> {
         SOURCES
@@ -415,61 +432,70 @@ impl EgressSource {
             format!("{address:?} transport={transport_address:?} proto={proxy:?}");
         tracing::trace!("will connect to {connect_context}");
 
-        let socket = match transport_address {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .with_context(|| format!("make socket to connect to {connect_context}"))?;
-
-        // No need for Nagle with SMTP request/response
-        socket.set_nodelay(true)?;
-
-        if let Some(source) = self.source_address {
-            if let Err(err) = socket.bind(SocketAddr::new(source, 0)) {
-                declare_metric! {
-                    /// How many times that directly binding a source address has failed.
-                    ///
-                    /// This generally indicates a configuration error where a source
-                    /// is trying to assign an IP address that is not plumbing on
-                    /// the system on which kumod is running.
-                    static FAILED_BIND: IntCounter("bind_failures");
-                }
-
-                FAILED_BIND.inc();
-                return Err(BindError {
-                    source_ip: source,
-                    error: err,
-                    connect_context,
-                    source_name: source_name.to_string(),
-                }
-                .into());
+        let make_socket = |defer_port: bool| -> anyhow::Result<_> {
+            let socket = match transport_address {
+                SocketAddr::V4(_) => TcpSocket::new_v4(),
+                SocketAddr::V6(_) => TcpSocket::new_v6(),
             }
-        }
+            .with_context(|| format!("make socket to connect to {connect_context}"))?;
 
-        let mut stream =
-            match tokio::time::timeout_at(deadline.into(), socket.connect(transport_address)).await
-            {
-                Err(_) => {
-                    inc_failed_proxy_connection_attempts(is_proxy);
-                    return Err(ConnectError {
-                        is_proxy,
-                        reason: format!(
-                            "timeout after {timeout_duration:?} \
-                             while connecting to {transport_context}"
-                        ),
+            // No need for Nagle with SMTP request/response
+            socket.set_nodelay(true)?;
+            #[cfg(all(test, target_os = "linux"))]
+            test::port_allocation::apply_test_port_range(&socket)?;
+
+            let deferred = defer_port && try_defer_source_port(&socket);
+            if let Some(source) = self.source_address {
+                if let Err(err) = socket.bind(SocketAddr::new(source, 0)) {
+                    declare_metric! {
+                        /// How many times that directly binding a source address has failed.
+                        ///
+                        /// This generally indicates a configuration error where a source
+                        /// is trying to assign an IP address that is not plumbing on
+                        /// the system on which kumod is running.
+                        static FAILED_BIND: IntCounter("bind_failures");
+                    }
+
+                    FAILED_BIND.inc();
+                    return Err(BindError {
+                        source_ip: source,
+                        error: err,
+                        connect_context: connect_context.clone(),
+                        source_name: source_name.to_string(),
                     }
                     .into());
                 }
-                Ok(Err(err)) => {
-                    inc_failed_proxy_connection_attempts(is_proxy);
-                    return Err(ConnectError {
-                        is_proxy,
-                        reason: format!("failed to connect to {transport_context}: {err:#}"),
-                    }
-                    .into());
-                }
-                Ok(Ok(stream)) => stream,
-            };
+            }
+
+            Ok((socket, deferred))
+        };
+        let connect_error = |reason| {
+            inc_failed_proxy_connection_attempts(is_proxy);
+            ConnectError { is_proxy, reason }
+        };
+        let dial = async |socket: TcpSocket| {
+            tokio::time::timeout_at(deadline.into(), socket.connect(transport_address))
+                .await
+                .map_err(|_| connect_error(format!("timeout after {timeout_duration:?} while connecting to {transport_context}")))
+        };
+
+        let (socket, deferred) = make_socket(self.source_address.is_some())?;
+        let mut stream = match dial(socket).await? {
+            // Linux's __inet_hash_connect skips a port reserved by an ordinary bind
+            // on another local IP, even if that port is free on our configured source IP.
+            // If this leaves no candidates, connect returns EADDRNOTAVAIL. Retry with
+            // bind(source_ip, 0), which can claim a port free on that IP. EADDRINUSE
+            // from that bind is local exhaustion and must not count against the proxy.
+            // https://github.com/torvalds/linux/blob/v6.12/net/ipv4/inet_hashtables.c#L1053-L1065
+            Err(err) if deferred && err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                let (socket, _) = make_socket(false)?;
+                dial(socket).await?
+            }
+            result => result,
+        }
+        .map_err(|err| {
+            connect_error(format!("failed to connect to {transport_context}: {err:#}"))
+        })?;
 
         let source_address = tokio::time::timeout_at(
             deadline.into(),
@@ -1113,6 +1139,174 @@ async fn resolve_queue(
 mod test {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_bind_defers_port_until_connect() -> anyhow::Result<()> {
+        use nix::sys::socket::setsockopt;
+        use nix::sys::socket::sockopt::IpBindAddressNoPort;
+
+        let can_defer = setsockopt(&TcpSocket::new_v4()?, IpBindAddressNoPort, &true).is_ok();
+        let source = IpAddr::from([127, 0, 0, 2]);
+        let socket = TcpSocket::new_v4()?;
+        assert_eq!(try_defer_source_port(&socket), can_defer);
+        socket.bind(SocketAddr::new(source, 0))?;
+        let bound = socket.local_addr()?;
+        assert_eq!(bound.ip(), source);
+        assert_eq!(bound.port() == 0, can_defer);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) mod port_allocation {
+        use super::*;
+        use nix::sys::socket::setsockopt;
+        use nix::{libc, setsockopt_impl, sockopt_impl};
+        use tokio::net::TcpListener;
+
+        // Linux UAPI <linux/in.h>; nix does not yet expose this option.
+        const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
+        sockopt_impl!(
+            IpLocalPortRange,
+            SetOnly,
+            libc::IPPROTO_IP,
+            IP_LOCAL_PORT_RANGE,
+            u32
+        );
+
+        // Limit this connect attempt and its retry to one candidate port without
+        // changing the host's port range. Binding that port explicitly would bypass
+        // the ephemeral-port allocation we're testing.
+        tokio::task_local! { static ONLY_SOURCE_PORT: u16; }
+
+        pub(in crate::egress_source) fn apply_test_port_range(
+            socket: &TcpSocket,
+        ) -> nix::Result<()> {
+            ONLY_SOURCE_PORT
+                .try_with(|port| {
+                    let port = u32::from(*port);
+                    // Linux packs the upper bound in the high 16 bits and the lower bound in the low 16.
+                    setsockopt(socket, IpLocalPortRange, &(port << 16 | port))
+                })
+                .unwrap_or(Ok(()))
+        }
+
+        fn supports_port_range() -> anyhow::Result<bool> {
+            match setsockopt(&TcpSocket::new_v4()?, IpLocalPortRange, &0) {
+                Ok(()) => Ok(true),
+                Err(nix::errno::Errno::ENOPROTOOPT) => {
+                    eprintln!("skipping: per-socket IP_LOCAL_PORT_RANGE requires Linux 6.3+");
+                    Ok(false)
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        fn proxy_source(name: &str, ip: IpAddr, proxy: SocketAddr) -> EgressSource {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "source_address": ip,
+                "ha_proxy_server": proxy,
+                "ha_proxy_source_address": ip,
+                "suspend_when_proxy_unhealthy": {"duration": "30s"},
+            }))
+            .unwrap()
+        }
+
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+        async fn connect_on_port(
+            source: &EgressSource,
+            destination: SocketAddr,
+            port: u16,
+        ) -> anyhow::Result<TcpStream> {
+            let (stream, _) = ONLY_SOURCE_PORT
+                .scope(port, source.connect_to(destination, CONNECT_TIMEOUT))
+                .await?;
+            Ok(stream)
+        }
+
+        fn hold_port(ip: IpAddr) -> anyhow::Result<TcpSocket> {
+            let socket = TcpSocket::new_v4()?;
+            socket.bind(SocketAddr::new(ip, 0))?;
+            Ok(socket)
+        }
+
+        #[tokio::test]
+        async fn reuses_source_port_across_destinations() -> anyhow::Result<()> {
+            if !supports_port_range()? {
+                return Ok(());
+            }
+            let ip = IpAddr::from([127, 0, 0, 6]);
+            let source: EgressSource = serde_json::from_value(serde_json::json!({
+                "name": "port-reuse",
+                "source_address": ip,
+            }))?;
+            let first = TcpListener::bind("127.0.0.1:0").await?;
+            let second = TcpListener::bind("127.0.0.1:0").await?;
+            let (held, _) = source
+                .connect_to(first.local_addr()?, CONNECT_TIMEOUT)
+                .await?;
+            let local = held.local_addr()?;
+            let _stream = connect_on_port(&source, second.local_addr()?, local.port()).await?;
+            assert_eq!(local.ip(), ip);
+            assert_eq!(second.accept().await?.1, local);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn ordinary_binds_on_another_ip_allow_proxy_connection() -> anyhow::Result<()> {
+            if !supports_port_range()? {
+                return Ok(());
+            }
+            // Deferred connect can skip a port held on another local IP.
+            // Ordinary bind can still use that port on the configured source IP.
+            let held = hold_port([127, 0, 0, 3].into())?;
+            let port = held.local_addr()?.port();
+            let ip = [127, 0, 0, 2].into();
+            let proxy = TcpListener::bind("127.0.0.1:0").await?;
+            let source = proxy_source("mixed-binds", ip, proxy.local_addr()?);
+            let _connection = connect_on_port(&source, "127.0.0.1:25".parse()?, port).await?;
+            assert_eq!(proxy.accept().await?.1, SocketAddr::new(ip, port));
+            assert!(source_health::suspension(&source.name).is_none());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn exhausted_source_ports_do_not_suspend_proxy() -> anyhow::Result<()> {
+            if !supports_port_range()? {
+                return Ok(());
+            }
+            let ip = [127, 0, 0, 4].into();
+            let held = hold_port(ip)?;
+            let proxy = TcpListener::bind("127.0.0.1:0").await?;
+            let source = proxy_source("exhausted-bind", ip, proxy.local_addr()?);
+            let err = connect_on_port(&source, "127.0.0.1:25".parse()?, held.local_addr()?.port())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<BindError>().unwrap().error.kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+            assert!(source_health::suspension(&source.name).is_none());
+            Ok(())
+        }
+
+        // Local port exhaustion must not count against proxy health, but a refused connection must.
+        #[tokio::test]
+        async fn refused_proxy_with_source_address_still_suspends() -> anyhow::Result<()> {
+            // Reserve a port without listening, so no other test can accept the connection.
+            let proxy = hold_port([127, 0, 0, 1].into())?;
+            let source = proxy_source("refused-proxy", [127, 0, 0, 5].into(), proxy.local_addr()?);
+            let err = source
+                .connect_to("127.0.0.1:25".parse()?, CONNECT_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<ConnectError>().unwrap().is_proxy);
+            assert!(source_health::suspension(&source.name).is_some());
+            Ok(())
+        }
+    }
 
     fn test_pool() -> EgressPool {
         EgressPool {
