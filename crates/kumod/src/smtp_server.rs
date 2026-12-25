@@ -1205,6 +1205,13 @@ impl SmtpServerSession {
                     .await
                     .ok();
             }
+        } else if server.tls_active.is_some() {
+            // Explicit disconnects and read errors already took the socket.
+            // Give TLS a best-effort chance to send close_notify with a
+            // zero timeout. We don't wait for the peer's close_notify.
+            if let Some(mut socket) = server.socket.take() {
+                let _ = tokio::time::timeout(Duration::ZERO, socket.shutdown()).await;
+            }
         }
         connection_gauge().dec();
 
@@ -1551,6 +1558,7 @@ impl SmtpServerSession {
                                 },
                                 when: DateTime::now(),
                             });
+                            self.socket.take();
                             return Ok(ReadData::Disconnected);
                         }
                         Ok(size) if size == 0 => {
@@ -1642,6 +1650,7 @@ impl SmtpServerSession {
                                 },
                                 when: DateTime::now(),
                             });
+                            self.socket.take();
                             return Ok(ReadLine::Disconnected);
                         }
                         Ok(size) if size == 0 => {
