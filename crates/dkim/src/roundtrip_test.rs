@@ -65,6 +65,37 @@ async fn verify(resolver: &dyn Resolver, raw_email: &str) -> Vec<AuthenticationR
 }
 
 #[tokio::test]
+async fn oversized_header_list_only_rejects_that_signature() {
+    let raw = "From: sender@example.org\r\n\r\nhello\r\n";
+    let email = ParsedEmail::parse(raw).unwrap();
+    let sign_with_entries = |entries| {
+        SignerBuilder::new()
+            .with_signed_headers(std::iter::repeat_n("From", entries))
+            .unwrap()
+            .with_private_key(load_rsa_key())
+            .with_selector("2022")
+            .with_signing_domain("example.org")
+            .build()
+            .unwrap()
+            .sign(&email)
+            .unwrap()
+    };
+    let at_limit = sign_with_entries(1000);
+    let over_limit = sign_with_entries(1001);
+    let resolver = TestResolver::default()
+        .with_txt("2022._domainkey.example.org", TEST_ZONE)
+        .unwrap();
+    let results = verify(&resolver, &format!("{over_limit}\r\n{at_limit}\r\n{raw}")).await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].result, "permerror");
+    assert_eq!(
+        results[0].reason,
+        Some("unacceptable signature header".into())
+    );
+    assert_eq!(results[1].result, "pass");
+}
+
+#[tokio::test]
 async fn test_roundtrip() {
     let resolver = TestResolver::default()
         .with_txt("2022._domainkey.cloudflare.com", TEST_ZONE)

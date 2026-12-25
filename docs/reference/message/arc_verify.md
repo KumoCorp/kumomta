@@ -19,6 +19,10 @@ of the following values, as specified by RFC8617:
  * `fail` - something prevented validating the chain of custody. The `reason`
    field will offer a (potentially partial) explanation.
 
+{{since('dev', inline=True)}} If any `ARC-Message-Signature` exceeds the
+[`h=` entry limit for DKIM verification](dkim_verify.md), the result is `fail`
+for the entire chain.
+
 There are a number of checks associated with validating the ARC chain of
 custody, some of which will compound and cause subsequent checks to fail.
 Interally the ARC validator tracks all of these but will only expose the first
