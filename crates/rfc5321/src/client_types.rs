@@ -429,20 +429,20 @@ impl ResponseLine<'_> {
 /// Parses a line of an SMTP reply, without its line terminator. On failure,
 /// returns the malformed line.
 pub(crate) fn parse_response_line(line: &'_ str) -> Result<ResponseLine<'_>, String> {
-    if line.len() < 4 {
-        return Err(line.to_string());
-    }
+    let (is_final, content) = match line.as_bytes().get(3) {
+        Some(b' ') => (true, &line[4..]),
+        Some(b'-') => (false, &line[4..]),
+        None if line.len() == 3 => (true, ""),
+        _ => return Err(line.to_string()),
+    };
 
-    match line.as_bytes()[3] {
-        b' ' | b'-' => match line[0..3].parse::<u16>() {
-            Ok(code) => Ok(ResponseLine {
-                code,
-                is_final: line.as_bytes()[3] == b' ',
-                content: &line[4..],
-            }),
-            Err(_) => Err(line.to_string()),
-        },
-        _ => Err(line.to_string()),
+    match line[0..3].parse::<u16>() {
+        Ok(code) => Ok(ResponseLine {
+            code,
+            is_final,
+            content,
+        }),
+        Err(_) => Err(line.to_string()),
     }
 }
 
@@ -603,6 +603,20 @@ mod test {
             }
         );
 
+        for line in ["220", "220 "] {
+            assert_eq!(
+                parse_response_line(line).unwrap(),
+                ResponseLine {
+                    code: 220,
+                    is_final: true,
+                    content: ""
+                }
+            );
+        }
+
+        k9::assert_equal!(parse_response_line("").unwrap_err(), "");
+        k9::assert_equal!(parse_response_line("22").unwrap_err(), "22");
+        k9::assert_equal!(parse_response_line("abc").unwrap_err(), "abc");
         k9::assert_equal!(parse_response_line("220_woot").unwrap_err(), "220_woot");
         k9::assert_equal!(parse_response_line("not really").unwrap_err(), "not really");
     }
@@ -615,6 +629,16 @@ mod test {
                 code: 220,
                 enhanced_code: None,
                 content: "woot\nmore\ndone".to_string(),
+                command: None
+            }
+        );
+
+        assert_eq!(
+            Response::parse("220-woot\n220").unwrap(),
+            Response {
+                code: 220,
+                enhanced_code: None,
+                content: "woot\n".to_string(),
                 command: None
             }
         );
