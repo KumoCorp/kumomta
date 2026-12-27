@@ -30,8 +30,6 @@ const MAX_LINE_LEN: usize = 4096;
 
 #[derive(Error, Debug, Clone)]
 pub enum ClientError {
-    #[error("response is not UTF8")]
-    Utf8(#[from] std::string::FromUtf8Error),
     #[error("Malformed Response: {0}")]
     MalformedResponseLine(String),
     #[error("Response line is too long")]
@@ -124,8 +122,7 @@ impl ClientError {
     /// a separate connection
     pub fn was_due_to_message(&self) -> bool {
         match self {
-            Self::Utf8(_)
-            | Self::MalformedResponseLine(_)
+            Self::MalformedResponseLine(_)
             | Self::ResponseTooLong
             | Self::NotConnected
             | Self::InvalidDnsName(_)
@@ -330,9 +327,9 @@ impl SmtpClient {
                         return Err(ClientError::ResponseTooLong);
                     }
 
-                    let line = String::from_utf8(self.read_buffer[0..i].to_vec());
+                    let line = String::from_utf8_lossy(&self.read_buffer[0..i]).to_string();
                     self.read_buffer.drain(0..i + 2);
-                    return Ok(line?);
+                    return Ok(line);
                 }
             }
             if self.read_buffer.len() > MAX_LINE_LEN {
@@ -1436,5 +1433,28 @@ mod test {
     #[test]
     fn test_issue_533() {
         let _name = parse_server_name("münchen.de").unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_utf8_reply_keeps_code() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut client = SmtpClient::with_stream(stream, "localhost", Default::default());
+        peer.write_all(b"550-5.1.1 Bo\xeete inconnue\r\n550 5.1.1 refus\xe9\r\n250 ok\r\n")
+            .await
+            .unwrap();
+
+        let timeout = Duration::from_secs(10);
+        let response = client.read_response(None, timeout).await.unwrap();
+        k9::assert_equal!(
+            response.to_single_line(),
+            "550 5.1.1 Bo\u{fffd}te inconnue refus\u{fffd}"
+        );
+        assert!(response.is_permanent());
+
+        let response = client.read_response(None, timeout).await.unwrap();
+        k9::assert_equal!(response.to_single_line(), "250 ok");
     }
 }
