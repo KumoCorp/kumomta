@@ -5248,6 +5248,7 @@ dependencies = [
  "mod-aws-sigv4",
  "reqwest",
  "serde",
+ "socket2 0.6.5",
  "tokio",
  "tokio-tungstenite 0.28.0",
 ]

@@ -45,6 +45,11 @@ kumo.on('my.websocket.task', function()
 end)
 ```
 
+{{since('dev', indent=True)}}
+    TCP keepalive is enabled for the connection. If the peer disappears without
+    closing the connection, then the methods below raise an error after about 2
+    minutes.
+
 ## WebSocketStream Methods
 
 The returned stream object has the following methods:

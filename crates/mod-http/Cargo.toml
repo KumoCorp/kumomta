@@ -16,12 +16,14 @@ mailparse = {workspace=true}
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize", "macros"]}
 reqwest = {workspace=true, default-features=false, features=["rustls-tls"]}
 serde = {workspace=true}
+socket2 = {workspace=true}
 tokio = {workspace=true}
 tokio-tungstenite = {workspace=true}
 mod-aws-sigv4 = {path="../mod-aws-sigv4"}
 
 [dev-dependencies]
 k9 = {workspace=true}
+tokio = {workspace=true, features=["macros", "rt"]}
 
 [lints]
 workspace = true
