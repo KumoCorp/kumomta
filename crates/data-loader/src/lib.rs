@@ -89,7 +89,9 @@ impl KeySource {
                 let address = url::Url::parse(&address).context("invalid vault_address")?;
                 let entry: serde_json::Value = match vault_auth.as_deref() {
                     Some(VaultAuth::AwsIam(auth)) => {
-                        auth.read(&address, vault_mount, vault_path).await
+                        // Keep the AWS SDK's large future out of every KeySource
+                        // caller, including deeply nested SMTP delivery paths.
+                        Box::pin(auth.read(&address, vault_mount, vault_path)).await
                     }
                     None => {
                         let token = match vault_token {

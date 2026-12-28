@@ -12,6 +12,16 @@ fn iam() -> AwsIamAuth {
     }
 }
 
+#[test]
+fn iam_does_not_inflate_the_key_source_future() {
+    // SMTP workers can nest this future several times. Inlining the AWS
+    // credential chain here grew it from about 1 KiB to 12 KiB, overflowing
+    // the worker stack even for callers that never use Vault.
+    let source = KeySource::File("example.pem".into());
+    let size = std::mem::size_of_val(&source.get());
+    assert!(size < 4096, "KeySource::get future is {size} bytes");
+}
+
 async fn credentials() -> anyhow::Result<Credentials> {
     Ok(Credentials::new(
         "example-id",
