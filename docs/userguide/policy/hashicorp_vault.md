@@ -12,9 +12,15 @@ Vault helps you keep passwords and other secrets separated from running code to 
 
 ## Configuring KumoMTA to use HashiCorp Vault
 
-The documentation [in the reference manual](https://docs.kumomta.com/reference/keysource/?h=hashi#hashicorp-vault) is straightforward, but does have some nuance.
+Choose token authentication or [AWS IAM authentication](#using-an-aws-identity).
+Both use the same [Vault KeySource](../../reference/keysource.md#hashicorp-vault)
+to read KV v2 secrets.
 
-In the example shown there and below, the DKIM signing key is stored as a file in Vault so it can be loaded dynamically. Including the Vault token in the script, however, is not particularly secure. It is recommended to place the vault address and token in environment variables that are accessible to KumoMTA. In most cases, that will mean modifying the systemd unit service file.
+### Using a Vault token
+
+The following example loads a DKIM signing key from Vault. Keep the Vault
+address and token in environment variables accessible to KumoMTA. On systems
+using systemd, you can set these in the service unit.
 
 ```lua
 local vault_signer = kumo.dkim.rsa_sha256_signer {
@@ -72,6 +78,51 @@ WantedBy=multi-user.target
 ```
 
 Save the file, then reload with the `sudo systemctl daemon-reload` command.
+
+### Using an AWS identity
+
+{{since('dev')}}
+
+If the host or container has an AWS identity, KumoMTA can obtain a Vault
+token for it automatically.
+
+1. Enable [Vault's AWS auth method](https://developer.hashicorp.com/vault/docs/auth/aws)
+   and bind a Vault role to the workload's IAM principal. Grant its policy
+   read access to the required KV v2 paths, such as `secret/data/dkim/*`.
+2. Make the AWS credentials available to the account running `kumod`.
+   The [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/credproviders.html)
+   checks environment credentials, shared AWS profiles, web identity,
+   container credentials and EC2 instance metadata. Profiles using IAM
+   Identity Center or `credential_process` are unsupported. For web identity, set
+   `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` and ensure that `kumod`
+   can read the projected token file.
+3. Set `VAULT_ADDR` to the trusted Vault URL and configure the signer with
+   the Vault role from step 1. The SDK resolves the AWS identity separately.
+
+For example, to sign mail for `example.org` with a private key stored in
+the `key` field of `secret/dkim/example.org`, create the signer in your
+signing policy.
+
+```lua
+local vault_signer = kumo.dkim.rsa_sha256_signer {
+  domain = 'example.org',
+  selector = 'default',
+  headers = { 'From', 'To', 'Subject' },
+  key = {
+    vault_mount = 'secret',
+    vault_path = 'dkim/example.org',
+    vault_auth = {
+      method = 'aws_iam',
+      role = 'dkim-reader',
+    },
+  },
+}
+```
+
+KumoMTA signs an STS `GetCallerIdentity` request and sends it to Vault for
+verification. Use TLS and configure a signed server ID to bind the login to
+your Vault deployment. See the [IAM options](../../reference/keysource.md#aws-iam-authentication)
+for custom auth mounts, server IDs and regional STS endpoints.
 
 ## Storing secrets for later use
 
