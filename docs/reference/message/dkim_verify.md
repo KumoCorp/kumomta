@@ -10,6 +10,10 @@ This method will verify each DKIM signature that is present at the top level of
 the message, up to a limit of 10 signatures.  The limit is in place to limit the
 scope of a DoS attack being carried out through maliciously constructed messages.
 
+{{since('dev', inline=True)}} If a signature's `h=` tag contains more than 1,000
+entries, the verifier reports `permerror` for that signature and continues checking
+other signatures. Repeated header names count separately.
+
 For each signature, an [authenticationresult](../authenticationresult.md) object
 will be constructed and an array of those results will be returned to the caller.
 
