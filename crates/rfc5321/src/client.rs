@@ -1185,7 +1185,8 @@ impl SmtpClient {
             rcpt_responses.push(responses.remove(0)?);
         }
 
-        if is_err && rcpt_responses.iter().all(|resp| resp.code != 250) {
+        let any_accepted = rcpt_responses.iter().any(Response::is_rcpt_accepted);
+        if is_err && !any_accepted {
             return Err(ClientError::RejectedBatch(rcpt_responses));
         }
 
@@ -1194,9 +1195,7 @@ impl SmtpClient {
             return Err(ClientError::Rejected(data_resp));
         }
 
-        if data_resp.code == 354
-            && (mail_resp.code != 250 || rcpt_responses.iter().all(|resp| resp.code != 250))
-        {
+        if data_resp.code == 354 && (mail_resp.code != 250 || !any_accepted) {
             // RFC 2920 3.1:
             // the client cannot assume that the DATA command will be rejected
             // just because none of the RCPT TO commands worked.  If the DATA
@@ -1220,7 +1219,7 @@ impl SmtpClient {
         if mail_resp.code != 250 {
             return Err(ClientError::Rejected(mail_resp));
         }
-        if rcpt_responses.iter().all(|resp| resp.code != 250) {
+        if !any_accepted {
             if rcpt_responses.len() == 1 {
                 return Err(ClientError::Rejected(
                     rcpt_responses.pop().expect("have at least one"),
@@ -1352,6 +1351,36 @@ fn parse_server_name(input: &str) -> Result<ServerName<'static>, ClientError> {
 mod test {
     use super::*;
     use crate::parser::{EnvelopeAddress, ReversePath};
+
+    #[tokio::test]
+    async fn test_rcpt_251_sends_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stream, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut client =
+            SmtpClient::with_stream(stream, "localhost", SmtpClientTimeouts::default());
+        peer.write_all(
+            b"250 OK\r\n251 User not local; will forward\r\n354 Go ahead\r\n250 Queued\r\n",
+        )
+        .await
+        .unwrap();
+
+        let result = client
+            .send_mail(
+                ReversePath::try_from("sender@example.com").unwrap(),
+                ForwardPath::try_from("alice@example.com").unwrap(),
+                b"Subject: hello\r\n\r\nhello\r\n",
+            )
+            .await;
+        drop(client);
+        let mut sent = String::new();
+        peer.read_to_string(&mut sent).await.unwrap();
+        assert_eq!(
+            sent.split_once("DATA\r\n").unwrap().1,
+            "Subject: hello\r\n\r\nhello\r\n.\r\n"
+        );
+        assert_eq!(result.unwrap().content, "Queued");
+    }
 
     #[test]
     fn test_stuffing() {

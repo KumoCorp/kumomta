@@ -1493,7 +1493,7 @@ impl QueueDispatcher for SmtpDispatcher {
             }
             Ok(status) => {
                 for resp in &status.rcpt_responses {
-                    if resp.code == 250 {
+                    if resp.is_rcpt_accepted() {
                         result_per_rcpt.push(status.response.clone());
                     } else {
                         rewrite_eligible = true;

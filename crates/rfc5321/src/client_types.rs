@@ -192,6 +192,11 @@ pub struct Response {
 }
 
 impl Response {
+    /// Positive replies to RCPT TO (RFC 5321 section 4.3.2).
+    pub fn is_rcpt_accepted(&self) -> bool {
+        matches!(self.code, 250 | 251)
+    }
+
     /// Parses a complete SMTP reply as it appears on the wire: one or
     /// more lines, separated by either LF or CRLF, where every line
     /// except the last is a `NNN-` continuation line.
