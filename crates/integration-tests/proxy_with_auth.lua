@@ -11,6 +11,9 @@ kumo.on('proxy_init', function()
   proxy.start_proxy_listener {
     listen = '127.0.0.1:0',
     require_auth = REQUIRE_AUTH,
+    use_tls = os.getenv 'KUMO_PROXY_USE_TLS' == 'true',
+    tls_certificate = os.getenv 'KUMO_PROXY_CERT_FILE',
+    tls_private_key = os.getenv 'KUMO_PROXY_KEY_FILE',
   }
 end)
 

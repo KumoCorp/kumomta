@@ -77,16 +77,24 @@ kumo.on('get_egress_pool', function(pool_name)
 end)
 
 kumo.on('get_egress_source', function(source_name)
+  local password = os.getenv 'KUMO_PROXY_PASSWORD'
   return kumo.make_egress_source {
     name = source_name,
-    socks5_proxy_server = 'socks5.proxy.test:' .. PROXY_PORT,
+    socks5_proxy_tls = os.getenv 'KUMO_SOCKS5_PROXY_TLS',
+    socks5_proxy_username = os.getenv 'KUMO_PROXY_USERNAME',
+    socks5_proxy_password = password and { key_data = password },
+    socks5_proxy_server = (
+      os.getenv 'KUMO_PROXY_HOST' or 'socks5.proxy.test'
+    )
+      .. ':'
+      .. PROXY_PORT,
     socks5_proxy_source_address = '127.0.0.1',
   }
 end)
 
 kumo.on('get_egress_path_config', function(domain, source_name, _site_name)
   return kumo.make_egress_path {
-    enable_tls = 'Disabled',
+    enable_tls = os.getenv 'KUMOD_ENABLE_TLS' or 'Disabled',
     ip_lookup_strategy = 'Ipv4Only',
     prohibited_hosts = {},
   }
