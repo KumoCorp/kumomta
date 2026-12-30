@@ -1306,9 +1306,13 @@ impl ProviderEntry {
         }
     }
 
+    // Fields declared on ProviderEntry are not part of the flattened params
+    // table, so toml_table_merge_from does not see them. Each must be merged
+    // explicitly in both branches below.
     fn merge_from(&mut self, mut other: Self) {
         if other.replace_base {
             self.provider_connection_limit = other.provider_connection_limit;
+            self.provider_max_message_rate = other.provider_max_message_rate;
             self.matches = other.matches;
             self.params = other.params;
             self.sources = other.sources;
@@ -1316,6 +1320,9 @@ impl ProviderEntry {
         } else {
             if other.provider_connection_limit.is_some() {
                 self.provider_connection_limit = other.provider_connection_limit;
+            }
+            if other.provider_max_message_rate.is_some() {
+                self.provider_max_message_rate = other.provider_max_message_rate;
             }
 
             toml_table_merge_from(&mut self.params, &other.params);
@@ -1888,6 +1895,119 @@ provider_source_selection_rate = "500/d,max_burst=1"
             r#"
 {
     "shaping-provider-Office 365-new-source-selection-rate": 500/d,max_burst=1,
+}
+"#
+        );
+    }
+
+    #[tokio::test]
+    async fn test_provider_merge_across_files() {
+        async fn resolve(files: &[&str]) -> EgressPathConfig {
+            make_shaping_configs(files)
+                .await
+                .get_egress_path_config("mx.example.com", "src", "invalid.site")
+                .await
+                .finish()
+                .unwrap()
+                .params
+        }
+
+        const BASE_LIMIT: &str = r#"
+[provider."example"]
+match = [{DomainSuffix = ".example.com"}]
+provider_connection_limit = 10
+"#;
+        const BASE_LIMIT_AND_RATE: &str = r#"
+[provider."example"]
+match = [{DomainSuffix = ".example.com"}]
+provider_connection_limit = 10
+provider_max_message_rate = "100/s"
+"#;
+
+        // BASE_LIMIT doesn't set a rate. merge_from must pick up the rate set
+        // by this second file for the same provider.
+        let resolved = resolve(&[
+            BASE_LIMIT,
+            r#"
+[provider."example"]
+provider_max_message_rate = "100/s"
+"#,
+        ])
+        .await;
+        k9::snapshot!(
+            resolved.additional_connection_limits,
+            r#"
+{
+    "shaping-provider-example-src-limit": 10,
+}
+"#
+        );
+        k9::snapshot!(
+            resolved.additional_message_rate_throttles,
+            r#"
+{
+    "shaping-provider-example-src-rate": 100/s,
+}
+"#
+        );
+
+        // A later file changes the rate set by an earlier file
+        let resolved = resolve(&[
+            BASE_LIMIT_AND_RATE,
+            r#"
+[provider."example"]
+provider_max_message_rate = "50/s"
+"#,
+        ])
+        .await;
+        k9::snapshot!(
+            resolved.additional_message_rate_throttles,
+            r#"
+{
+    "shaping-provider-example-src-rate": 50/s,
+}
+"#
+        );
+
+        // replace_base swaps in the whole replacing entry, so a field left
+        // unset there is absent, not inherited from the earlier file
+        let resolved = resolve(&[
+            BASE_LIMIT_AND_RATE,
+            r#"
+[provider."example"]
+replace_base = true
+match = [{DomainSuffix = ".example.com"}]
+provider_connection_limit = 20
+"#,
+        ])
+        .await;
+        k9::snapshot!(
+            resolved.additional_connection_limits,
+            r#"
+{
+    "shaping-provider-example-src-limit": 20,
+}
+"#
+        );
+        assert!(resolved.additional_message_rate_throttles.is_empty());
+
+        // replace_base applies the rate from the replacing file
+        let resolved = resolve(&[
+            BASE_LIMIT,
+            r#"
+[provider."example"]
+replace_base = true
+match = [{DomainSuffix = ".example.com"}]
+provider_max_message_rate = "50/s"
+"#,
+        ])
+        .await;
+        assert!(resolved.additional_connection_limits.is_empty());
+        k9::snapshot!(
+            resolved.additional_message_rate_throttles,
+            r#"
+{
+    "shaping-provider-example-src-rate": 50/s,
 }
 "#
         );

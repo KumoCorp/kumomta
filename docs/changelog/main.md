@@ -42,3 +42,12 @@
    often than in affected releases, and rules whose period is longer will
    trigger more often. This behavior was a regression introduced in
    `2025.05.06-b29689af`.
+
+ * Shaping: when the same `[provider."name"]` block appeared in more than one
+   shaping file, a
+   [provider_max_message_rate](../userguide/trafficshaping/rollups.md) set in a
+   later file was silently ignored. So a site's shaping file could not add or
+   change the rate for a provider already defined in the default or community
+   file. With `replace_base = true`, the rate from the earlier file was kept
+   instead of being discarded with the rest of its settings. The rate is now
+   merged in the same way as `provider_connection_limit`.
