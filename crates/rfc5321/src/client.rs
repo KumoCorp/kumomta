@@ -894,130 +894,130 @@ impl SmtpClient {
         let mut handshake_error = None;
         let mut tls_info = TlsInformation::default();
 
-        let stream: Option<BoxedAsyncReadAndWrite> = if options.prefer_openssl
-            || !options.dane_tlsa.is_empty()
-        {
-            let connector = options
-                .build_openssl_connector(&self.hostname)
-                .map_err(|error| ClientError::FailedToBuildConnector {
-                    error: error.to_string(),
-                })?;
-            let ssl = connector.into_ssl(self.hostname.as_str())?;
+        let stream: Option<BoxedAsyncReadAndWrite> =
+            if options.prefer_openssl || !options.dane_tlsa.is_empty() {
+                let connector = options
+                    .build_openssl_connector(&self.hostname)
+                    .await
+                    .map_err(|error| ClientError::FailedToBuildConnector {
+                        error: error.to_string(),
+                    })?;
+                let ssl = connector.into_ssl(self.hostname.as_str())?;
 
-            let stream = match self.socket.take() {
-                Some(s) => s,
-                None => return Err(ClientError::NotConnected),
-            };
+                let stream = match self.socket.take() {
+                    Some(s) => s,
+                    None => return Err(ClientError::NotConnected),
+                };
 
-            let mut ssl_stream = tokio_openssl::SslStream::new(ssl, stream)?;
+                let mut ssl_stream = tokio_openssl::SslStream::new(ssl, stream)?;
 
-            match timeout(
-                self.timeouts.starttls_timeout,
-                std::pin::Pin::new(&mut ssl_stream).connect(),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    handshake_error.replace(format!("{err:#}"));
-                }
-                Err(_elapsed) => {
-                    if let Some(tracer) = &self.tracer {
-                        tracer.trace_event(SmtpClientTraceEvent::Diagnostic {
-                            level: Level::ERROR,
-                            message: format!(
-                                "openssl handshake timed out after {:?}",
-                                self.timeouts.starttls_timeout
-                            ),
-                        });
-                        tracer.trace_event(SmtpClientTraceEvent::Closed);
+                match timeout(
+                    self.timeouts.starttls_timeout,
+                    std::pin::Pin::new(&mut ssl_stream).connect(),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        handshake_error.replace(format!("{err:#}"));
                     }
-                    return Err(ClientError::TimeOutResponse {
-                        command: Some(Command::StartTls),
-                        duration: self.timeouts.starttls_timeout,
-                    });
-                }
-            }
-
-            tls_info.provider_name = "openssl".to_string();
-            tls_info.cipher = match ssl_stream.ssl().current_cipher() {
-                Some(cipher) => cipher.standard_name().unwrap_or(cipher.name()).to_string(),
-                None => String::new(),
-            };
-            tls_info.protocol_version = ssl_stream.ssl().version_str().to_string();
-
-            if let Some(cert) = ssl_stream.ssl().peer_certificate() {
-                tls_info.subject_name = subject_name(&cert);
-            }
-            if let Ok(authority) = ssl_stream.ssl().dane_authority() {
-                if let Some(cert) = &authority.cert {
-                    tls_info.subject_name = subject_name(cert);
-                }
-            }
-
-            if handshake_error.is_some() {
-                None
-            } else {
-                Some(Box::new(ssl_stream) as BoxedAsyncReadAndWrite)
-            }
-        } else {
-            tls_info.provider_name = "rustls".to_string();
-            let connector = options.build_tls_connector().await.map_err(|error| {
-                ClientError::FailedToBuildConnector {
-                    error: error.to_string(),
-                }
-            })?;
-            let server_name = parse_server_name(self.hostname.as_str())?;
-
-            let socket = match self.socket.take() {
-                Some(s) => s,
-                None => return Err(ClientError::NotConnected),
-            };
-
-            let connect_future = connector.connect(server_name, socket);
-            match timeout(self.timeouts.starttls_timeout, connect_future).await {
-                Ok(Ok(stream)) => {
-                    let (_, conn) = stream.get_ref();
-                    tls_info.cipher = match conn.negotiated_cipher_suite() {
-                        Some(suite) => suite.suite().as_str().unwrap_or("UNKNOWN").to_string(),
-                        None => String::new(),
-                    };
-                    tls_info.protocol_version = match conn.protocol_version() {
-                        Some(version) => version.as_str().unwrap_or("UNKNOWN").to_string(),
-                        None => String::new(),
-                    };
-
-                    if let Some(certs) = conn.peer_certificates() {
-                        let peer_cert = &certs[0];
-                        if let Ok(cert) = X509::from_der(peer_cert.as_ref()) {
-                            tls_info.subject_name = subject_name(&cert);
+                    Err(_elapsed) => {
+                        if let Some(tracer) = &self.tracer {
+                            tracer.trace_event(SmtpClientTraceEvent::Diagnostic {
+                                level: Level::ERROR,
+                                message: format!(
+                                    "openssl handshake timed out after {:?}",
+                                    self.timeouts.starttls_timeout
+                                ),
+                            });
+                            tracer.trace_event(SmtpClientTraceEvent::Closed);
                         }
-                    }
-
-                    Some(Box::new(stream) as BoxedAsyncReadAndWrite)
-                }
-                Ok(Err(err)) => {
-                    handshake_error.replace(format!("{err:#}"));
-                    None
-                }
-                Err(_elapsed) => {
-                    if let Some(tracer) = &self.tracer {
-                        tracer.trace_event(SmtpClientTraceEvent::Diagnostic {
-                            level: Level::ERROR,
-                            message: format!(
-                                "rustls handshake timed out after {:?}",
-                                self.timeouts.starttls_timeout
-                            ),
+                        return Err(ClientError::TimeOutResponse {
+                            command: Some(Command::StartTls),
+                            duration: self.timeouts.starttls_timeout,
                         });
-                        tracer.trace_event(SmtpClientTraceEvent::Closed);
                     }
-                    return Err(ClientError::TimeOutResponse {
-                        command: Some(Command::StartTls),
-                        duration: self.timeouts.starttls_timeout,
-                    });
                 }
-            }
-        };
+
+                tls_info.provider_name = "openssl".to_string();
+                tls_info.cipher = match ssl_stream.ssl().current_cipher() {
+                    Some(cipher) => cipher.standard_name().unwrap_or(cipher.name()).to_string(),
+                    None => String::new(),
+                };
+                tls_info.protocol_version = ssl_stream.ssl().version_str().to_string();
+
+                if let Some(cert) = ssl_stream.ssl().peer_certificate() {
+                    tls_info.subject_name = subject_name(&cert);
+                }
+                if let Ok(authority) = ssl_stream.ssl().dane_authority() {
+                    if let Some(cert) = &authority.cert {
+                        tls_info.subject_name = subject_name(cert);
+                    }
+                }
+
+                if handshake_error.is_some() {
+                    None
+                } else {
+                    Some(Box::new(ssl_stream) as BoxedAsyncReadAndWrite)
+                }
+            } else {
+                tls_info.provider_name = "rustls".to_string();
+                let connector = options.build_tls_connector().await.map_err(|error| {
+                    ClientError::FailedToBuildConnector {
+                        error: error.to_string(),
+                    }
+                })?;
+                let server_name = parse_server_name(self.hostname.as_str())?;
+
+                let socket = match self.socket.take() {
+                    Some(s) => s,
+                    None => return Err(ClientError::NotConnected),
+                };
+
+                let connect_future = connector.connect(server_name, socket);
+                match timeout(self.timeouts.starttls_timeout, connect_future).await {
+                    Ok(Ok(stream)) => {
+                        let (_, conn) = stream.get_ref();
+                        tls_info.cipher = match conn.negotiated_cipher_suite() {
+                            Some(suite) => suite.suite().as_str().unwrap_or("UNKNOWN").to_string(),
+                            None => String::new(),
+                        };
+                        tls_info.protocol_version = match conn.protocol_version() {
+                            Some(version) => version.as_str().unwrap_or("UNKNOWN").to_string(),
+                            None => String::new(),
+                        };
+
+                        if let Some(certs) = conn.peer_certificates() {
+                            let peer_cert = &certs[0];
+                            if let Ok(cert) = X509::from_der(peer_cert.as_ref()) {
+                                tls_info.subject_name = subject_name(&cert);
+                            }
+                        }
+
+                        Some(Box::new(stream) as BoxedAsyncReadAndWrite)
+                    }
+                    Ok(Err(err)) => {
+                        handshake_error.replace(format!("{err:#}"));
+                        None
+                    }
+                    Err(_elapsed) => {
+                        if let Some(tracer) = &self.tracer {
+                            tracer.trace_event(SmtpClientTraceEvent::Diagnostic {
+                                level: Level::ERROR,
+                                message: format!(
+                                    "rustls handshake timed out after {:?}",
+                                    self.timeouts.starttls_timeout
+                                ),
+                            });
+                            tracer.trace_event(SmtpClientTraceEvent::Closed);
+                        }
+                        return Err(ClientError::TimeOutResponse {
+                            command: Some(Command::StartTls),
+                            duration: self.timeouts.starttls_timeout,
+                        });
+                    }
+                }
+            };
 
         // On a successful handshake the peer was authenticated iff verification
         // was required: when `insecure` is set we accept the peer's certificate
