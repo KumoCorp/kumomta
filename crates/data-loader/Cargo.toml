@@ -5,20 +5,34 @@ edition = "2021"
 
 [features]
 default = ["impl"]
-impl = ["dep:vaultrs", "dep:config", "dep:mlua", "dep:tokio"]
+impl = [
+    "dep:anyhow", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-sigv4", "dep:config",
+    "dep:data-encoding", "dep:http", "dep:kumo-chrono-helper", "dep:lru-cache",
+    "dep:mlua", "dep:parking_lot", "dep:tokio", "dep:url", "dep:vaultrs",
+]
 
 [dependencies]
-anyhow = {workspace=true}
+anyhow = {workspace=true, optional=true}
+aws-config = {workspace=true, optional=true}
+aws-sdk-sts = {workspace=true, optional=true}
+aws-sigv4 = {workspace=true, optional=true}
 config = {path="../config", optional=true}
+data-encoding = {workspace=true, optional=true}
+http = {workspace=true, optional=true}
+kumo-chrono-helper = {path="../kumo-chrono-helper", optional=true}
+lru-cache = {workspace=true, optional=true}
 mlua = {workspace=true, features=["vendored", "lua54", "async", "send", "serialize"], optional=true}
+parking_lot = {workspace=true, optional=true}
 serde = {workspace=true}
 serde_bytes.workspace = true
 serde_json = {workspace=true}
-tokio = {workspace=true, features=["fs"], optional=true}
+tokio = {workspace=true, features=["fs", "sync", "time"], optional=true}
+url = {workspace=true, optional=true}
 vaultrs = {workspace=true, optional=true}
 
 [dev-dependencies]
-tokio = {workspace=true, features=["fs", "io-std", "process", "macros", "time", "io-util", "rt"]}
+mockito.workspace = true
+tokio = {workspace=true, features=["fs", "io-std", "process", "macros", "time", "io-util", "rt", "test-util"]}
 which = {workspace=true}
 
 [lints]

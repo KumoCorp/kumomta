@@ -117,6 +117,51 @@ And store it in vault like this:
 $ vault kv put -mount=secret dkim/example.org private_key=@example-private-dkim-key.pem
 ```
 
+#### AWS IAM authentication
+
+{{since('dev')}}
+
+Set `vault_auth` to log in with the workload's AWS credentials. This works
+anywhere a Vault KeySource is accepted, including DKIM signers and
+[kumo.secrets.load](kumo.secrets/load.md).
+
+```lua
+local key = kumo.secrets.load {
+  vault_address = 'https://vault.example.com',
+  vault_mount = 'secret',
+  vault_path = 'dkim/example.org',
+  vault_key = 'private_key',
+  vault_auth = {
+    method = 'aws_iam',
+    role = 'dkim-reader',
+    auth_mount = 'aws',
+    region = 'us-west-2',
+    server_id = 'vault.example.com',
+  },
+}
+```
+
+* `method` must be `aws_iam`.
+* `role` names the required **Vault role** bound to the AWS principal.
+* `auth_mount` defaults to `aws`. Use the mount name without the `auth/`
+  prefix. This is independent of the KV v2 mount in `vault_mount`.
+* `region` selects a regional AWS STS endpoint. Omit it to sign for the
+  global STS endpoint in `us-east-1`. The endpoint must agree with
+  [Vault's STS configuration](https://developer.hashicorp.com/vault/api-docs/auth/aws#configure-client).
+* `server_id` sets the signed `X-Vault-AWS-IAM-Server-ID` header. Supply it
+  when Vault requires one. Its value must match `iam_server_id_header_value`.
+
+`vault_address` still defaults to `VAULT_ADDR`. IAM mode ignores `VAULT_TOKEN`
+and rejects an explicit `vault_token`. Omitting `vault_auth` preserves token
+authentication.
+
+KumoMTA shares the Vault session across reads of different secrets with the
+same Vault address and IAM settings. It logs in again on demand shortly
+before the lease expires. If Vault reports an invalid token, KumoMTA retries
+the read once with a new login. A policy denial is returned to the caller.
+The session cache holds up to 128 sessions and does not cache secret values.
+Credential lookup, login and the KV read share a 30-second timeout.
+
 ### Callback/Event based Data Source
 
 {{since('2025.12.02-67ee9e96')}}

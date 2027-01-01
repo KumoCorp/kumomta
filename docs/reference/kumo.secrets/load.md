@@ -8,6 +8,9 @@ Given a [keysource](../keysource.md), load and return the bytes stored in that s
 
 ## Example of Loading a credential from a vault
 
+This example uses the Vault token from `VAULT_TOKEN`. To authenticate with
+AWS credentials, see [AWS IAM authentication](../keysource.md#aws-iam-authentication).
+
 ```lua
 local request = kumo.http.build_client({}):get 'https://example.com/'
 

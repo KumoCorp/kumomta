@@ -8,6 +8,29 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "impl")]
 use vaultrs::client::{VaultClient, VaultClientSettingsBuilder};
 
+#[cfg(feature = "impl")]
+mod vault_iam;
+
+#[derive(Deserialize, Serialize, Clone, Hash, PartialEq, Eq, Debug)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum VaultAuth {
+    AwsIam(AwsIamAuth),
+}
+
+#[derive(Deserialize, Serialize, Clone, Hash, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct AwsIamAuth {
+    pub role: String,
+    #[serde(default = "default_auth_mount")]
+    pub auth_mount: String,
+    pub region: Option<String>,
+    pub server_id: Option<String>,
+}
+
+fn default_auth_mount() -> String {
+    "aws".to_string()
+}
+
 #[derive(Deserialize, Serialize, Clone, Hash, PartialEq, Eq, Debug)]
 #[serde(untagged)]
 pub enum KeySource {
@@ -19,6 +42,8 @@ pub enum KeySource {
     Vault {
         vault_address: Option<String>,
         vault_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vault_auth: Option<Box<VaultAuth>>,
         vault_mount: String,
         vault_path: String,
         #[serde(default = "default_vault_key")]
@@ -45,41 +70,50 @@ impl KeySource {
             Self::Vault {
                 vault_address,
                 vault_token,
+                vault_auth,
                 vault_mount,
                 vault_path,
                 vault_key,
             } => {
+                anyhow::ensure!(
+                    vault_auth.is_none() || vault_token.is_none(),
+                    "vault_auth and vault_token are mutually exclusive"
+                );
                 let address = match vault_address {
-                    Some(a) => a.to_string(),
-                    None => std::env::var("VAULT_ADDR").map_err(|err| {
-                        anyhow!(
-                            "vault_address was not specified and $VAULT_ADDR is not set/usable: {self:?} {err:#}"
-                        )
-                    })?,
+                    Some(a) => a.clone(),
+                    None => std::env::var("VAULT_ADDR").context(
+                        "vault_address was not specified and $VAULT_ADDR is not set/usable",
+                    )?,
                 };
-                let token = match vault_token {
-                    Some(a) => a.to_string(),
-                    None => std::env::var("VAULT_TOKEN").map_err(|err| {
-                        anyhow!(
-                            "vault_token was not specified and $VAULT_TOKEN is not set/usable: {self:?} {err:#}"
-                        )
-                    })?,
-                };
-
-                let client = VaultClient::new(
-                    VaultClientSettingsBuilder::default()
-                        .address(address)
-                        .token(token)
-                        .build()?,
-                )?;
-
-                let entry: serde_json::Value = vaultrs::kv2::read(&client, vault_mount, vault_path)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "kv2::read vault_mount={vault_mount}, vault_path={vault_path} {self:?}"
-                        )
-                    })?;
+                // VaultClientSettingsBuilder::address panics on malformed URLs.
+                let address = url::Url::parse(&address).context("invalid vault_address")?;
+                let entry: serde_json::Value = match vault_auth.as_deref() {
+                    Some(VaultAuth::AwsIam(auth)) => {
+                        // Keep the AWS SDK's large future out of every KeySource
+                        // caller, including deeply nested SMTP delivery paths.
+                        Box::pin(auth.read(&address, vault_mount, vault_path)).await
+                    }
+                    None => {
+                        let token = match vault_token {
+                            Some(t) => t.clone(),
+                            None => std::env::var("VAULT_TOKEN").context(
+                                "vault_token was not specified and $VAULT_TOKEN is not set/usable",
+                            )?,
+                        };
+                        let client = VaultClient::new(
+                            VaultClientSettingsBuilder::default()
+                                .address(address)
+                                .token(token)
+                                .build()?,
+                        )?;
+                        vaultrs::kv2::read(&client, vault_mount, vault_path)
+                            .await
+                            .map_err(Into::into)
+                    }
+                }
+                .with_context(|| {
+                    format!("kv2::read vault_mount={vault_mount}, vault_path={vault_path}")
+                })?;
 
                 let value = entry
                     .get(vault_key)
@@ -179,12 +213,13 @@ mod test {
                 .args([
                     "server",
                     "-dev",
+                    "-dev-no-store-token",
                     &format!("-dev-listen-address=127.0.0.1:{port}"),
                     &format!("-dev-root-token-id={KEY}"),
                 ])
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
                 .context("spawning vault")?;
@@ -192,11 +227,6 @@ mod test {
             let mut stderr = daemon.stderr.take().unwrap();
             tokio::spawn(async move {
                 copy_stream_with_line_prefix("vault stderr", &mut stderr, &mut tokio::io::stderr())
-                    .await
-            });
-            let mut stdout = daemon.stdout.take().unwrap();
-            tokio::spawn(async move {
-                copy_stream_with_line_prefix("vault stdout", &mut stdout, &mut tokio::io::stderr())
                     .await
             });
 
@@ -231,6 +261,7 @@ mod test {
 
         pub async fn put_from_file(&self, vault_path: &str, path: &str) -> anyhow::Result<()> {
             let output = Command::new("vault")
+                .env("VAULT_TOKEN", KEY)
                 .args([
                     "kv",
                     "put",
@@ -255,6 +286,7 @@ mod test {
 
         pub async fn put(&self, vault_path: &str, value: &str) -> anyhow::Result<()> {
             let output = Command::new("vault")
+                .env("VAULT_TOKEN", KEY)
                 .args([
                     "kv",
                     "put",
@@ -281,6 +313,7 @@ mod test {
             KeySource::Vault {
                 vault_address: Some(format!("http://127.0.0.1:{}", self.port)),
                 vault_token: Some(KEY.to_string()),
+                vault_auth: None,
                 vault_mount: "secret".to_string(),
                 vault_path: path.to_string(),
                 vault_key: "key".to_string(),
@@ -300,11 +333,11 @@ mod test {
         let mut src = tokio::io::BufReader::new(src);
         loop {
             let mut line = String::new();
-            src.read_line(&mut line).await?;
-            if !line.is_empty() {
-                dest.write_all(format!("{prefix}: {line}").as_bytes())
-                    .await?;
+            if src.read_line(&mut line).await? == 0 {
+                return Ok(());
             }
+            dest.write_all(format!("{prefix}: {line}").as_bytes())
+                .await?;
         }
     }
 
@@ -342,8 +375,6 @@ mod test {
             .load(
                 r#"
             local kumo = require 'kumo';
-            print("ADDR", ADDR)
-            print("KEY", KEY)
             return kumo.secrets.load {
                 vault_path = "foo",
                 vault_address = ADDR,
@@ -364,6 +395,7 @@ mod test {
         let source = KeySource::Vault {
             vault_address: Some(vault.address()),
             vault_token: Some(KEY.to_string()),
+            vault_auth: None,
             vault_mount: "secret".to_string(),
             vault_path: "custom_key".to_string(),
             vault_key: "custom_field".to_string(),
@@ -380,6 +412,7 @@ mod test {
         let source = KeySource::Vault {
             vault_address: Some(vault.address()),
             vault_token: Some(KEY.to_string()),
+            vault_auth: None,
             vault_mount: "secret".to_string(),
             vault_path: "custom_key".to_string(),
             vault_key: "key".to_string(),
